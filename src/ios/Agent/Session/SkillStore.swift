@@ -700,9 +700,29 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         return true
     }
 
-    /// Download and parse SKILL.md without importing. Returns (name, id, content) for preflight checks.
-    func preflightGitHubImport(urlString: String) async throws -> (name: String, id: String, content: String) {
-        let rawURL = try Self.githubToRawURL(urlString)
+    private func fetchGitHubSourceJSON(_ url: URL) async throws -> Data {
+        let outcome = AggregateOutcome()
+        guard let data = await fetchGitHubAPIWithRetry(apiURL: url.absoluteString, outcome: outcome) else {
+            throw SkillError.githubSourceResolutionFailed(outcome.firstReason ?? "GitHub revision lookup failed.")
+        }
+        return data
+    }
+
+    struct GitHubImportPreflight {
+        let urlString: String
+        let name: String
+        let id: String
+        let content: String
+        let source: GitHubSkillSource.Resolved
+    }
+
+    /// Resolve the ref once, then retain that commit through overwrite confirmation
+    /// and the detached sibling download.
+    func preflightGitHubImport(urlString: String) async throws -> GitHubImportPreflight {
+        let source = try await GitHubSkillSource.resolve(urlString) { url in
+            try await self.fetchGitHubSourceJSON(url)
+        }
+        let rawURL = source.rawURL
         let (data, response) = try await URLSession.shared.data(from: rawURL)
 
         if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
@@ -718,12 +738,12 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             parsed.name = Self.nameFromURL(urlString)
         }
         let id = Self.slugify(parsed.name)
-        return (name: parsed.name, id: id, content: content)
+        return GitHubImportPreflight(urlString: urlString, name: parsed.name, id: id, content: content, source: source)
     }
 
     func importFromGitHub(urlString: String) async throws -> Skill {
         let preflight = try await preflightGitHubImport(urlString: urlString)
-        return try await commitGitHubImport(urlString: urlString, content: preflight.content)
+        return try await commitGitHubImport(preflight: preflight)
     }
 
     /// Commit import after preflight (or confirmation). Reuses already-downloaded content.
@@ -732,12 +752,13 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
     /// facing return is the imported Skill — sibling-download progress lands
     /// in AppLogger and (via the next manual `Update from URL`) gets a
     /// chance to be surfaced as PartialSuccess.
-    func commitGitHubImport(urlString: String, content: String) async throws -> Skill {
-        let skill = try importSkill(content: content, source: .url(urlString))
+    func commitGitHubImport(preflight: GitHubImportPreflight) async throws -> Skill {
+        let skill = try importSkill(content: preflight.content, source: .url(preflight.urlString))
 
         // After importing SKILL.md, discover and download sibling files from the same directory.
         // Uses the GitHub Contents API (no auth required for public repos).
-        if let ghInfo = Self.parseGitHubURL(urlString) {
+        do {
+            let ghInfo = preflight.source
             let skillDir = skillsDir.appendingPathComponent(skill.id)
             // Detach: this used to run inline on the caller's Task. If the
             // SwiftUI .task was cancelled (sheet dismiss, navigation away)
@@ -790,7 +811,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
 
         // Now re-run sibling download synchronously (the user is looking at
         // a spinner) so we can return the partial-success state directly.
-        guard let ghInfo = Self.parseGitHubURL(urlString) else { return .success }
+        let ghInfo = preflight.source
         let skillDir = skillsDir.appendingPathComponent(skill.id)
         let outcome = await downloadSiblingFiles(ghInfo: ghInfo, destDir: skillDir, skill: skill)
 
@@ -1692,39 +1713,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
 
     // MARK: - GitHub Directory Discovery
 
-    struct GitHubInfo {
-        let user: String
-        let repo: String
-        let branch: String
-        /// Directory path (without SKILL.md leaf)
-        let dirPath: String
-    }
-
-    /// Parse a GitHub URL into components. Returns nil for non-GitHub URLs.
-    static func parseGitHubURL(_ urlString: String) -> GitHubInfo? {
-        let normalized = normalizeURL(urlString)
-        // Handle raw.githubusercontent.com URLs
-        if normalized.contains("raw.githubusercontent.com") {
-            guard let url = URL(string: normalized) else { return nil }
-            let parts = url.pathComponents.filter { $0 != "/" }
-            // raw URL: /user/repo/branch/path/to/SKILL.md
-            guard parts.count >= 3 else { return nil }
-            let user = parts[0], repo = parts[1], branch = parts[2]
-            let pathParts = Array(parts[3...])
-            var dirParts = pathParts
-            if dirParts.last?.uppercased() == "SKILL.MD" { dirParts.removeLast() }
-            return GitHubInfo(user: user, repo: repo, branch: branch, dirPath: dirParts.joined(separator: "/"))
-        }
-
-        guard let url = URL(string: normalized), url.host == "github.com" else { return nil }
-        let parts = url.pathComponents.filter { $0 != "/" }
-        // github.com/user/repo/blob|tree/branch/path/...
-        guard parts.count >= 4 else { return nil }
-        let user = parts[0], repo = parts[1], branch = parts[3]
-        var pathParts = Array(parts[4...])
-        if pathParts.last?.uppercased() == "SKILL.MD" { pathParts.removeLast() }
-        return GitHubInfo(user: user, repo: repo, branch: branch, dirPath: pathParts.joined(separator: "/"))
-    }
+    typealias GitHubInfo = GitHubSkillSource.Resolved
 
     /// Aggregate outcome of a sibling-file download walk.
     /// Mirrors Android `SiblingDownloadOutcome`. `reason` is non-nil when the
@@ -1758,10 +1747,10 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
     /// Uses the public GitHub Contents API: GET /repos/:owner/:repo/contents/:path?ref=:branch
     private func downloadSiblingFiles(ghInfo: GitHubInfo, destDir: URL, skill: Skill) async -> SiblingDownloadOutcome {
         let logger = AppLogger(category: "SkillStore")
-        logger.info("[siblings] start skill=\(skill.id) dir=\(ghInfo.dirPath) repo=\(ghInfo.user)/\(ghInfo.repo)@\(ghInfo.branch)")
+        logger.info("[siblings] start skill=\(skill.id) dir=\(ghInfo.dirPath) repo=\(ghInfo.user)/\(ghInfo.repo)@\(ghInfo.commit)")
         let agg = AggregateOutcome()
         await downloadGitHubDirectory(
-            user: ghInfo.user, repo: ghInfo.repo, branch: ghInfo.branch,
+            user: ghInfo.user, repo: ghInfo.repo, branch: ghInfo.commit,
             remotePath: ghInfo.dirPath,
             localDir: destDir, relativeTo: "",
             skill: skill, depth: 0, outcome: agg
@@ -1792,12 +1781,12 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             return
         }
 
-        let encodedPath = remotePath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? remotePath
-        let apiURL = "https://api.github.com/repos/\(user)/\(repo)/contents/\(encodedPath)?ref=\(branch)"
+        let source = GitHubSkillSource.Resolved(user: user, repo: repo, commit: branch, filePath: "SKILL.md")
+        let apiURL = source.contentsURL(path: remotePath).absoluteString
 
         // 1-shot retry on transient failures (HTTP 403/429/5xx, network exception).
         // Mirrors the Android side; 403 is almost always anonymous rate limit.
-        guard let body = await fetchContentsWithRetry(apiURL: apiURL, outcome: outcome) else { return }
+        guard let body = await fetchGitHubAPIWithRetry(apiURL: apiURL, outcome: outcome) else { return }
 
         let items: [[String: Any]]
         do {
@@ -1879,10 +1868,10 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
     /// (HTTP 403/429/5xx, URLError). Returns the response body on success or
     /// nil on permanent failure — in which case the failure reason is
     /// recorded into [outcome] so the UI can surface it.
-    private func fetchContentsWithRetry(apiURL: String, outcome: AggregateOutcome) async -> Data? {
+    private func fetchGitHubAPIWithRetry(apiURL: String, outcome: AggregateOutcome) async -> Data? {
         let logger = AppLogger(category: "SkillStore")
         guard let url = URL(string: apiURL) else {
-            outcome.recordReason("Invalid GitHub contents URL: \(apiURL)")
+            outcome.recordReason("Invalid GitHub API URL: \(apiURL)")
             return nil
         }
         var lastReason: String?
@@ -1892,7 +1881,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
                 guard let httpResp = response as? HTTPURLResponse else {
-                    lastReason = "GitHub contents API non-HTTP response for \(apiURL)"
+                    lastReason = "GitHub API non-HTTP response for \(apiURL)"
                     continue
                 }
                 if (200..<300).contains(httpResp.statusCode) {
@@ -1900,14 +1889,14 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
                 }
                 let isTransient = httpResp.statusCode == 403 || httpResp.statusCode == 429 || (500..<600).contains(httpResp.statusCode)
                 let hint = httpResp.statusCode == 403 ? " (likely anonymous rate limit — wait an hour or sign in)" : ""
-                lastReason = "GitHub contents API HTTP \(httpResp.statusCode)\(hint) for \(apiURL)"
+                lastReason = "GitHub API HTTP \(httpResp.statusCode)\(hint) for \(apiURL)"
                 if !isTransient {
                     logger.warning("[siblings] non-retryable \(lastReason ?? "?")")
                     outcome.recordReason(lastReason!)
                     return nil
                 }
             } catch {
-                lastReason = "GitHub contents API \(type(of: error)): \(error.localizedDescription) for \(apiURL)"
+                lastReason = "GitHub API \(type(of: error)): \(error.localizedDescription) for \(apiURL)"
             }
             if attempt == 0 {
                 logger.warning("[siblings] retrying after transient failure: \(lastReason ?? "?")")
@@ -1915,11 +1904,11 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             }
         }
         logger.warning("[siblings] both attempts failed: \(lastReason ?? "?")")
-        outcome.recordReason(lastReason ?? "GitHub contents API unavailable")
+        outcome.recordReason(lastReason ?? "GitHub API unavailable")
         return nil
     }
 
-    /// Same retry policy as `fetchContentsWithRetry`, for raw file blobs.
+    /// Same retry policy as `fetchGitHubAPIWithRetry`, for raw file blobs.
     private func fetchBytesWithRetry(downloadURL: String) async -> Data? {
         let logger = AppLogger(category: "SkillStore")
         guard let url = URL(string: downloadURL) else { return nil }
@@ -1945,46 +1934,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         return nil
     }
 
-    /// Normalize the input URL: add https:// if missing.
-    private static func normalizeURL(_ urlString: String) -> String {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") { return trimmed }
-        return "https://\(trimmed)"
-    }
 
-    static func githubToRawURL(_ urlString: String) throws -> URL {
-        let normalized = normalizeURL(urlString)
-        NSLog("[SkillStore] githubToRawURL input: %@ → normalized: %@", urlString, normalized)
-        if normalized.contains("raw.githubusercontent.com") {
-            guard let url = URL(string: normalized) else { throw SkillError.invalidURL }
-            if url.lastPathComponent != "SKILL.md" {
-                return url.appendingPathComponent("SKILL.md")
-            }
-            return url
-        }
-
-        guard let url = URL(string: normalized),
-              url.host == "github.com" else {
-            throw SkillError.invalidURL
-        }
-
-        let parts = url.pathComponents.filter { $0 != "/" }
-        guard parts.count >= 4 else { throw SkillError.invalidURL }
-
-        let user = parts[0]
-        let repo = parts[1]
-        let branch = parts[3]
-        let pathParts = Array(parts[4...])
-        var path = pathParts.joined(separator: "/")
-
-        if !path.hasSuffix("SKILL.md") {
-            path = path.isEmpty ? "SKILL.md" : "\(path)/SKILL.md"
-        }
-
-        let rawURLString = "https://raw.githubusercontent.com/\(user)/\(repo)/\(branch)/\(path)"
-        guard let rawURL = URL(string: rawURLString) else { throw SkillError.invalidURL }
-        return rawURL
-    }
 }
 
 // MARK: - Errors
@@ -1995,6 +1945,7 @@ enum SkillError: LocalizedError {
     case invalidContent
     case noSkillMDInArchive
     case invalidArchive
+    case githubSourceResolutionFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -2003,6 +1954,7 @@ enum SkillError: LocalizedError {
         case .invalidContent: return "The downloaded file is empty or not valid text."
         case .noSkillMDInArchive: return "No SKILL.md found in the archive."
         case .invalidArchive: return "Could not read the archive file."
+        case .githubSourceResolutionFailed(let reason): return reason
         }
     }
 }
