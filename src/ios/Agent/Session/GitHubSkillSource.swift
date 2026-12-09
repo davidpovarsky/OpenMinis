@@ -106,10 +106,10 @@ enum GitHubSkillSource {
         }
 
         func resolved(refName: String, commit: String) throws -> Resolved {
-            guard GitHubSkillSource.validSHA(commit), tail == refName || tail.hasPrefix(refName + "/") else {
+            guard GitHubSkillSource.validSHA(commit),
+                  var path = GitHubSkillSource.pathFollowing(refName: refName, in: tail) else {
                 throw ResolutionError.invalidResponse
             }
-            var path = tail == refName ? "" : String(tail.dropFirst(refName.count + 1))
             if path != "SKILL.md", !path.hasSuffix("/SKILL.md") {
                 path = path.isEmpty ? "SKILL.md" : path + "/SKILL.md"
             }
@@ -133,6 +133,19 @@ enum GitHubSkillSource {
 
     private struct GitCommit: Decodable {
         let sha: String
+    }
+
+    /// Git ref names are byte-exact. Swift String equality and prefix checks
+    /// consider NFC/NFD spellings equal, which can select a different Git ref.
+    /// Drop UTF-8 bytes only after an exact ref plus slash boundary is verified.
+    private static func pathFollowing(refName: String, in tail: String) -> String? {
+        let bytes = tail.utf8
+        let refBytes = refName.utf8
+        guard bytes.starts(with: refBytes) else { return nil }
+        let remainder = bytes.dropFirst(refBytes.count)
+        if remainder.isEmpty { return "" }
+        guard remainder.first == 0x2f else { return nil }
+        return String(decoding: remainder.dropFirst(), as: UTF8.self)
     }
 
     private static func validSHA(_ value: String) -> Bool {
@@ -167,17 +180,18 @@ enum GitHubSkillSource {
                 await fetchJSON(location.api("git/matching-refs/\(namespace)/\(first)")))
             let prefix = "refs/\(namespace)/"
             for reference in refs {
-                guard reference.ref.hasPrefix(prefix), validSHA(reference.object.sha) else {
+                let refBytes = reference.ref.utf8
+                guard refBytes.starts(with: prefix.utf8), validSHA(reference.object.sha) else {
                     throw ResolutionError.invalidResponse
                 }
-                let name = String(reference.ref.dropFirst(prefix.count))
+                let name = String(decoding: refBytes.dropFirst(prefix.utf8.count), as: UTF8.self)
                 guard !name.isEmpty else { throw ResolutionError.invalidResponse }
-                if location.tail == name || location.tail.hasPrefix(name + "/") {
+                if pathFollowing(refName: name, in: location.tail) != nil {
                     matches.append((name, reference.object))
                 }
             }
         }
-        guard let longest = matches.map({ $0.name.count }).max() else {
+        guard let longest = matches.map({ $0.name.utf8.count }).max() else {
             // GitHub permalink abbreviations still require an actual commit
             // lookup; an unknown branch is never guessed from path components.
             if location.namespace == nil, (7..<40).contains(first.count),
@@ -191,7 +205,7 @@ enum GitHubSkillSource {
             }
             throw ResolutionError.unknownRevision
         }
-        let selected = matches.filter { $0.name.count == longest }
+        let selected = matches.filter { $0.name.utf8.count == longest }
         let identities = Set(selected.map { $0.object.type + ":" + $0.object.sha.lowercased() })
         guard identities.count == 1, let match = selected.first else {
             throw ResolutionError.ambiguousRevision

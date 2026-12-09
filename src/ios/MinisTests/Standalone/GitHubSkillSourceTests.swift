@@ -35,9 +35,11 @@ struct GitHubSkillSourceTests {
     }
 
     static func main() async {
+        let selected = CommandLine.arguments.dropFirst().first
         var passed = 0
         var failed = 0
         func test(_ name: String, _ body: () async throws -> Void) async {
+            if let selected, selected != name { return }
             do { try await body(); passed += 1; print("PASS \(name)") }
             catch { failed += 1; print("FAIL \(name): \(error)") }
         }
@@ -207,6 +209,22 @@ struct GitHubSkillSourceTests {
             let source = try await resolve("https://github.com/example/skills/blob/\(commitA)/literal%2520value%23tag/SKILL.md", api)
             try require(source.filePath == "literal%20value#tag/SKILL.md", "authored percent was decoded twice")
             try require(source.rawURL.fragment == nil && source.rawURL.absoluteString.contains("literal%2520value%23tag"), "literal data changed URL structure")
+        }
+
+        await test("Git refs preserve NFC versus NFD byte identity") {
+            let nfc = "release/caf\u{00e9}"
+            let nfd = "release/cafe\u{0301}"
+            let refs = list(reference("refs/heads/" + nfc, commitA),
+                            reference("refs/heads/" + nfd, commitB))
+            for (name, expectedCommit) in [(nfc, commitA), (nfd, commitB)] {
+                let api = FixtureAPI([
+                    apiBase + "git/matching-refs/heads/release": refs,
+                    apiBase + "git/matching-refs/tags/release": "[]"
+                ])
+                let source = try await resolve("https://github.com/example/skills/blob/\(name)/cherri/SKILL.md", api)
+                try require(source.commit == expectedCommit, "Git ref normalization changed commit identity")
+                try require(source.filePath == "cherri/SKILL.md", "UTF-8 ref boundary changed the file path")
+            }
         }
 
         await test("unrelated page is rejected before network") {
