@@ -98,7 +98,7 @@ import java.io.ByteArrayOutputStream
  *  for this session never appeared in the `/` picker even though the
  *  prompt-injection path ([SkillRepository.skillPromptFragment]) already
  *  honored the override — the agent knew about the skill but the user
- *  couldn't surface it via slash. (DM 𝙓𝙄𝙉 304891.)
+ *  couldn't surface it via slash.
  */
 internal fun ChatViewModel.filteredSlashCommands(): List<SlashCommand> {
     val filter = _slashFilter.value.lowercase()
@@ -109,8 +109,8 @@ internal fun ChatViewModel.filteredSlashCommands(): List<SlashCommand> {
             )
             "memory" -> cmd.copy(
                 subtitle = context.getString(
-                    if (_memoryEnabled.value) R.string.slash_memory_writes_on
-                    else R.string.slash_memory_writes_off,
+                    if (_memoryEnabled.value) R.string.slash_memory_on
+                    else R.string.slash_memory_off,
                 ),
             )
             "thinking" -> cmd.copy(

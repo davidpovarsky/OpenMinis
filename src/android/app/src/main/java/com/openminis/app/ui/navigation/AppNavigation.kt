@@ -7,6 +7,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -23,7 +28,9 @@ import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.compose.ui.window.DialogProperties
 import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
+// [FEAT-261105-12] Not androidx's composable: this one mirrors whitelisted
+// settings routes under ar/fa (see SettingsRtl). Same parameters.
+import com.openminis.app.i18n.composable
 import androidx.navigation.compose.dialog
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
@@ -52,7 +59,6 @@ import com.openminis.app.ui.sandbox.RootfsManagementScreen
 import com.openminis.app.ui.settings.EnvironmentVariablesScreen
 import com.openminis.app.ui.settings.AppearanceScreen
 import com.openminis.app.ui.settings.SettingsScreen
-import com.openminis.app.ui.settings.SystemPermissionsScreen
 import com.openminis.app.ui.settings.SessionStorageDetailScreen
 import com.openminis.app.ui.settings.SkillDetailScreen
 import com.openminis.app.ui.settings.StorageManagementScreen
@@ -77,6 +83,7 @@ import com.openminis.app.sandbox.RootfsManager
 import com.openminis.app.sandbox.TerminalSession
 import com.openminis.app.ui.terminal.TerminalScreen
 import com.openminis.app.ui.onboarding.OnboardingModelSelectionScreen
+import kotlinx.coroutines.flow.first
 
 // T342: Material 3 motion easing curves. Compose-Material3 (1.3.x) ships
 // `MotionScheme` only in 1.4-alpha; mirror the spec values directly so we
@@ -84,6 +91,9 @@ import com.openminis.app.ui.onboarding.OnboardingModelSelectionScreen
 // Source: m3.material.io/styles/motion/easing-and-duration/tokens-specs
 private val EmphasizedDecelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
 private val EmphasizedAccelerate = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
+
+/** [FEAT-261103-01] The settings list's width beside its page on a pad. */
+private val SETTINGS_SPLIT_LIST_WIDTH = 360.dp
 
 object Routes {
     const val SESSION_LIST = "sessions"
@@ -108,14 +118,42 @@ object Routes {
     const val AGENT_LOOP_MODELS = "agent_loop_models"
     const val MODEL_ENTRY_DETAIL = "model_entry/{instanceId}/{entryId}"
     const val ADD_CUSTOM_MODEL = "add_custom_model/{instanceId}"
+    // [PAR-261111-03] Add Custom Model in its voice mode, from Voice Services.
+    const val ADD_CUSTOM_VOICE = "add_custom_voice/{instanceId}"
     const val STORAGE = "storage"
+    const val BACKUP = "backup"
+    /**
+     * [T-onboarding-restore-link] One-shot key the caller sets on its own
+     * savedStateHandle before navigating to [BACKUP] to open on a given tab.
+     * A handle value rather than a route argument: the BACKUP route string is
+     * matched verbatim by getBackStackEntry / pop-to-BACKUP in the restore
+     * browse flow, and an optional argument would change its pattern.
+     */
+    const val BACKUP_INITIAL_TAB_KEY = "backup_initial_tab"
+    const val BACKUP_DESTINATIONS = "backup_destinations"
+    const val BACKUP_HISTORY_DETAIL = "backup_history_detail"
+    const val BACKUP_DESTINATION_BROWSE = "backup_destination_browse"
+    const val RESTORE_BROWSE = "restore_browse"
+    // [T-android-restore-server-list] The servers you can restore FROM, plus
+    // an Add Server entry. Separate from BACKUP_DESTINATIONS, which is the
+    // editable management screen for the same servers.
+    const val RESTORE_SERVERS = "restore_servers"
     const val SESSION_STORAGE_DETAIL = "session_storage/{sessionId}"
+    // [FEAT-261121-07] What the file Trash holds, and one deletion of it.
+    const val FILE_TRASH = "file_trash"
+    const val FILE_TRASH_BATCH = "file_trash_batch/{batchId}"
+    fun fileTrashBatch(batchId: String) = "file_trash_batch/$batchId"
     const val ROOTFS_MANAGEMENT = "rootfs_management"
     const val MIRROR_CATEGORY_DETAIL = "mirror_category/{categoryKey}"
     fun mirrorCategoryDetail(categoryKey: String) = "mirror_category/$categoryKey"
     const val FILE_BROWSER = "file_browser"
     const val FILE_PREVIEW = "file_preview"
     const val ENV_VARS = "env_vars"
+    const val NETWORK = "network"
+    // [FEAT-261021-04] The other pages of Settings > Network.
+    const val NETWORK_TAILSCALE = "network_tailscale"
+    const val NETWORK_PROXIES = "network_proxies"
+    const val CONTAINER_DNS = "container_dns"
     const val SKILLS = "skills"
     const val SKILL_DETAIL = "skill/{skillId}"
     const val SKILL_FILE = "skill_file/{skillId}/{relativePath}"
@@ -141,9 +179,21 @@ object Routes {
         return if (params.isEmpty()) "terminal" else "terminal?${params.joinToString("&")}"
     }
     /** Chat-files browser: opens FileBrowser rooted at /var/minis for the session. */
-    const val CHAT_FILES = "chat_files/{sessionId}"
-    fun chatFiles(sessionId: String) = "chat_files/$sessionId"
+    const val CHAT_FILES = "chat_files/{sessionId}?path={path}"
+    /** [path]: optional Linux folder to open at (a tapped minis:// folder link). */
+    fun chatFiles(sessionId: String, path: String? = null) =
+        if (path == null) "chat_files/$sessionId" else "chat_files/$sessionId?path=${android.net.Uri.encode(path)}"
+    /** [T-agent-transcript-page] Full-screen read-only agent (child) transcript. */
+    const val AGENT_TRANSCRIPT = "agent_transcript/{sessionId}"
+    fun agentTranscript(sessionId: String) = "agent_transcript/$sessionId"
     const val MEMORY = "memory"
+    /** [T-p2-agent-settings] Settings › Agents. */
+    const val AGENTS = "agents"
+    // [T-sub-agents-v1] The roster the main model delegates to by name.
+    const val SUB_AGENTS = "sub_agents"
+    const val SUB_AGENT_DETAIL = "sub_agent/{agentId}"
+    /** [T-tools-granular-switches] Settings > Agent Runtime > Tools. */
+    const val AGENT_TOOLS = "agent_tools"
     /** [T-mcp-integration-android] MCP Integrations management screen. */
     const val MCP = "mcp"
     /** [T-soul-md] SOUL.md editor. */
@@ -156,14 +206,22 @@ object Routes {
      * binder protocol + client SDK).
      */
     const val SHIZUKU = "shizuku"
-    /** T323: System Permissions (Accessibility service status, etc.). */
+    /**
+     * T323: System Permissions. [FEAT-261104-07] Now an alias that opens
+     * [PERMISSIONS] at its "Device control" group; kept for deep links.
+     */
     const val SYSTEM_PERMISSIONS = "system_permissions"
     const val USAGE_STATS = "usage_stats"
     const val LOGS = "logs"
     const val LOG_DETAIL = "log_detail/{fileName}"
+    /** [T-config-readable] Logs → Config Changes → one record. */
+    const val CONFIG_AUDIT_DETAIL = "config_audit_detail/{auditId}"
     const val APPEARANCE = "appearance"
     const val BACKGROUND = "background"
     const val ABOUT = "about"
+    /** [FEAT-261115-03] One Settings section another module registered: minis://settings/ext/<id>. */
+    const val SETTINGS_EXTENSION = "settings_ext/{extId}"
+    fun settingsExtension(id: String) = "settings_ext/${android.net.Uri.encode(id)}"
     const val ONBOARDING_MODELS = "onboarding_models"
     /** T219-2: Mount external folders settings + detail. */
     const val MOUNTED_FOLDERS = "mounted_folders"
@@ -175,14 +233,22 @@ object Routes {
     fun sharedFoldersDetail(folderId: String) = "shared_folders_detail/$folderId"
     /** [T-android-scheduled-tasks-design] Scheduled tasks list + editor. */
     const val SCHEDULED_TASKS = "scheduled_tasks"
-    const val SCHEDULED_TASK_EDIT = "scheduled_tasks/edit?taskId={taskId}"
+    // [FEAT-261126-02] targetKind / sessionId: optional prefill for a new task
+    // (the home list's Schedule submenu); see ScheduledTaskPrefill.
+    const val SCHEDULED_TASK_EDIT =
+        "scheduled_tasks/edit?taskId={taskId}&targetKind={targetKind}&sessionId={sessionId}"
     fun scheduledTaskEdit(taskId: String? = null): String =
         if (taskId == null) "scheduled_tasks/edit" else "scheduled_tasks/edit?taskId=$taskId"
     // [T-android-scheduled-tasks-run-records] per-task execution log.
+    fun scheduledTaskNew(
+        kind: com.openminis.app.ui.scheduled.ScheduledTargetKind,
+        sessionId: String?,
+    ): String = com.openminis.app.ui.scheduled.ScheduledTaskPrefill.newTaskRoute(kind, sessionId)
     const val SCHEDULED_TASK_RUNS = "scheduled_tasks/runs/{taskId}"
     fun scheduledTaskRuns(taskId: String): String = "scheduled_tasks/runs/$taskId"
 
     fun logDetail(fileName: String) = "log_detail/$fileName"
+    fun configAuditDetail(auditId: String) = "config_audit_detail/$auditId"
     fun sessionStorageDetail(sessionId: String) = "session_storage/$sessionId"
     fun memoryFileEdit(fileName: String, isGlobal: Boolean) = "memory_file/$fileName/$isGlobal"
     fun chat(sessionId: String) = "chat/$sessionId"
@@ -201,11 +267,18 @@ object Routes {
     fun modelEntryDetail(instanceId: String, entryId: String) =
         "model_entry/${android.net.Uri.encode(instanceId)}/${android.net.Uri.encode(entryId)}"
     fun addCustomModel(instanceId: String) = "add_custom_model/$instanceId"
+    fun addCustomVoice(instanceId: String) = "add_custom_voice/$instanceId"
 }
 
 /** Holder for file preview navigation state (not serializable via nav args). */
 internal object FilePreviewHolder {
     var currentItem: FileItem? = null
+    /**
+     * The chat the previewed file was opened from, when there is one: a
+     * minis:// link inside a previewed markdown document resolves against
+     * that session's attachments / workspace, as it does in the chat.
+     */
+    var currentSessionId: String? = null
     var fileBrowserViewModel: FileBrowserViewModel? = null
 }
 
@@ -234,6 +307,12 @@ fun AppNavigation(
 
     // Handle initial deep link after composition
     LaunchedEffect(initialDeepLink) {
+        // This effect runs in the frame the NavHost mounts, while the start
+        // destination is still below RESUMED, and safeNavigate would drop the
+        // call: a link opened on a cold start would land on the home screen.
+        if (initialDeepLink != null && initialDeepLink !is DeepLinkAction.Unknown) {
+            navController.awaitCurrentEntryResumed()
+        }
         when (initialDeepLink) {
             is DeepLinkAction.OpenTerminal -> {
                 navController.safeNavigate(Routes.terminal(initialDeepLink.initCommand))
@@ -308,6 +387,23 @@ fun AppNavigation(
         if (hasDeepLink) return@LaunchedEffect
         val hasPendingShare =
             com.openminis.app.share.ShareCoordinator.bufferVersion.value > 0
+        // [T-android-share-routing] A cold start that carries a share always
+        // opens a NEW draft addressed to it, whatever the launch mode (mirrors
+        // iOS). Auto mode used to resume a recent chat and pour the share
+        // into it - the cross-session mix-up - and Auto with no sessions yet
+        // returned early and stranded it on the list. Decided first, before
+        // any suspending read, so this NavHost navigation wins the race with
+        // the scaffold's router (which waits for RESUMED); if the scaffold
+        // did route it, a chat is already open for it: navigate nowhere.
+        if (hasPendingShare) {
+            val draft = newDraftSessionId()
+            if (com.openminis.app.share.ShareCoordinator.addressTo(draft)) {
+                navController.navigate(Routes.chat(draft)) {
+                    popUpTo(Routes.SESSION_LIST) { inclusive = false }
+                }
+            }
+            return@LaunchedEffect
+        }
         val rawMode = getAppearancePrefs(context).getInt(KEY_LAUNCH_SESSION, 0)
         // Hang-detector circuit breaker: if the previous launches racked up
         // ≥3 main-thread hangs, force mode = 3 (home) so we don't reopen
@@ -337,20 +433,69 @@ fun AppNavigation(
             com.openminis.app.diagnostics.LaunchCycleBeacon.shouldForceHomeOnLaunch()
         ) 3 else rawMode
         val autoThresholdMs = 15L * 60 * 1000
+        // [T-android-first-launch-lands-home] Read once, before the mode
+        // branches: "is this device set up at all?" is the question that
+        // outranks the launch preference.
+        val hasAnySession = chatRepository.dao.listSessions().isNotEmpty()
+        // [T-android-hang-false-positive] Wait for the provider config to load
+        // by SUSPENDING, bounded, instead of blocking the main thread: the
+        // getter used to take configLock and waited up to 21 s behind a
+        // saveConfig. If the load never completes (unreadable store), fall
+        // through after the bound and read what is published, as before.
+        kotlinx.coroutines.withTimeoutOrNull(2_000) { providerRepository.awaitConfigLoaded() }
+        val hasAnyProvider = providerRepository.instances.isNotEmpty()
+        // [XSessionDiag] Hypothesis 1 context: which launch mode actually applied.
+        // rawMode is the user's preference (0 = auto, the default); mode is what
+        // survived the force-home circuit breakers. Without this line a log that
+        // lacks the "launch/auto" entry below is ambiguous — it could mean the
+        // auto branch was not taken, or that this whole resolver never ran.
+        com.openminis.app.logging.AppLogger.info(
+            "XSessionDiag",
+            "[XSessionDiag] launch/mode: rawMode=$rawMode effectiveMode=$mode " +
+                "hasPendingShare=$hasPendingShare hasAnySession=$hasAnySession " +
+                "hasAnyProvider=$hasAnyProvider",
+        )
         val target: String? = when {
-            // T185: if a system share is buffered and the configured launch
-            // mode would leave us on the session list (mode 3 = Home), the
-            // ChatScreen consumer never mounts and the buffer expires —
-            // exactly the symptom from the bug report. Force a new draft
-            // chat so the share lands in a composer.
-            hasPendingShare && mode == 3 -> Routes.chat("__new__${java.util.UUID.randomUUID()}")
-            mode == 1 -> chatRepository.dao.listSessions().firstOrNull()?.let { Routes.chat(it.id) }
+            // [T-android-first-launch-lands-home] Nothing configured AND no
+            // history: land on Home whatever the mode says. Mode 2 ("always a
+            // new chat") is a real preference, but on a device with no provider
+            // it opens a composer that cannot send — and hides the onboarding
+            // steps that explain why. Once the user has either a session or a
+            // provider, their preference is honoured again.
+            !hasAnySession && !hasAnyProvider -> null
+            mode == 1 -> chatRepository.dao.listSessions().firstOrNull { !it.isChild }?.let { Routes.chat(it.id) }
             mode == 2 -> Routes.chat("__new__${java.util.UUID.randomUUID()}")
             mode == 3 -> null
             else -> {
-                val latest = chatRepository.dao.listSessions().firstOrNull()
-                val fresh = latest != null && System.currentTimeMillis() - latest.updatedAt < autoThresholdMs
-                if (fresh) Routes.chat(latest!!.id) else Routes.chat("__new__${java.util.UUID.randomUUID()}")
+                // [T-android-first-launch-lands-home] No history → Home, not a
+                // fresh draft. Auto mode is the DEFAULT, and it used to fall
+                // through to a new chat here: a device with providers but no
+                // sessions yet opened straight into an empty composer instead
+                // of the list. "Resume what I was doing" has nothing to resume
+                // when nothing was ever done.
+                // [T-child-session-leak] "Resume what I was doing" must never
+                // land in a hidden agent child session.
+                val latest = chatRepository.dao.listSessions().firstOrNull { !it.isChild }
+                    ?: return@LaunchedEffect
+                val fresh = System.currentTimeMillis() - latest.updatedAt < autoThresholdMs
+                // [XSessionDiag] Hypothesis 1: auto mode silently RESUMES the most
+                // recently updated session, so a restored backup whose updatedAt is
+                // the iPhone's own timestamp can look "fresh" and be presented as
+                // the landing chat — the user believes they are in a new chat.
+                // Logs the exact inputs to the freshness test and where it navigated.
+                // Runs once per cold start; no measurable cost.
+                run {
+                    val now = System.currentTimeMillis()
+                    com.openminis.app.logging.AppLogger.info(
+                        "XSessionDiag",
+                        "[XSessionDiag] launch/auto: candidate=${latest.id.take(8)} " +
+                            "title=${latest.title?.take(24)} " +
+                            "updatedAt=${latest.updatedAt} now=$now " +
+                            "ageMs=${now - latest.updatedAt} thresholdMs=$autoThresholdMs " +
+                            "fresh=$fresh -> ${if (fresh) "RESUME_EXISTING" else "NEW_DRAFT"}",
+                    )
+                }
+                if (fresh) Routes.chat(latest.id) else Routes.chat("__new__${java.util.UUID.randomUUID()}")
             }
         }
         if (target != null) {
@@ -373,18 +518,27 @@ fun AppNavigation(
         }
     }
 
-    // T185: warm-share fallback — if a share lands while the user is sitting
-    // on the session list (cold-start with mode 3 that raced past the launch
-    // resolver, or onNewIntent re-fires processPendingShare), route into a
-    // fresh chat so ChatScreen's existing LaunchedEffect(shareBufferVersion)
-    // can drain it. The drain itself is idempotent: consumeBuffer is one-shot,
-    // so a ChatScreen already in the backstack won't double-inject.
+    // [T-android-share-routing] Warm-share fallback for screens that do NOT
+    // host the chat scaffold (settings, editors, ...). The two scaffold routes
+    // (`sessions`, `chat/{id}`) route a share themselves from what is actually
+    // visible - see ChatSplitScaffold. Here the user is elsewhere, so open a
+    // new draft addressed to the share.
+    //
+    // T185 decided this from `route == sessions`, which the two-pane layout
+    // broke (the list can show under `chat/{id}`), and went through
+    // safeNavigate, which DROPS the call unless the entry is RESUMED - the
+    // state an onNewIntent share often arrives in. Wait for RESUMED instead.
     val shareBufferVersion by com.openminis.app.share.ShareCoordinator.bufferVersion.collectAsState()
     LaunchedEffect(shareBufferVersion) {
         if (shareBufferVersion == 0) return@LaunchedEffect
-        val current = navController.currentDestination?.route ?: return@LaunchedEffect
-        if (current == Routes.SESSION_LIST) {
-            navController.safeNavigate(Routes.chat("__new__${java.util.UUID.randomUUID()}")) {
+        if (!com.openminis.app.share.ShareCoordinator.hasUnaddressedShare()) return@LaunchedEffect
+        val entry = navController.currentBackStackEntry ?: return@LaunchedEffect
+        val route = entry.destination.route
+        if (route == Routes.SESSION_LIST || route == Routes.CHAT) return@LaunchedEffect
+        entry.lifecycle.currentStateFlow.first { it.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) }
+        val draft = newDraftSessionId()
+        if (com.openminis.app.share.ShareCoordinator.addressTo(draft)) {
+            navController.navigate(Routes.chat(draft)) {
                 popUpTo(Routes.SESSION_LIST) { inclusive = false }
             }
         }
@@ -396,41 +550,48 @@ fun AppNavigation(
      // chat so ChatScreen's LaunchedEffect consumes the pending state on
      // first composition — no sessions-list flash, no launch-session
      // preference detour.
-    val htmlShortcut = initialDeepLink as? DeepLinkAction.OpenHtmlPreview
     // App-icon quick action cold start: mount NavHost directly at a fresh
     // draft chat, seeding the pending action so ChatScreen consumes it on
-    // its first LaunchedEffect tick. Mirrors the htmlShortcut path —
+    // its first LaunchedEffect tick. Mirrors the html shortcut path -
     // avoids a sessions-list flash and a duplicate back-stack entry.
-    val quickActionStart: String? = when (initialDeepLink) {
-        is DeepLinkAction.NewVoiceChat -> {
-            DeepLinkCoordinator.setPendingChatAction(
-                DeepLinkCoordinator.ChatAction.START_VOICE,
-            )
-            Routes.chat("__new__${java.util.UUID.randomUUID()}")
-        }
-        is DeepLinkAction.NewCameraChat -> {
-            DeepLinkCoordinator.setPendingChatAction(
-                DeepLinkCoordinator.ChatAction.OPEN_CAMERA,
-            )
-            Routes.chat("__new__${java.util.UUID.randomUUID()}")
-        }
-        is DeepLinkAction.NewChat -> Routes.chat("__new__${java.util.UUID.randomUUID()}")
-        else -> null
+    //
+    // [FIX-261119-21] OpenMinis#585: decided once per launch. Worked out in
+    // the body it gave the nav host a new start destination and re-wrote the
+    // pending action on every recomposition (see ColdStartRoute). Saveable,
+    // so an activity re-created with the same intent keeps its route and
+    // does not open the camera or the voice panel a second time.
+    val startDestination: String = androidx.compose.runtime.saveable.rememberSaveable {
+        com.openminis.app.deeplink.ColdStartRoute
+            .plan(initialDeepLink, com.openminis.app.deeplink.ColdStartRoute::newDraftId)
+            ?.also(com.openminis.app.deeplink.ColdStartRoute::seed)
+            ?.route
+            ?: Routes.SESSION_LIST
     }
-    val startDestination = when {
-        htmlShortcut != null -> {
-            // Seed coordinator before NavHost composition so ChatScreen sees
-            // the pending state on its very first LaunchedEffect tick.
-            DeepLinkCoordinator.setPendingHtmlPreview(
-                htmlShortcut.sessionId,
-                htmlShortcut.resourcePath,
-                htmlShortcut.title,
-            )
-            Routes.chat(htmlShortcut.sessionId)
-        }
-        quickActionStart != null -> quickActionStart
-        else -> Routes.SESSION_LIST
+    // [FEAT-261103-01] On a pad, Settings keeps its list on the left beside the
+    // page it opened. The NavHost stays in the same place in the tree either
+    // way (the list is an `if` before it), so showing the list never rebuilds
+    // navigation.
+    val padSplit = shouldUseTwoPane()
+    val settingsBackStack by navController.currentBackStack.collectAsState()
+    val settingsRoutes = settingsBackStack.map { it.destination.route }
+    val settingsRow = if (padSplit) SettingsSplit.selectedRow(settingsRoutes) else null
+    val settingsPageId = if (padSplit) {
+        SettingsSplit.pageIndex(settingsRoutes)?.let { settingsBackStack[it].id }
+    } else {
+        null
     }
+    androidx.compose.runtime.SideEffect { SettingsSplit.pageEntryId = settingsPageId }
+    Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        if (settingsRow != null) {
+            Box(Modifier.width(SETTINGS_SPLIT_LIST_WIDTH).fillMaxHeight()) {
+                com.openminis.app.i18n.SettingsRtl.Provide(Routes.SETTINGS) {
+                    SettingsListPane(navController, split = true, selectedRow = settingsRow.ifEmpty { null })
+                }
+            }
+            androidx.compose.material3.VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        }
+    // The NavHost below is left at its old indentation on purpose: re-indenting
+    // its ~1000-line graph for this wrapper would bury the change.
     NavHost(
         navController = navController,
         startDestination = startDestination,
@@ -442,7 +603,8 @@ fun AppNavigation(
         // the active Material colorScheme also keeps the first frame
         // correct on cold start.
         modifier = Modifier
-            .fillMaxSize()
+            .weight(1f)
+            .fillMaxHeight()
             .background(MaterialTheme.colorScheme.background),
         // T342: Material 3 motion — shared-axis X transition.
         // Spec (m3.material.io/styles/motion/transitions):
@@ -488,34 +650,23 @@ fun AppNavigation(
             ) + fadeOut(animationSpec = tween(200, easing = EmphasizedAccelerate))
         },
     ) {
+        // [T-android-tablet-split] SESSION_LIST and CHAT both render the same
+        // ChatSplitScaffold; they differ only in which session it opens with.
+        //
+        // Keeping BOTH routes (rather than collapsing to one) is deliberate:
+        // `Routes.chat(id)` is navigated to from many places — deep links,
+        // share handoff, Move-to, the widget, notifications — and every one of
+        // them keeps working unchanged. On a phone the scaffold resolves to a
+        // single pane, so those pushes look and behave exactly as before.
         composable(Routes.SESSION_LIST) {
-            SessionListScreen(
+            ChatSplitScaffoldRoute(
+                initialSessionId = null,
+                navController = navController,
                 chatRepository = chatRepository,
                 providerRepository = providerRepository,
-                onSessionClick = { sessionId ->
-                    navController.safeNavigate(Routes.chat(sessionId))
-                },
-                onNewChat = { sessionId ->
-                    navController.safeNavigate(Routes.chat(sessionId))
-                },
-                onSettingsClick = {
-                    navController.safeNavigate(Routes.SETTINGS)
-                },
-                onAddProviderClick = {
-                    navController.safeNavigate(Routes.ADD_PROVIDER)
-                },
-                onSelectModelsClick = {
-                    navController.safeNavigate(Routes.ONBOARDING_MODELS)
-                },
-                onTerminalClick = {
-                    navController.safeNavigate(Routes.terminal())
-                },
-                onRootfsClick = {
-                    navController.safeNavigate(Routes.ROOTFS_MANAGEMENT)
-                },
-                onScheduledTasksClick = {
-                    navController.safeNavigate(Routes.SCHEDULED_TASKS)
-                },
+                memoryRepository = memoryRepository,
+                skillRepository = skillRepository,
+                mcpRepository = mcpRepository,
             )
         }
 
@@ -524,71 +675,196 @@ fun AppNavigation(
             arguments = listOf(navArgument("sessionId") { type = NavType.StringType }),
         ) { backStackEntry ->
             val sessionId = backStackEntry.arguments?.getString("sessionId") ?: return@composable
-            ChatScreen(
-                sessionId = sessionId,
+            ChatSplitScaffoldRoute(
+                initialSessionId = sessionId,
+                navController = navController,
                 chatRepository = chatRepository,
                 providerRepository = providerRepository,
                 memoryRepository = memoryRepository,
                 skillRepository = skillRepository,
                 mcpRepository = mcpRepository,
-                onBack = { navController.safePopBackStack() },
-                // [T-new-chat-menu-entry] Chat-menu "New Chat": same draft-id
-                // funnel as the session list / NewChat deep link — a fresh
-                // "__new__" route whose DB record is only created on first
-                // send, so abandoning it leaves no empty session. popUpTo
-                // removes the current chat from the stack (back → list) and
-                // a double-fire just replaces one unpersisted draft with
-                // another instead of stacking two chats.
-                onNewChat = {
-                    navController.safeNavigate(Routes.chat("__new__${java.util.UUID.randomUUID()}")) {
-                        popUpTo(Routes.SESSION_LIST) { inclusive = false }
-                        launchSingleTop = true
-                    }
-                },
-                onOpenTerminal = {
-                    navController.safeNavigate(Routes.terminal(sessionId = sessionId))
-                },
-                onOpenTerminalWithCommand = { command ->
-                    navController.safeNavigate(
-                        Routes.terminal(initCommand = command, sessionId = sessionId),
-                    )
-                },
-                onMoveToSession = { targetId ->
-                    navController.safeNavigate(Routes.chat(targetId)) {
-                        popUpTo(Routes.SESSION_LIST) { inclusive = false }
-                    }
-                },
-                onBrowseChatFiles = {
-                    navController.safeNavigate(Routes.chatFiles(sessionId))
-                },
-                onPreviewAttachment = { item ->
-                    FilePreviewHolder.currentItem = item
-                    navController.safeNavigate(Routes.FILE_PREVIEW)
-                },
-                onModelGroupsClick = { navController.safeNavigate(Routes.MODEL_GROUPS) },
             )
         }
 
-        composable(Routes.SETTINGS) {
-            SettingsScreen(
+        composable(Routes.SETTINGS) { entry ->
+            // [FEAT-261103-01] On a pad the list is beside this page already,
+            // and the first page opens on the right.
+            if (padSplit) {
+                SettingsSplitRoot(navController, entry)
+            } else {
+                SettingsListPane(navController, split = false)
+            }
+        }
+
+        composable(Routes.BACKUP) { entry ->
+            // Read once per entry and consumed, so a later visit from Settings
+            // opens on Backup again.
+            val initialTab = remember(entry) {
+                navController.previousBackStackEntry?.savedStateHandle
+                    ?.remove<Int>(Routes.BACKUP_INITIAL_TAB_KEY) ?: 0
+            }
+            com.openminis.app.ui.settings.backup.BackupAndRestoreScreen(
+                initialTab = initialTab,
                 onBack = { navController.safePopBackStack() },
-                onProvidersClick = { navController.safeNavigate(Routes.PROVIDER_LIST) },
-                onModelGroupsClick = { navController.safeNavigate(Routes.MODEL_GROUPS) },
-                onRootfsClick = { navController.safeNavigate(Routes.STORAGE) },
-                onEnvVarsClick = { navController.safeNavigate(Routes.ENV_VARS) },
-                onSkillsClick = { navController.safeNavigate(Routes.SKILLS) },
-                onTerminalClick = { navController.safeNavigate(Routes.terminal()) },
-                onMemoryClick = { navController.safeNavigate(Routes.MEMORY) },
-                onMcpClick = { navController.safeNavigate(Routes.MCP) },
-                onSoulClick = { navController.safeNavigate(Routes.SOUL) },
-                onPermissionsClick = { navController.safeNavigate(Routes.PERMISSIONS) },
-                onUsageClick = { navController.safeNavigate(Routes.USAGE_STATS) },
-                onAppearanceClick = { navController.safeNavigate(Routes.APPEARANCE) },
-                onBackgroundClick = { navController.safeNavigate(Routes.BACKGROUND) },
-                onLogsClick = { navController.safeNavigate(Routes.LOGS) },
-                onAboutClick = { navController.safeNavigate(Routes.ABOUT) },
-                onMountedFoldersClick = { navController.safeNavigate(Routes.MOUNTED_FOLDERS) },
-                onSharedFoldersClick = { navController.safeNavigate(Routes.SHARED_FOLDERS) },
+                onManageDestinations = { navController.safeNavigate(Routes.BACKUP_DESTINATIONS) },
+                onChooseRestoreServer = { navController.safeNavigate(Routes.RESTORE_SERVERS) },
+                onOpenHistoryRecord = { id ->
+                    navController.safeNavigate("${Routes.BACKUP_HISTORY_DETAIL}/$id")
+                },
+                onBrowseDestination = { name ->
+                    navController.safeNavigate(
+                        "${Routes.RESTORE_BROWSE}/" + android.net.Uri.encode(name),
+                    )
+                },
+            )
+        }
+
+        composable(
+            "${Routes.BACKUP_HISTORY_DETAIL}/{recordId}",
+            arguments = listOf(navArgument("recordId") { type = NavType.StringType }),
+        ) { entry ->
+            val id = entry.arguments?.getString("recordId").orEmpty()
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            val history = remember { com.openminis.app.backup.BackupHistory.get(ctx) }
+            // [T-android-backup-history-loader] Collected, not read. This used
+            // to be `remember(id) { history.records()... }` — i.e. read,
+            // decode and sanitize `records.json` while composing, on the way
+            // into the screen a user opens right after a backup finished.
+            val records by history.recordsFlow.collectAsState()
+            val loaded by history.loaded.collectAsState()
+            val record = remember(records, id) { records.firstOrNull { it.id == id } }
+            if (record == null) {
+                // "Not loaded yet" is NOT "removed": popping on that would
+                // close the screen the user just opened on a cold start. Leave
+                // only once the history is actually known.
+                LaunchedEffect(loaded, id) {
+                    if (loaded) navController.safePopBackStack() else history.ensureLoaded()
+                }
+            } else {
+                // The screen needs a ViewModel for the delete-with-files path
+                // (it talks to rclone); scoped to this entry so it dies with
+                // the screen.
+                val vm: com.openminis.app.ui.settings.backup.BackupViewModel =
+                    androidx.lifecycle.viewmodel.compose.viewModel()
+                com.openminis.app.ui.settings.backup.BackupHistoryDetailScreen(
+                    record = record,
+                    onBack = { navController.safePopBackStack() },
+                    onRemove = {
+                        history.remove(id)
+                        navController.safePopBackStack()
+                    },
+                    // [T-android-backup-delete-files-feedback] Await the
+                    // delete and hand the screen its outcome. This used to pop
+                    // on the same frame it called the ViewModel — and since the
+                    // ViewModel is scoped to THIS nav entry, popping cleared it
+                    // and cancelled `viewModelScope` before the IO block ran.
+                    // Nothing was deleted and nothing was said, which is the
+                    // "button does nothing" the user reported. The screen now
+                    // pops itself via onRemoved, once the record is really gone.
+                    onRemoveWithFiles = { vm.removeHistoryRecordWithFiles(id) },
+                    onRemoved = { navController.safePopBackStack() },
+                    onOpenDestination = { name ->
+                        navController.safeNavigate(
+                            "${Routes.BACKUP_DESTINATION_BROWSE}/" +
+                                android.net.Uri.encode(name),
+                        )
+                    },
+                )
+            }
+        }
+
+        composable(
+            "${Routes.BACKUP_DESTINATION_BROWSE}/{remoteName}",
+            arguments = listOf(navArgument("remoteName") { type = NavType.StringType }),
+        ) { entry ->
+            val name = entry.arguments?.getString("remoteName").orEmpty()
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            val remote = remember(name) {
+                com.openminis.app.backup.remote.RcloneRemoteStore(ctx).remote(name)
+            }
+            // [FIX-261029-02] A local folder has no rclone remote to list.
+            if (remote == null ||
+                com.openminis.app.backup.remote.RcloneRemoteStore.isLocalFolder(remote.backend)
+            ) {
+                // The destination was removed since the record was written.
+                LaunchedEffect(Unit) { navController.safePopBackStack() }
+            } else {
+                val vm: com.openminis.app.ui.settings.backup.BackupViewModel =
+                    androidx.lifecycle.viewmodel.compose.viewModel()
+                com.openminis.app.ui.settings.backup.BackupDestinationBrowseScreen(
+                    remote = remote,
+                    vm = vm,
+                    onBack = { navController.safePopBackStack() },
+                )
+            }
+        }
+
+        // [T-android-restore-server-list] Reached from the restore tab's
+        // "Choose from Server…" — always, configured or not. Picking a row
+        // (or finishing an add) continues to that server's package browser.
+        composable(Routes.RESTORE_SERVERS) {
+            com.openminis.app.ui.settings.backup.RestoreServersScreen(
+                onBack = { navController.safePopBackStack() },
+                onPickServer = { name ->
+                    navController.safeNavigate(
+                        "${Routes.RESTORE_BROWSE}/" + android.net.Uri.encode(name),
+                    )
+                },
+            )
+        }
+
+        composable(
+            "${Routes.RESTORE_BROWSE}/{remoteName}",
+            arguments = listOf(navArgument("remoteName") { type = NavType.StringType }),
+        ) { entry ->
+            val name = entry.arguments?.getString("remoteName").orEmpty()
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            val remote = remember(name) {
+                com.openminis.app.backup.remote.RcloneRemoteStore(ctx).remote(name)
+            }
+            if (remote == null) {
+                LaunchedEffect(Unit) { navController.safePopBackStack() }
+            } else {
+                // Scoped to the BACKUP entry so the browser and the restore
+                // screen share one ViewModel — the picked package has to be
+                // visible to the screen that restores it.
+                val parent = remember(entry) { navController.getBackStackEntry(Routes.BACKUP) }
+                val vm: com.openminis.app.ui.settings.backup.BackupViewModel =
+                    androidx.lifecycle.viewmodel.compose.viewModel(parent)
+                com.openminis.app.ui.settings.backup.RestoreBrowseScreen(
+                    remote = remote,
+                    vm = vm,
+                    onBack = { navController.safePopBackStack() },
+                    // [T-android-restore-picked-lands-home] Pop to BACKUP, not
+                    // one level up.
+                    //
+                    // This screen is reachable at two different depths:
+                    // BACKUP → RESTORE_BROWSE when a destination is tapped on
+                    // the restore tab, but BACKUP → RESTORE_SERVERS →
+                    // RESTORE_BROWSE when the user came through "Choose from
+                    // Server…". A single pop is right for the first and one
+                    // short for the second, so after a multi-GB download and
+                    // extract the user landed back on the server list — the
+                    // step BEFORE the one they just completed — with no sign
+                    // of the package they had waited for. It is on the Backup
+                    // screen, one more pop away, that the opened package and
+                    // its category checkboxes actually render.
+                    //
+                    // Popping to a named destination is depth-independent, so
+                    // a future third entry point cannot reintroduce this.
+                    onPicked = {
+                        navController.safePopBackStack(
+                            route = Routes.BACKUP,
+                            inclusive = false,
+                        )
+                    },
+                )
+            }
+        }
+
+        composable(Routes.BACKUP_DESTINATIONS) {
+            com.openminis.app.ui.settings.backup.RcloneDestinationsScreen(
+                onBack = { navController.safePopBackStack() },
             )
         }
 
@@ -699,6 +975,7 @@ fun AppNavigation(
                 instanceId = instanceId,
                 providerRepository = providerRepository,
                 onBack = { navController.safePopBackStack() },
+                onAddCustomVoice = { id -> navController.navigate(Routes.addCustomVoice(id)) },
             )
         }
 
@@ -843,14 +1120,54 @@ fun AppNavigation(
             )
         }
 
+        composable(
+            route = Routes.ADD_CUSTOM_VOICE,
+            arguments = listOf(navArgument("instanceId") { type = NavType.StringType }),
+        ) { backStackEntry ->
+            val instanceId = backStackEntry.arguments?.getString("instanceId") ?: return@composable
+            AddCustomModelScreen(
+                instanceId = instanceId,
+                providerRepository = providerRepository,
+                onBack = { navController.safePopBackStack() },
+                voiceMode = true,
+            )
+        }
+
         composable(Routes.STORAGE) {
+            // [T-android-storage-usage-cache] Scoped to this entry: it survives a
+            // trip to a session's detail page and back (no re-measure), and is
+            // dropped when the user leaves Storage.
+            val storageContext = androidx.compose.ui.platform.LocalContext.current
+            val storageVm: com.openminis.app.ui.settings.StorageUsageViewModel =
+                androidx.lifecycle.viewmodel.compose.viewModel(
+                    factory = com.openminis.app.ui.settings.StorageUsageViewModel.factory(storageContext, chatRepository),
+                )
             StorageManagementScreen(
-                chatDao = chatRepository.dao,
+                vm = storageVm,
                 onBack = { navController.safePopBackStack() },
                 onRootfsClick = { navController.safeNavigate(Routes.ROOTFS_MANAGEMENT) },
                 onSessionClick = { sessionId ->
                     navController.safeNavigate(Routes.sessionStorageDetail(sessionId))
                 },
+                onTrashClick = { navController.safeNavigate(Routes.FILE_TRASH) },
+            )
+        }
+
+        // [FEAT-261121-07] Settings > Storage > Trash > In Trash.
+        composable(Routes.FILE_TRASH) {
+            com.openminis.app.ui.fileguard.FileTrashScreen(
+                onBack = { navController.safePopBackStack() },
+                onOpenBatch = { navController.safeNavigate(Routes.fileTrashBatch(it)) },
+            )
+        }
+        composable(
+            route = Routes.FILE_TRASH_BATCH,
+            arguments = listOf(navArgument("batchId") { type = NavType.StringType }),
+        ) { backStackEntry ->
+            val batchId = backStackEntry.arguments?.getString("batchId") ?: return@composable
+            com.openminis.app.ui.fileguard.FileTrashBatchScreen(
+                batchId = batchId,
+                onBack = { navController.safePopBackStack() },
             )
         }
 
@@ -859,10 +1176,23 @@ fun AppNavigation(
             arguments = listOf(navArgument("sessionId") { type = NavType.StringType }),
         ) { backStackEntry ->
             val sessionId = backStackEntry.arguments?.getString("sessionId") ?: return@composable
+            // [T-android-storage-usage-cache] The list's ViewModel, when Storage
+            // is below us on the stack: this page's measurements update its row.
+            val storageVm = remember(backStackEntry) {
+                runCatching { navController.getBackStackEntry(Routes.STORAGE) }.getOrNull()
+            }?.let { parent ->
+                androidx.lifecycle.viewmodel.compose.viewModel<com.openminis.app.ui.settings.StorageUsageViewModel>(
+                    viewModelStoreOwner = parent,
+                    factory = com.openminis.app.ui.settings.StorageUsageViewModel.factory(
+                        androidx.compose.ui.platform.LocalContext.current, chatRepository,
+                    ),
+                )
+            }
             SessionStorageDetailScreen(
                 sessionId = sessionId,
                 chatDao = chatRepository.dao,
                 onBack = { navController.safePopBackStack() },
+                onMeasured = { id, minis, media -> storageVm?.onSessionMeasured(id, minis, media) },
                 onBrowseFiles = { rootPath ->
                     // [T-android-copy-abs-path-fullpath] This browser is rooted at
                     // the per-session host dir (filesDir/minis-sessions/<sid>),
@@ -893,6 +1223,11 @@ fun AppNavigation(
                     FilePreviewHolder.fileBrowserViewModel = FileBrowserViewModel(
                         rootPath = rootfs.rootfsDir,
                         rootLabel = "/",
+                        // [T-filebrowser-delete-symlink-target] The rows ARE the
+                        // Linux tree, so name them by their Linux path: delete
+                        // then knows /proc, /var/minis/skills… are bind targets,
+                        // and Copy Absolute Path gives what the shell sees.
+                        displayLinuxPrefix = "/",
                     )
                     navController.safeNavigate(Routes.FILE_BROWSER)
                 },
@@ -926,6 +1261,7 @@ fun AppNavigation(
                 onBack = { navController.safePopBackStack() },
                 onPreviewFile = { item ->
                     FilePreviewHolder.currentItem = item
+                    FilePreviewHolder.currentSessionId = null
                     navController.safeNavigate(Routes.FILE_PREVIEW)
                 },
             )
@@ -938,16 +1274,34 @@ fun AppNavigation(
         // so the user can navigate up out of /var/minis into the broader rootfs.
         composable(
             route = Routes.CHAT_FILES,
-            arguments = listOf(navArgument("sessionId") { type = NavType.StringType }),
+            arguments = listOf(
+                navArgument("sessionId") { type = NavType.StringType },
+                navArgument("path") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
+            ),
         ) { backStackEntry ->
             val context = androidx.compose.ui.platform.LocalContext.current
             val rootfs = RootfsManager.getInstance(context.applicationContext)
             val varMinis = java.io.File(rootfs.rootfsDir, "var/minis")
-            val sessionId = backStackEntry.arguments?.getString("sessionId") ?: return@composable
-            val vm = remember(rootfs.rootfsDir.absolutePath, varMinis.absolutePath, sessionId) {
+            // [FIX-261116-B-Android] Never a draft key: whoever built the route,
+            // the page shows the folder of the chat the draft became.
+            val sessionId = com.openminis.app.ui.chat.ChatViewModelStore.resolvePersistedId(
+                backStackEntry.arguments?.getString("sessionId") ?: return@composable,
+            )
+            // [T-minis-folder-link] A tapped folder link opens at that folder.
+            // The browser is rooted at the rootfs and lists through the PRoot
+            // resolver, so the Linux path maps onto the rootfs layout directly;
+            // the folder need not exist inside the rootfs tarball itself.
+            val folderPath = backStackEntry.arguments?.getString("path")
+                ?.trim('/')?.takeIf { it.isNotEmpty() }
+            val vm = remember(rootfs.rootfsDir.absolutePath, varMinis.absolutePath, sessionId, folderPath) {
                 FileBrowserViewModel(
                     rootPath = rootfs.rootfsDir,
-                    initialPath = varMinis.takeIf { it.exists() },
+                    initialPath = folderPath?.let { java.io.File(rootfs.rootfsDir, it) }
+                        ?: varMinis.takeIf { it.exists() },
                     rootLabel = "/",
                     // T121: route directory listings through PRootKernel bind
                     // mounts so /var/minis/{skills,memory,shared} resolve to
@@ -972,6 +1326,7 @@ fun AppNavigation(
                 onBack = { navController.safePopBackStack() },
                 onPreviewFile = { item ->
                     FilePreviewHolder.currentItem = item
+                    FilePreviewHolder.currentSessionId = sessionId
                     navController.safeNavigate(Routes.FILE_PREVIEW)
                 },
             )
@@ -999,10 +1354,39 @@ fun AppNavigation(
             ),
         ) {
             val item = FilePreviewHolder.currentItem ?: return@dialog
+            val previewSession = FilePreviewHolder.currentSessionId
             FilePreviewScreen(
                 item = item,
+                sessionId = previewSession,
                 onBack = { navController.safePopBackStack() },
+                // [FEAT-261111-08] Opened from the chat on screen (this is a dialog
+                // destination, the chat stays composed beneath): it may float.
+                onFloat = com.openminis.app.ui.floating.FloatingEntry.documentFloater(previewSession) {
+                    navController.safePopBackStack()
+                },
             )
+        }
+
+        composable(Routes.NETWORK) {
+            com.openminis.app.ui.settings.NetworkSettingsScreen(
+                onBack = { navController.safePopBackStack() },
+                providers = providerRepository.instances.map { com.openminis.app.ui.settings.NetworkProviderRow(it.id, it.label) },
+            )
+        }
+        composable(Routes.NETWORK_TAILSCALE) {
+            com.openminis.app.ui.settings.NetworkSettingsScreen(
+                onBack = { navController.safePopBackStack() },
+                page = com.openminis.app.ui.settings.NetworkPage.TAILSCALE,
+            )
+        }
+        composable(Routes.NETWORK_PROXIES) {
+            com.openminis.app.ui.settings.NetworkSettingsScreen(
+                onBack = { navController.safePopBackStack() },
+                page = com.openminis.app.ui.settings.NetworkPage.PROXIES,
+            )
+        }
+        composable(Routes.CONTAINER_DNS) {
+            com.openminis.app.ui.sandbox.ContainerDnsScreen(onBack = { navController.safePopBackStack() })
         }
 
         composable(Routes.ENV_VARS) {
@@ -1088,7 +1472,9 @@ fun AppNavigation(
         ) { backStackEntry ->
             val context = androidx.compose.ui.platform.LocalContext.current
             val initCommand = backStackEntry.arguments?.getString("initCommand")
+            // [FIX-261116-B-Android] As for the Files page: the real chat, not its draft key.
             val sessionId = backStackEntry.arguments?.getString("sessionId")
+                ?.let { com.openminis.app.ui.chat.ChatViewModelStore.resolvePersistedId(it) }
             val session = remember { TerminalSession(context.applicationContext) }
             TerminalScreen(
                 terminalSession = session,
@@ -1156,6 +1542,7 @@ fun AppNavigation(
                 // surface (the two managers share one binder slot, so a
                 // multi-backend abstraction was misleading).
                 onOpenPrivilegedBackend = { navController.safeNavigate(Routes.SHIZUKU) },
+                onOpenBackground = { navController.safeNavigate(Routes.BACKGROUND) },
             )
         }
 
@@ -1165,9 +1552,17 @@ fun AppNavigation(
             )
         }
 
+        // [FEAT-261104-07] System permissions was merged into Permissions'
+        // "Device control" group. The route stays as an alias, because
+        // minis://settings/system-permissions, the keep-online notifications and
+        // the repair prompt's tap all lead here: it opens Permissions with that
+        // group in view.
         composable(Routes.SYSTEM_PERMISSIONS) {
-            SystemPermissionsScreen(
+            OffloadPermissionScreen(
                 onBack = { navController.safePopBackStack() },
+                onOpenPrivilegedBackend = { navController.safeNavigate(Routes.SHIZUKU) },
+                onOpenBackground = { navController.safeNavigate(Routes.BACKGROUND) },
+                focusDeviceControl = true,
             )
         }
 
@@ -1191,8 +1586,83 @@ fun AppNavigation(
             )
         }
 
+        // [T-android-subagent-page-parity] AGENTS resolves to the roster page
+        // itself, not to a wrapper around it.
+        //
+        // The old AgentSettingsScreen held a link to this page plus a READ-ONLY
+        // mirror of the sub-model group — a setting iOS configures under
+        // Providers > Model Groups, not here. Once the switch moved onto the
+        // roster page (e905140cb), the wrapper carried nothing of its own and
+        // was purely an extra tap between the user and the thing they picked.
+        //
+        // Kept as a route rather than deleted: `minis://settings/agents` is a
+        // published deep link, so it must keep resolving.
+        composable(Routes.AGENTS) {
+            com.openminis.app.ui.settings.SubAgentsScreen(
+                onBack = { navController.safePopBackStack() },
+                onOpen = { id -> navController.navigate("sub_agent/$id") },
+            )
+        }
+
+        composable(Routes.SUB_AGENTS) {
+            com.openminis.app.ui.settings.SubAgentsScreen(
+                onBack = { navController.safePopBackStack() },
+                onOpen = { id -> navController.navigate("sub_agent/$id") },
+            )
+        }
+
+        composable(
+            Routes.SUB_AGENT_DETAIL,
+            arguments = listOf(navArgument("agentId") { type = NavType.StringType }),
+        ) { entry ->
+            com.openminis.app.ui.settings.SubAgentDetailScreen(
+                agentId = entry.arguments?.getString("agentId").orEmpty(),
+                onBack = { navController.safePopBackStack() },
+            )
+        }
+
+        composable(Routes.AGENT_TOOLS) {
+            com.openminis.app.ui.settings.AgentToolsSettingsScreen(
+                onBack = { navController.safePopBackStack() },
+            )
+        }
+
+        composable(
+            route = Routes.AGENT_TRANSCRIPT,
+            arguments = listOf(navArgument("sessionId") { type = NavType.StringType }),
+        ) { backStackEntry ->
+            val sessionId = backStackEntry.arguments?.getString("sessionId") ?: return@composable
+            com.openminis.app.ui.chat.AgentTranscriptScreen(
+                sessionId = sessionId,
+                onBack = { navController.safePopBackStack() },
+                // [FIX-261116-B-Android] File and folder links on the
+                // transcript open the same pages as in the main chat.
+                onPreviewFile = { owner, item ->
+                    FilePreviewHolder.currentItem = item
+                    FilePreviewHolder.currentSessionId = owner
+                    navController.safeNavigate(Routes.FILE_PREVIEW)
+                },
+                onBrowseFolder = { owner, path -> navController.safeNavigate(Routes.chatFiles(owner, path)) },
+            )
+        }
+
         composable(Routes.ABOUT) {
             AboutScreen(onBack = { navController.safePopBackStack() })
+        }
+
+        // [FEAT-261115-03] A registered extension section on its own page. The
+        // deep link already sends an unknown id to the Settings home; this only
+        // covers a section that went away while its page was in the back stack.
+        composable(Routes.SETTINGS_EXTENSION) { entry ->
+            com.openminis.app.ui.ext.SettingsExtensionScreen(
+                id = entry.arguments?.getString("extId").orEmpty(),
+                onBack = { navController.safePopBackStack() },
+                onMissing = {
+                    navController.navigate(Routes.SETTINGS) {
+                        popUpTo(Routes.SETTINGS_EXTENSION) { inclusive = true }
+                    }
+                },
+            )
         }
 
         composable(Routes.LOGS) {
@@ -1201,6 +1671,20 @@ fun AppNavigation(
                 onLogFileClick = { fileName ->
                     navController.safeNavigate(Routes.logDetail(fileName))
                 },
+                onConfigAuditEntryClick = { auditId ->
+                    navController.safeNavigate(Routes.configAuditDetail(auditId))
+                },
+            )
+        }
+
+        composable(
+            route = Routes.CONFIG_AUDIT_DETAIL,
+            arguments = listOf(navArgument("auditId") { type = NavType.StringType }),
+        ) { backStackEntry ->
+            val auditId = backStackEntry.arguments?.getString("auditId") ?: return@composable
+            com.openminis.app.ui.settings.ConfigAuditDetailScreen(
+                entryId = auditId,
+                onBack = { navController.safePopBackStack() },
             )
         }
 
@@ -1219,6 +1703,9 @@ fun AppNavigation(
             OnboardingModelSelectionScreen(
                 providerRepository = providerRepository,
                 onBack = { navController.safePopBackStack() },
+                onAddCustomModel = { instanceId ->
+                    navController.safeNavigate(Routes.addCustomModel(instanceId))
+                },
             )
         }
 
@@ -1259,16 +1746,30 @@ fun AppNavigation(
                     nullable = true
                     defaultValue = null
                 },
+                navArgument("targetKind") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
+                navArgument("sessionId") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
             ),
         ) { backStackEntry ->
             val taskId = backStackEntry.arguments?.getString("taskId")
             com.openminis.app.ui.scheduled.ScheduledTaskEditScreen(
                 taskId = taskId,
+                initialTargetKind = com.openminis.app.ui.scheduled.ScheduledTargetKind
+                    .fromRoute(backStackEntry.arguments?.getString("targetKind")),
+                initialSessionId = backStackEntry.arguments?.getString("sessionId"),
                 onBack = { navController.safePopBackStack() },
                 onOpenSession = { sessionId ->
                     navController.safeNavigate(Routes.chat(sessionId))
                 },
             )
         }
+    }
     }
 }

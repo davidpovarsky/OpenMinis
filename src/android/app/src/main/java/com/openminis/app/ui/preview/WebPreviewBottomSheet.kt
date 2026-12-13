@@ -7,10 +7,8 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
 import android.app.Activity
-import android.view.MotionEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -37,6 +35,7 @@ import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -50,10 +49,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollDispatcher
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -65,6 +69,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.openminis.app.logging.AppLogger
+import com.openminis.app.ui.theme.ChatColors
+import com.openminis.app.ui.components.MenuSymbols
+import com.openminis.app.ui.components.MenuItemIcon
 
 /**
  * Immersive 90%-tall bottom sheet that hosts a [WebViewHolder] for a
@@ -100,11 +107,17 @@ fun WebPreviewBottomSheet(
     /** Non-null enables the "Add to Home screen" menu item; binds the
      *  pinned shortcut to this session so it re-opens here. */
     pinSessionId: String? = null,
+    /**
+     * [FEAT-261111-08] Non-null shows the Floating Window button, and a long
+     * pull down (past [com.openminis.app.ui.floating.FloatingPullRules]) floats
+     * the page instead of closing it.
+     */
+    onFloat: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val view = LocalView.current
-    val darkTheme = isSystemInDarkTheme()
+    val darkTheme = ChatColors.isDark
 
     LaunchedEffect(holder) {
         holder.startIfNeeded()
@@ -131,10 +144,26 @@ fun WebPreviewBottomSheet(
             onDispose { }
         } else {
             val controller = WindowCompat.getInsetsController(window, view)
-            val previous = controller.isAppearanceLightStatusBars
             controller.isAppearanceLightStatusBars = !darkTheme
             onDispose {
-                controller.isAppearanceLightStatusBars = previous
+                // [T-android-preview-statusbar-leak] Restore to the value the
+                // THEME implies, not to a value captured on entry.
+                //
+                // isAppearanceLightStatusBars is a single mutable flag on the
+                // ACTIVITY window, and this sheet is not its only writer — the
+                // fullscreen preview writes it too, and the two overlap when
+                // the user swaps between them (ChatScreen swaps the sheet for
+                // the fullscreen dialog in one recomposition, so there is no
+                // guaranteed dispose-then-enter ordering across the siblings).
+                // A captured "previous" therefore restores whatever the OTHER
+                // screen happened to have set mid-swap, and the pair can settle
+                // on `true` — dark icons — while the app is on a dark
+                // background, leaving the status bar unreadable.
+                //
+                // Deriving the restore from `darkTheme` makes it idempotent and
+                // order-independent: whichever writer disposes last, the flag
+                // lands on the value the theme actually wants.
+                controller.isAppearanceLightStatusBars = !darkTheme
             }
         }
     }
@@ -145,6 +174,10 @@ fun WebPreviewBottomSheet(
             onDismiss()
         },
         sheetState = sheetState,
+        // [FIX-261103-05] The default 640dp cap left most of a tablet unused.
+        // A wide window (600dp and up) gets 85% of the app's width; a phone
+        // keeps the full width.
+        sheetMaxWidth = webPreviewSheetMaxWidth(androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp),
         dragHandle = null,
         containerColor = MaterialTheme.colorScheme.surface,
         // Sheet is full-height so the scrim region above the sheet collapses
@@ -206,6 +239,8 @@ fun WebPreviewBottomSheet(
                     openExternalFromSheet(context, holder.currentUrl)
                 },
                 onToggleDesktop = { holder.toggleDesktopMode() },
+                // [FEAT-261112-07] A sandbox / cached HTML page is a file.
+                onAddToChatInput = com.openminis.app.ui.chat.AddToChatInput.action(context, holder.currentUrl, close = onDismiss),
                 // TODO(webapp-hidden): WebApp "Pin to Home Screen" entry
                 // temporarily hidden — feature not yet validated/complete.
                 // Re-enable by removing the `@Suppress` block and restoring
@@ -221,6 +256,7 @@ fun WebPreviewBottomSheet(
                         )
                     }
                 } else null,
+                onFloat = onFloat,
                 onExpand = onExpandFullscreen?.let { expandCb ->
                     {
                         AppLogger.info("WebPreviewSheet", "expand → fullscreen")
@@ -232,35 +268,55 @@ fun WebPreviewBottomSheet(
             if (holder.isLoading) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp))
             }
-            Box(modifier = Modifier.fillMaxSize()) {
+            // [FIX-261103-05] Clip: on a Huawei tablet (API 31, Huawei WebView
+            // 114) the WebView painted white over the toolbar above it, so the
+            // sheet showed no title, close or menu.
+            // [FEAT-261102-02 Android] The page joins the sheet's nested scroll
+            // through this dispatcher: a pull down with the page at its top is
+            // handed to the sheet (PreviewSheetPullHandler), every other drag
+            // stays the page's.
+            val pullDispatcher = remember { NestedScrollDispatcher() }
+            // The AndroidView factory runs once: read the latest callback through this.
+            val currentOnFloat by androidx.compose.runtime.rememberUpdatedState(onFloat)
+            val pullConnection = remember { object : NestedScrollConnection {} }
+            val pullScope = rememberCoroutineScope()
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
+                    .nestedScroll(pullConnection, pullDispatcher),
+            ) {
                 AndroidView(
                     factory = {
                         // Issue #24: ModalBottomSheet's nested-scroll grabbed
                         // every vertical drag on the hosted WebView, so the
                         // user could never scroll the HTML report inside the
-                        // sheet (drag would either do nothing or try to drag
-                        // the sheet itself). AndroidView-hosted WebView does
-                        // not participate in Compose nested scroll, so the
-                        // sheet's drag handler wins by default. Mirror the
-                        // BrowserWebView fix: as soon as a finger touches the
-                        // WebView, ask every ancestor (the sheet included)
-                        // to stop intercepting; release on UP/CANCEL.
-                        holder.webView.setOnTouchListener { v, event ->
-                            when (event.actionMasked) {
-                                MotionEvent.ACTION_DOWN,
-                                MotionEvent.ACTION_MOVE,
-                                MotionEvent.ACTION_POINTER_DOWN ->
-                                    v.parent?.requestDisallowInterceptTouchEvent(true)
-                                MotionEvent.ACTION_UP,
-                                MotionEvent.ACTION_CANCEL ->
-                                    v.parent?.requestDisallowInterceptTouchEvent(false)
-                            }
-                            false
+                        // sheet. Every gesture therefore starts as the page's
+                        // (ancestors are told not to intercept); the handler
+                        // only gives the sheet a downward pull that starts
+                        // with the page at its top.
+                        val pull = PreviewSheetPullHandler(holder.webView, pullDispatcher, pullScope) { pulledPx ->
+                            val float = currentOnFloat ?: return@PreviewSheetPullHandler false
+                            val d = holder.webView.resources.displayMetrics.density
+                            val outcome = com.openminis.app.ui.floating.FloatingPullRules.outcome(
+                                pulled = pulledPx / d,
+                                dismissThreshold = Float.MAX_VALUE,
+                                containerHeight = holder.webView.height / d,
+                                floatAllowed = true,
+                            )
+                            if (outcome != com.openminis.app.ui.floating.FloatingPullRules.Outcome.FLOAT) return@PreviewSheetPullHandler false
+                            AppLogger.info("WebPreviewSheet", "long pull → float")
+                            float()
+                            true
                         }
+                        holder.webView.setOnTouchListener { _, event -> pull.onTouch(event) }
                         holder.webView
                     },
+                    // Hidden under the download pane: nothing to show, nothing to paint.
+                    update = { it.visibility = if (holder.download != null) android.view.View.INVISIBLE else android.view.View.VISIBLE },
                     modifier = Modifier.fillMaxSize(),
                 )
+                holder.download?.let { WebPreviewDownloadPane(holder, it) }
             }
         }
     }
@@ -286,6 +342,10 @@ internal fun WebPreviewToolbar(
     onExpand: (() -> Unit)?,
     /** Pad the row's top edge by the status-bar inset. */
     topInsetPadding: Boolean = false,
+    /** [FEAT-261111-08] Floating Window button, left of the menu. */
+    onFloat: (() -> Unit)? = null,
+    /** [FEAT-261112-07] Non-null (the page is a local file) shows "Add to Chat Input". */
+    onAddToChatInput: (() -> Unit)? = null,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
 
@@ -332,6 +392,13 @@ internal fun WebPreviewToolbar(
                 onClick = onStop,
             )
         }
+        if (onFloat != null) {
+            ToolbarIcon(
+                icon = Icons.Outlined.PictureInPictureAlt,
+                description = stringResource(R.string.floating_window),
+                onClick = onFloat,
+            )
+        }
         Box {
             ToolbarIcon(
                 icon = Icons.Default.MoreVert,
@@ -345,17 +412,29 @@ internal fun WebPreviewToolbar(
                 androidx.compose.material3.DropdownMenuItem(
                     text = { Text(stringResource(R.string.webpreview_open_external)) },
                     leadingIcon = {
-                        Icon(Icons.Default.OpenInBrowser, contentDescription = null)
+                        MenuItemIcon(MenuSymbols.OpenInBrowser)
                     },
                     onClick = {
                         menuOpen = false
                         onOpenExternal()
                     },
                 )
+                if (onAddToChatInput != null) {
+                    androidx.compose.material3.DropdownMenuItem(
+                        text = { Text(stringResource(R.string.add_to_chat_input)) },
+                        leadingIcon = {
+                            MenuItemIcon(MenuSymbols.AttachFileAdd)
+                        },
+                        onClick = {
+                            menuOpen = false
+                            onAddToChatInput()
+                        },
+                    )
+                }
                 androidx.compose.material3.DropdownMenuItem(
                     text = { Text(stringResource(R.string.webpreview_reload)) },
                     leadingIcon = {
-                        Icon(Icons.Default.Refresh, contentDescription = null)
+                        MenuItemIcon(MenuSymbols.Refresh)
                     },
                     onClick = {
                         menuOpen = false
@@ -370,11 +449,8 @@ internal fun WebPreviewToolbar(
                         )
                     },
                     leadingIcon = {
-                        Icon(
-                            if (desktopMode) Icons.Default.PhoneAndroid
-                            else Icons.Default.DesktopWindows,
-                            contentDescription = null,
-                        )
+                        MenuItemIcon(if (desktopMode) MenuSymbols.PhoneAndroid
+                            else MenuSymbols.DesktopWindows)
                     },
                     onClick = {
                         menuOpen = false
@@ -385,7 +461,7 @@ internal fun WebPreviewToolbar(
                     androidx.compose.material3.DropdownMenuItem(
                         text = { Text(stringResource(R.string.webpreview_open_fullscreen)) },
                         leadingIcon = {
-                            Icon(Icons.Default.Fullscreen, contentDescription = null)
+                            MenuItemIcon(MenuSymbols.Fullscreen)
                         },
                         onClick = {
                             menuOpen = false
@@ -397,7 +473,7 @@ internal fun WebPreviewToolbar(
                     androidx.compose.material3.DropdownMenuItem(
                         text = { Text(stringResource(R.string.webpreview_pin_to_home)) },
                         leadingIcon = {
-                            Icon(Icons.Default.AddToHomeScreen, contentDescription = null)
+                            MenuItemIcon(MenuSymbols.AddToHomeScreen)
                         },
                         onClick = {
                             menuOpen = false
@@ -431,6 +507,10 @@ private fun ToolbarIcon(
         )
     }
 }
+
+/** 85% of a wide app window; unbounded (full width) below 600dp. */
+internal fun webPreviewSheetMaxWidth(appWidthDp: Int): androidx.compose.ui.unit.Dp =
+    if (appWidthDp >= 600) (appWidthDp * 0.85f).dp else androidx.compose.ui.unit.Dp.Unspecified
 
 private fun findDialogWindow(view: android.view.View): android.view.Window? {
     var p: android.view.ViewParent? = view.parent

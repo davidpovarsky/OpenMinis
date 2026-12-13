@@ -12,6 +12,8 @@ struct ToolCallRecord {
     let unknownToolName: String?
     let toolCallId: String?
     let timestamp: TimeInterval
+    /// [FIX-261030-18] Class of an argument-validation error, or nil.
+    var validationSignature: String? = nil
 }
 
 enum LoopLevel: Equatable {
@@ -34,13 +36,23 @@ struct ToolLoopConfig {
     var unknownToolThreshold: Int
     var criticalThreshold: Int
     var globalCircuitBreakerThreshold: Int
+    /// [T-tool-title-reminder] Remind about a missing `tool_title` on the 1st,
+    /// (N+1)th, (2N+1)th… missing-title call: prompt the first time, then at
+    /// most once per N more, to keep the token cost negligible.
+    var toolTitleReminderEvery: Int
+    /// [FIX-261030-18] repeated_validation_error: the same argument-validation
+    /// error from one tool this many times in a row (arguments may differ)
+    /// appends a stop warning, again on every further multiple.
+    var repeatedValidationErrorThreshold: Int
 
     init(
         historySize: Int = 30,
         warningThreshold: Int = 10,
         unknownToolThreshold: Int = 10,
         criticalThreshold: Int = 20,
-        globalCircuitBreakerThreshold: Int = 30
+        globalCircuitBreakerThreshold: Int = 30,
+        toolTitleReminderEvery: Int = 10,
+        repeatedValidationErrorThreshold: Int = 3
     ) {
         // Auto-correct ordering so warning < critical < globalCircuitBreaker.
         let w = max(1, warningThreshold)
@@ -53,6 +65,8 @@ struct ToolLoopConfig {
         self.globalCircuitBreakerThreshold = g
         self.unknownToolThreshold = max(1, unknownToolThreshold)
         self.historySize = h
+        self.toolTitleReminderEvery = max(1, toolTitleReminderEvery)
+        self.repeatedValidationErrorThreshold = max(1, repeatedValidationErrorThreshold)
     }
 }
 
@@ -63,6 +77,13 @@ final class ToolLoopDetector {
     private var history: [ToolCallRecord] = []
     /// Map<warningKey, lastBucket> — used to throttle repeated warnings to once per N triggers.
     private var warningBuckets: [String: Int] = [:]
+    /// [T-tool-title-reminder] Cumulative count of titled tool calls that came
+    /// back without a `tool_title`. Cumulative, not windowed like `history`,
+    /// and cleared by `reset()` with everything else.
+    private var missingTitleCount = 0
+    /// [T-loop-reminder-scheduled-exempt] 1 after a scheduled-task fire, until
+    /// the next recorded call consumes it. Never above 1, never below 0.
+    private var scheduledFireExemption = 0
     private let lock = NSLock()
 
     init(config: ToolLoopConfig = ToolLoopConfig()) {
@@ -142,9 +163,19 @@ final class ToolLoopDetector {
         lock.lock()
         defer { lock.unlock() }
 
+        // [T-loop-reminder-scheduled-exempt] A scheduled fire's call is its
+        // expected repeat (the poll it exists to run): not counted, so fire
+        // after fire of the same command never adds up to a loop warning.
+        if scheduledFireExemption > 0 {
+            scheduledFireExemption -= 1
+            logger.info("loop-detector: \(toolName) exempted (scheduled fire) — not counted")
+            return .pass
+        }
+
         let argsHash = argsHashFor(toolName, params)
         let resultHash = resultHashFor(result: result, errorMessage: errorMessage)
         let unknown = extractUnknownToolName(errorMessage: errorMessage)
+        let validationSignature = validationSignatureFor(toolName: toolName, result: result, errorMessage: errorMessage)
 
         let record = ToolCallRecord(
             toolName: toolName,
@@ -152,9 +183,26 @@ final class ToolLoopDetector {
             resultHash: resultHash,
             unknownToolName: unknown,
             toolCallId: toolCallId,
-            timestamp: Date().timeIntervalSince1970
+            timestamp: Date().timeIntervalSince1970,
+            validationSignature: validationSignature
         )
         appendHistory(record)
+
+        // [FIX-261030-18] repeated_validation_error. GH #493: user_ask rejected
+        // a confirm's filler `options` and the model rephrased the payload
+        // again and again; every retry differed a little, so generic_repeat
+        // (identical arguments) never fired.
+        if let signature = validationSignature {
+            let streak = countValidationStreakFromTail(toolName: toolName, signature: signature)
+            if streak % config.repeatedValidationErrorThreshold == 0 {
+                logger.info("loop-detector: repeated_validation_error tool=\(toolName) streak=\(streak)")
+                return LoopCheckResult(
+                    level: .warning,
+                    message: "[LOOP WARNING] \(toolName) rejected the same field \(streak) times in a row; stop rephrasing the payload and report the problem instead.",
+                    warningKey: "validation:\(toolName):\(sha256(signature).prefix(16))"
+                )
+            }
+        }
 
         // Re-evaluate post-hoc: if generic_repeat / poll_no_progress threshold is now hit,
         // surface a warning so the caller can append it to this tool's result.
@@ -188,6 +236,53 @@ final class ToolLoopDetector {
         defer { lock.unlock() }
         history.removeAll()
         warningBuckets.removeAll()
+        missingTitleCount = 0
+        scheduledFireExemption = 0
+    }
+
+    /// [T-loop-reminder-scheduled-exempt] Called when a scheduled task (a
+    /// `minis-scheduled` timer / loop) fires into this session. Polling on a
+    /// schedule repeats the same call by design — e.g. reading the iTerm2
+    /// screen every 2 minutes — and each fire used to add one identical call,
+    /// so ten fires raised "[LOOP WARNING] … identical arguments" (and enough
+    /// unchanged screens a no-progress block): a false positive that also
+    /// polluted the model's context.
+    ///
+    /// Decrements the repeat count by one per fire, floored at zero: the next
+    /// recorded call is not counted. The exemption does not stack, so fires
+    /// that make no tool call cannot bank credit for later user turns, and a
+    /// fire that runs away within itself is still caught from its second call.
+    func exemptNextCallForScheduledFire() {
+        lock.lock()
+        defer { lock.unlock() }
+        scheduledFireExemption = 1
+    }
+
+    /// [T-tool-title-reminder] Called after a tool ran, next to `record(...)`.
+    /// Counts calls of a tool that declares `tool_title` but arrived without a
+    /// usable one, and returns the soft reminder when one is due: on the 1st,
+    /// 11th, 21st… missing-title call (`config.toolTitleReminderEvery`). The
+    /// caller appends it to the model-facing tool result exactly like a loop
+    /// warning. Same lock, same `warningBuckets` throttle, same `reset()`
+    /// lifecycle as the loop warnings — no separate per-session state.
+    ///
+    /// [FIX-261031-16] A call that put its title under `title` gets the
+    /// wrong-key note every time instead, and is not counted as missing: the
+    /// model did write a title, and a note on every 10th call did not stop
+    /// DeepSeek drifting to `title` for the rest of a session.
+    func recordToolTitle(params: [String: Any], titleDeclared: Bool) -> String? {
+        guard titleDeclared, ToolTitleReminder.isMissingTitle(params) else { return nil }
+        if ToolTitleReminder.usesWrongKey(params) {
+            logger.info("loop-detector: tool_title under the wrong key (title) — reminder due")
+            return ToolTitleReminder.wrongKeyText
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        missingTitleCount += 1
+        guard shouldEmitEvery(warningKey: "title:missing", count: missingTitleCount,
+                              period: config.toolTitleReminderEvery) else { return nil }
+        logger.info("loop-detector: tool_title missing count=\(missingTitleCount) — soft reminder due")
+        return ToolTitleReminder.text
     }
 
     /// Test-only inspection. Not part of production callers.
@@ -210,6 +305,16 @@ final class ToolLoopDetector {
     /// Returns true if this call should emit; updates the bucket pointer.
     private func shouldEmitWarning(warningKey: String, currentCount: Int) -> Bool {
         let bucket = currentCount / config.warningThreshold
+        if let last = warningBuckets[warningKey], last >= bucket { return false }
+        warningBuckets[warningKey] = bucket
+        return true
+    }
+
+    /// [T-tool-title-reminder] Like `shouldEmitWarning`, but first-hit based:
+    /// buckets are `(count - 1) / period`, so it fires on counts 1, period+1,
+    /// 2·period+1… (the loop warnings fire on the threshold itself, 10, 20…).
+    private func shouldEmitEvery(warningKey: String, count: Int, period: Int) -> Bool {
+        let bucket = (count - 1) / max(1, period)
         if let last = warningBuckets[warningKey], last >= bucket { return false }
         warningBuckets[warningKey] = bucket
         return true
@@ -317,6 +422,50 @@ final class ToolLoopDetector {
             }
         }
         return nil
+    }
+
+    /// [FIX-261030-18] Consecutive tail records of `toolName` carrying
+    /// `signature`. Other tools' records are skipped (concurrent calls
+    /// interleave); a record of this tool with no or another signature (a
+    /// success, a different error) ends the streak.
+    private func countValidationStreakFromTail(toolName: String, signature: String) -> Int {
+        var streak = 0
+        for rec in history.reversed() {
+            guard rec.toolName == toolName else { continue }
+            guard rec.validationSignature == signature else { break }
+            streak += 1
+        }
+        return streak
+    }
+
+    /// [FIX-261030-18] The class of an argument-validation error, or nil for
+    /// any other outcome. Only errors that are validation by construction:
+    /// an offload's `"code":"invalid_args"` envelope (any tool, e.g. a
+    /// shell_execute running apple-healthkit), classed by its message; and a
+    /// user_ask failure, which is always its parser rejecting the call.
+    /// Array indices and numbers are folded so `questions[0]` and
+    /// `questions[1]` hitting the same rule are one class; names (fields,
+    /// options) are kept, so a different field is a different class. Ordinary
+    /// failures (a non-zero exit, a missing file) never match.
+    private func validationSignatureFor(toolName: String, result: String?, errorMessage: String?) -> String? {
+        guard let text = errorMessage ?? result else { return nil }
+        let message: String
+        if text.range(of: #""code"\s*:\s*"invalid_args""#, options: .regularExpression) != nil {
+            var envelopeMessage = ""
+            if let regex = try? NSRegularExpression(pattern: #""message"\s*:\s*"((?:[^"\\]|\\.)*)""#),
+               let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let r = Range(m.range(at: 1), in: text) {
+                envelopeMessage = String(text[r])
+            }
+            message = "invalid_args:" + envelopeMessage
+        } else if toolName == "user_ask", let err = errorMessage, err.hasPrefix("Error: ") {
+            message = "user_ask:" + err.dropFirst("Error: ".count)
+        } else {
+            return nil
+        }
+        return message
+            .replacingOccurrences(of: #"\[\d+\]"#, with: "[]", options: .regularExpression)
+            .replacingOccurrences(of: #"\d+"#, with: "#", options: .regularExpression)
     }
 
     private func isPollTool(_ toolName: String, _ params: [String: Any]) -> Bool {

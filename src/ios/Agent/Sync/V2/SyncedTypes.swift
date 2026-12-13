@@ -22,6 +22,18 @@ struct SyncedSession: Syncable {
     var modelBinding: String?
     var pinnedAt: Date?
     var folderId: String?
+    // [T-p1-delegate-task] Child-session linkage; optional, no version bump
+    // (same shape as folderId). Old builds ignore it and show the child as a
+    // normal session titled "Agent · …" — accepted build-skew.
+    var parentSessionId: String?
+    var parentToolUseId: String?
+    /// [FEAT-261104-01] "manual" | "auto" | nil. Optional, no version bump:
+    /// an older build omits it and the receiver keeps its own value.
+    var folderSource: String?
+    /// [FIX-261105-10] SessionLineage JSON text. Optional, no version bump: an
+    /// older build omits it, and the receiver merges COALESCE(incoming, local)
+    /// so that omission never erases a recorded lineage.
+    var lineage: String? = nil
 
     static let syncMetadata: SyncTypeMetadata<SyncedSession> = {
         typealias F = FieldDescriptor<SyncedSession>
@@ -43,6 +55,10 @@ struct SyncedSession: Syncable {
                 // bump): old devices ignore the unknown CKRecord field on read
                 // and omit it on write, both of which decode as nil here.
                 F.optionalString("folderId", \SyncedSession.folderId),
+                F.optionalString("parentSessionId", \SyncedSession.parentSessionId),
+                F.optionalString("parentToolUseId", \SyncedSession.parentToolUseId),
+                F.optionalString("folderSource", \SyncedSession.folderSource),
+                F.optionalString("lineage", \SyncedSession.lineage),
             ],
             conflictPolicy: .lastWriteWinsByField(\SyncedSession.updatedAt),
             version: 1
@@ -60,7 +76,11 @@ struct SyncedSession: Syncable {
             memoryEnabled: memoryEnabled ? 1 : 0,
             modelBinding: modelBinding,
             pinnedAt: s.pinnedAt,
-            folderId: s.folderId
+            folderId: s.folderId,
+            parentSessionId: s.parentSessionId,
+            parentToolUseId: s.parentToolUseId,
+            folderSource: s.folderId == nil ? nil : FolderSource.normalized(s.folderSource),
+            lineage: SessionLineage.normalized(s.lineage)
         )
     }
 }
@@ -82,6 +102,24 @@ struct SyncedMessage: Syncable {
     var sortOrder: Int
     var createdAt: Date
     var updatedAt: Date
+    /// [T-token-attribution-snapshot] Which model actually produced this
+    /// message. Optional so a device on an older build — which sends none of
+    /// these — still decodes: `optionalString` returns nil for a missing key
+    /// rather than throwing, so no protocol version bump is needed.
+    ///
+    /// A receiver must treat nil as "no information", never as "empty": see the
+    /// COALESCE guards in `ChatStore.mergeRemoteMessage`, without which an
+    /// older device echoing a message back would wipe a newer device's
+    /// correctly-recorded attribution.
+    var modelId: String?
+    var modelDisplayName: String?
+    var providerType: String?
+    var providerInstanceId: String?
+    /// [FIX-261029-09] RawMessage.sentTime. Optional for the same reason as
+    /// the attribution fields, and merged with the same COALESCE guard: once
+    /// set it never changes, and an older device echoing the message back
+    /// must not erase it.
+    var sentTime: String? = nil
 
     static let syncMetadata: SyncTypeMetadata<SyncedMessage> = {
         typealias F = FieldDescriptor<SyncedMessage>
@@ -100,6 +138,11 @@ struct SyncedMessage: Syncable {
                 F.int("sortOrder",                    \SyncedMessage.sortOrder),
                 F.date("createdAt",                   \SyncedMessage.createdAt),
                 F.date("updatedAt",                   \SyncedMessage.updatedAt),
+                F.optionalString("modelId",           \SyncedMessage.modelId),
+                F.optionalString("modelDisplayName",  \SyncedMessage.modelDisplayName),
+                F.optionalString("providerType",      \SyncedMessage.providerType),
+                F.optionalString("providerInstanceId", \SyncedMessage.providerInstanceId),
+                F.optionalString("sentTime",          \SyncedMessage.sentTime),
             ],
             conflictPolicy: .lastWriteWinsByField(\SyncedMessage.updatedAt),
             version: 1
@@ -124,7 +167,12 @@ struct SyncedMessage: Syncable {
             streamInterruptCount: m.streamInterruptCount,
             sortOrder: m.sortOrder,
             createdAt: m.createdAt,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            modelId: m.modelId,
+            modelDisplayName: m.modelDisplayName,
+            providerType: m.providerType,
+            providerInstanceId: m.providerInstanceId,
+            sentTime: m.sentTime
         )
     }
 }
@@ -287,33 +335,6 @@ struct SyncedProviderConfig: Syncable {
     }()
 }
 
-// MARK: - SyncedMCPServers
-
-/// [T-mcp-integration-ios] Whole-file sync of /var/minis/mcp-servers/servers.json
-/// (the MCP server list). One record per app; last-write-wins by updatedAt
-/// (the file mtime), aligned with how the other config files sync.
-struct SyncedMCPServers: Syncable {
-    /// Constant id — only one MCP server list per app.
-    var id: String = "mcp-servers"
-    var serversJson: String
-    var updatedAt: Date
-
-    static let syncMetadata: SyncTypeMetadata<SyncedMCPServers> = {
-        typealias F = FieldDescriptor<SyncedMCPServers>
-        return SyncTypeMetadata<SyncedMCPServers>(
-            recordType: "MCPServersV2",
-            idKeyPath: \SyncedMCPServers.id,
-            scope: .global,
-            fields: [
-                F.string("serversJson", \SyncedMCPServers.serversJson),
-                F.date("updatedAt",     \SyncedMCPServers.updatedAt),
-            ],
-            conflictPolicy: .lastWriteWinsByField(\SyncedMCPServers.updatedAt),
-            version: 1
-        )
-    }()
-}
-
 // MARK: - SyncedMCPServer (per-server record, current schema)
 //
 // [T-mcp-per-server-sync] One CK record per MCP server; recordName = the
@@ -371,13 +392,15 @@ struct SyncedMCPServer: Syncable {
 // failure mode that pinned v2 into the deletedInstances ping-pong loop
 // — solved here at the record-shape level, not application-layer.
 //
-// Secret storage: per the agreed design (decision #2), secrets are
-// inlined on the instance record as `secretBlob` (base64-wrapped
-// ciphertext). Changes to instance metadata (label, baseURL, etc.) and
-// secret rotation both touch the same record, but the cost of
-// re-uploading secret bytes on a label change is negligible at the
-// payload sizes involved (single-instance record is ~hundreds of
-// bytes vs the legacy whole-file 290KB).
+// Secret storage: decision #2 planned to inline secrets on the instance
+// record as `secretBlob` (base64-wrapped ciphertext). [DOC-261105-04]
+// (INV-261105-03 F5) That was never implemented: `secretBlob` is declared
+// and round-tripped (stored, copied from inbound records, sent back out),
+// but nothing ever writes a Keychain secret into it. Keys actually cross
+// devices through the iCloud Keychain (synchronizable items in the app's
+// default access group, ProviderConfigStore), which reaches the user's
+// other devices running this same app only - not the native Mac app, which
+// has its own App ID. See src/macos/docs/KEYCHAIN_ACCESS_GROUP_SPIKE.md.
 
 struct SyncedProviderInstanceV3: Syncable {
     var id: String                       // = ProviderInstance.id (UUID)
@@ -579,6 +602,59 @@ struct SyncedProviderThinkingRuleV3: Syncable {
     }()
 }
 
+/// [T-subagent-own-store] One CK record per sub agent definition.
+///
+/// Per-record rather than whole-roster so two devices editing different agents
+/// merge as a natural union instead of one overwriting the other — the same
+/// reason EnvVarItem replaced the whole-file EnvVarV2.
+///
+/// `sortOrder` rides on each record because it is disclosure order in the
+/// roster the model reads, i.e. real content, and a single record cannot
+/// express "the list moved" — a reorder therefore pushes one upsert per id.
+///
+/// `modelGroupId` is the one field pointing into provider-land. It is a plain
+/// foreign key and is synced verbatim; a group that does not exist on the
+/// receiving device resolves to "model chooses", which is the same fallback a
+/// locally-deleted group produces.
+struct SyncedSubAgentV3: Syncable {
+    var id: String                  // definition UUID (or SubAgentDefinition.builtInId)
+    var name: String
+    var subAgentDescription: String // `description` is taken on Syncable conformers
+    var instructions: String
+    var modelGroupId: String?
+    /// [T-subagent-thinking-override] ThinkingLevel raw value, nil = not set.
+    /// `optionalString`, so a peer on an older build that sends no such key
+    /// decodes as nil rather than throwing — no protocol version bump needed.
+    var thinkingLevelOverride: String?
+    /// 0/1 rather than Bool: the sync framework's FieldDescriptor offers
+    /// string / int / date only, and adding a bool descriptor for one field
+    /// would change shared infrastructure for no behavioural gain.
+    var isBuiltIn: Int
+    var sortOrder: Int
+    var updatedAt: Date
+
+    static let syncMetadata: SyncTypeMetadata<SyncedSubAgentV3> = {
+        typealias F = FieldDescriptor<SyncedSubAgentV3>
+        return SyncTypeMetadata<SyncedSubAgentV3>(
+            recordType: "SubAgentV3",
+            idKeyPath: \SyncedSubAgentV3.id,
+            scope: .global,
+            fields: [
+                F.string("name",                 \SyncedSubAgentV3.name),
+                F.string("description",          \SyncedSubAgentV3.subAgentDescription),
+                F.string("instructions",         \SyncedSubAgentV3.instructions),
+                F.optionalString("modelGroupId", \SyncedSubAgentV3.modelGroupId),
+                F.optionalString("thinkingLevelOverride", \SyncedSubAgentV3.thinkingLevelOverride),
+                F.int("isBuiltIn",               \SyncedSubAgentV3.isBuiltIn),
+                F.int("sortOrder",               \SyncedSubAgentV3.sortOrder),
+                F.date("updatedAt",              \SyncedSubAgentV3.updatedAt),
+            ],
+            conflictPolicy: .lastWriteWinsByField(\SyncedSubAgentV3.updatedAt),
+            version: 1
+        )
+    }()
+}
+
 // MARK: - SyncedEnvVars (legacy whole-file record)
 //
 // Kept for inbound compatibility ONLY. New devices push per-variable
@@ -652,6 +728,42 @@ struct SyncedEnvVar: Syncable {
                 F.date("updatedAt",   \SyncedEnvVar.updatedAt),
             ],
             conflictPolicy: .lastWriteWinsByField(\SyncedEnvVar.updatedAt),
+            version: 1
+        )
+    }()
+}
+
+// MARK: - SyncedEnvVarState [T-envvar-disable]
+//
+// A variable's enabled / disabled state, one record per variable
+// (recordName = EnvVarEntry.id). Its own record type rather than a field on
+// EnvVarItem, so that builds predating the feature can never write or delete
+// it: they do not register the type (SyncCore ignores unknown types on
+// inbound) and never emit it. A field on EnvVarItem would be exposed to an
+// older build's delete-and-recreate of that record and to a fresh zone
+// re-upload by an older build; here neither can happen. `updatedAt` is the
+// state's own clock (EnvVarStateBook), independent of EnvVarItem's.
+// Note: like every new record type, it must be deployed to the CloudKit
+// Production schema before a release; until then only state sync is off.
+struct SyncedEnvVarState: Syncable {
+    var id: String         // EnvVarEntry.id - also CK recordName
+    var key: String        // variable name at the time; diagnostics only
+    var enabled: Int       // 1 enabled, 0 disabled
+    var updatedAt: Date    // the state's own LWW clock
+
+    static let syncMetadata: SyncTypeMetadata<SyncedEnvVarState> = {
+        typealias F = FieldDescriptor<SyncedEnvVarState>
+        return SyncTypeMetadata<SyncedEnvVarState>(
+            recordType: "EnvVarStateItem",
+            idKeyPath: \SyncedEnvVarState.id,
+            scope: .global,
+            fields: [
+                F.string("entryId",  \SyncedEnvVarState.id),
+                F.string("key",      \SyncedEnvVarState.key),
+                F.int("enabled",     \SyncedEnvVarState.enabled),
+                F.date("updatedAt",  \SyncedEnvVarState.updatedAt),
+            ],
+            conflictPolicy: .lastWriteWinsByField(\SyncedEnvVarState.updatedAt),
             version: 1
         )
     }()
@@ -753,7 +865,8 @@ struct SyncedMemoryGlobal: Syncable {
 // One record per calendar day (id = "YYYY-MM-DD"). Payload is a JSON array
 // of MemoryEntry (timestamp + content). Merger does Set Union by timestamp key,
 // so entries from different devices accumulate rather than overwriting each other.
-// Only the most recent 30 days are pushed; older files are never enqueued.
+// [FIX-261107-02] Every daily log is pushed (the 30-day window is gone: older
+// files were never enqueued, so a second device never got them).
 struct SyncedMemoryDaily: Syncable {
     var id: String            // "YYYY-MM-DD" — also the CK recordName
     var entriesJson: String   // JSON-encoded [MemoryEntry]
@@ -794,6 +907,9 @@ struct SyncedFolder: Syncable {
     var sortIndex: Int
     var pinnedAt: Date?
     var desc: String?
+    /// [FEAT-261104-01] 0/1. Optional so an older build's record (no key)
+    /// decodes as nil, which the receiver treats as "keep local".
+    var autoAssign: Int?
     var createdAt: Date
     var updatedAt: Date
 
@@ -812,6 +928,7 @@ struct SyncedFolder: Syncable {
                 F.int("sortIndex",          \SyncedFolder.sortIndex),
                 F.optionalDate("pinnedAt",  \SyncedFolder.pinnedAt),
                 F.optionalString("desc",    \SyncedFolder.desc),
+                F.optionalInt("autoAssign", \SyncedFolder.autoAssign),
                 F.date("createdAt",         \SyncedFolder.createdAt),
                 F.date("updatedAt",         \SyncedFolder.updatedAt),
             ],
@@ -825,6 +942,7 @@ struct SyncedFolder: Syncable {
             id: f.id, name: f.name, icon: f.icon, color: f.color,
             origin: f.origin, sortIndex: f.sortIndex, pinnedAt: f.pinnedAt,
             desc: f.desc,
+            autoAssign: f.autoAssign ? 1 : 0,
             createdAt: f.createdAt, updatedAt: f.updatedAt
         )
     }
@@ -840,7 +958,6 @@ enum SyncedTypesBootstrap {
         r.register(SyncedSessionFile.self)
         r.register(SyncedSkill.self)
         r.register(SyncedProviderConfig.self)
-        r.register(SyncedMCPServers.self)   // legacy whole-file, inbound only
         r.register(SyncedMCPServer.self)    // per-server, current schema
         // v3 per-record provider sync. These coexist with the legacy
         // SyncedProviderConfig dual-write outbound until all peer
@@ -850,8 +967,13 @@ enum SyncedTypesBootstrap {
         r.register(SyncedProviderModelEntryV3.self)
         r.register(SyncedProviderModelGroupV3.self)
         r.register(SyncedProviderThinkingRuleV3.self)
+        // [T-subagent-own-store] Missing this line is a SILENT failure:
+        // metadata(for: "SubAgentV3") returns nil, buildPortable is never
+        // reached, and the builder pushes nothing while dirty rows drain.
+        r.register(SyncedSubAgentV3.self)
         r.register(SyncedEnvVars.self)   // legacy whole-file, inbound only
         r.register(SyncedEnvVar.self)    // per-variable, current schema
+        r.register(SyncedEnvVarState.self) // [T-envvar-disable] enabled state
         r.register(SyncedDevice.self)
         r.register(SyncedSoul.self)
         r.register(SyncedMemoryGlobal.self)

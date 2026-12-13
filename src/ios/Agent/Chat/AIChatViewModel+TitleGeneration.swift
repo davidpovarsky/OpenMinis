@@ -36,6 +36,9 @@ extension AIChatViewModel {
     /// Retries up to 3 times across agent loop iterations if the title is still missing.
     /// Skips if a generation request is already in-flight to avoid wasting tokens.
     func generateSessionTitleIfNeeded(toolEntries: [(name: String, args: [String: Any])] = []) {
+        // [T-p1-delegate-task] A helper session keeps its "Agent · <title>"
+        // name; an auto-generated title would also cost an extra model call.
+        guard helperConfig == nil else { return }
         guard let sessionId, titleGenAttempts < 3, !isTitleGenerating else { return }
 
         let userMessages = messages.filter { $0.role == .user }
@@ -68,7 +71,12 @@ extension AIChatViewModel {
             responseText = "[Tool calls: \(toolSummaries.joined(separator: ", "))]"
         }
 
-        guard !responseText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !responseText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            // Not an attempt — a later iteration retries. Logged because this
+            // exit was silent when it hid [T-shortcut-bg-title].
+            logger.info("[TitleGen] skip: no assistant text or tool calls to summarise yet (sid=\(sessionId.prefix(8)) msgs=\(messages.count) uiSuspended=\(streamingUIUpdatesSuspended))")
+            return
+        }
 
         // Summary scope: first user + first assistant text (200 chars each);
         // when the session has more than one user turn, also append the last
@@ -95,9 +103,23 @@ extension AIChatViewModel {
 
         let attempt = titleGenAttempts
         let subEntry = resolveSubEntry()
+        // [T-ios-switch-model-ghost-retry] Snapshot the generation token. Every
+        // attempt below re-checks it against the live value, so a model switch
+        // (which bumps it) stops this Task instead of letting it keep calling
+        // the model the user just moved away from.
+        let genEpoch = titleGenEpoch
         logger.info("[TitleGen] Starting title generation attempt \(attempt)/3 for session \(sessionId ?? "nil"), subEntry: \(subEntry?.model.id ?? "nil")")
-        Task { [weak self, sessionId, subEntry, firstUserRaw, summary] in
+        Task { [weak self, sessionId, subEntry, firstUserRaw, summary, genEpoch] in
             do {
+                /// True once a model switch has superseded this Task.
+                @MainActor func superseded() -> Bool {
+                    guard let self else { return true }
+                    return self.titleGenEpoch != genEpoch
+                }
+                if await superseded() {
+                    logger.info("[TitleGen] attempt \(attempt) abandoned before start — model changed")
+                    return
+                }
                 // If title already exists (e.g. set by a previous async Task), stop trying
                 if let session = await ChatStore.shared.getSession(sessionId), session.title != nil {
                     await MainActor.run {
@@ -112,33 +134,85 @@ extension AIChatViewModel {
                 // folder question into THIS call — no second round-trip. With
                 // the toggle off, or with no folders to offer, the prompt and
                 // schema are byte-identical to the title-only form.
-                let autoGroup = UserDefaults.standard.bool(forKey: "autoGroupingEnabled")
-                var folderNames: [String] = []
-                var folderContext: [String] = []
-                if autoGroup {
-                    var seen = Set<String>()
-                    for f in await ChatStore.shared.listFolders() where seen.insert(f.name.lowercased()).inserted {
-                        folderNames.append(f.name)
-                        // "name — one-sentence description" when the group has
-                        // one; the description exists precisely to sharpen
-                        // this judgment.
-                        if let d = f.desc, !d.isEmpty {
-                            folderContext.append("\"\(f.name)\" — \(d)")
+                // [T-titlegen-folder-dedup] Shared with regenerate; a
+                // first-generation session is unfiled by definition, so
+                // requireUnfiled is a no-op safety here, not a behavior change.
+                let folderOffer = await Self.buildFolderOfferContext(
+                    sessionId: sessionId, requireUnfiled: true)
+                let folderNames = folderOffer.folderNames
+                let folderContext = folderOffer.folderContext
+                let titleExamples = folderOffer.hasTitleExamples
+                // [T-titlegen-retry-not-retrying] The "N/3" in the logs used to
+                // be a fiction: ONE model was called ONCE, any failure applied
+                // the first-user-message fallback immediately, and the fallback
+                // title then blocked every later attempt via the title-exists
+                // guard above — a single transient 429 froze "title = prompt
+                // text" permanently. Manual regenerate always worked because it
+                // walks regenerateTitleCandidates; do the same here: up to 3
+                // candidate models (session sub → session primary → other
+                // eligible entries), short backoff between tries, and the
+                // fallback only after ALL of them fail.
+                var candidates = await Self.regenerateTitleCandidates(sessionId: sessionId)
+                if candidates.isEmpty, let subEntry { candidates = [subEntry] }
+                // [T-titlegen-group-order] Candidates now include the FULL
+                // bound group in router order (A→B→C…) before cross-tier
+                // degradation; cap at 6 so a typical 6-member sub group can be
+                // exhausted before the first-message fallback, without letting
+                // a huge model pool spin forever.
+                let tries = Array(candidates.prefix(6))
+                var trimmed = ""
+                var category: String? = nil
+                var folderName: String? = nil
+                for (idx, entry) in tries.enumerated() {
+                    // [T-ios-switch-model-ghost-retry] Re-check before EVERY
+                    // candidate, not just at entry: the 1.5s pause below is
+                    // exactly the window in which the user switches model, and
+                    // `tries` was resolved from the OLD binding.
+                    if await superseded() {
+                        logger.info("[TitleGen] attempt \(attempt) abandoned at candidate \(idx + 1)/\(tries.count) — model changed")
+                        return
+                    }
+                    do {
+                        let result = try await Self.callSubModelForTitle(
+                            conversationSummary: summary,
+                            subEntry: entry,
+                            folderNames: folderNames,
+                            folderContext: folderContext,
+                            titleExamples: titleExamples,
+                            // [T-opencode-dedicated-channel] Title generation is
+                            // this conversation's traffic too — an OpenCode
+                            // instance 400s a request without the session header.
+                            sessionId: sessionId
+                        )
+                        let t = result.0.trimmingCharacters(in: .whitespacesAndNewlines)
+                            .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                        if t.isEmpty {
+                            logger.error("[TitleGen] FAILED attempt \(idx + 1)/\(tries.count) — model=\(entry.model.id) reason=empty-response (raw: \"\(result.0.prefix(80))\")")
                         } else {
-                            folderContext.append("\"\(f.name)\"")
+                            trimmed = t
+                            category = result.1
+                            folderName = result.2
+                            break
                         }
+                    } catch {
+                        let reason: String
+                        if let urlErr = error as? URLError {
+                            reason = urlErr.code == .timedOut ? "timeout" : "request-error(\(urlErr.code.rawValue))"
+                        } else if let llmErr = error as? LLMError {
+                            reason = "llm-error(\(llmErr.errorDescription ?? "unknown"))"
+                        } else {
+                            reason = "error(\(error.localizedDescription))"
+                        }
+                        logger.error("[TitleGen] FAILED attempt \(idx + 1)/\(tries.count) — model=\(entry.model.id) reason=\(reason)")
+                    }
+                    // Rate limits recover in seconds and the next candidate is
+                    // usually a different provider — a short pause is enough.
+                    if idx + 1 < tries.count {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
                     }
                 }
-                let (title, category, folderName) = try await Self.callSubModelForTitle(
-                    conversationSummary: summary,
-                    subEntry: subEntry,
-                    folderNames: folderNames,
-                    folderContext: folderContext
-                )
-                let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
                 guard !trimmed.isEmpty else {
-                    logger.error("[TitleGen] FAILED attempt \(attempt)/3 — reason=empty-response (model returned no usable title after trimming, raw: \"\(title.prefix(80))\")")
+                    logger.error("[TitleGen] All \(tries.count) candidate model(s) failed — applying first-message fallback")
                     await Self.applyFallbackTitle(sessionId: sessionId, firstUserRaw: firstUserRaw, attempt: attempt)
                     await MainActor.run {
                         self?.titleGenAttempts = 3
@@ -148,18 +222,10 @@ extension AIChatViewModel {
                 }
                 await ChatStore.shared.updateSessionTitle(sessionId, title: trimmed, category: category)
                 // Folder assignment is best-effort and strictly subordinate to
-                // the title: a name that resolves to nothing is silently
-                // dropped (never create a folder from a model's answer), and
-                // setFolderIfUnfiled means a hand-filed session is never
-                // overridden by the model's guess.
-                if let folderName, !folderName.isEmpty {
-                    if let folder = await ChatStore.shared.findFolderByName(folderName) {
-                        let applied = await ChatStore.shared.setFolderIfUnfiled(folder.id, forSession: sessionId)
-                        logger.info("[TitleGen] Auto-group: '\(folderName)' -> \(folder.id.prefix(8)) applied=\(applied)")
-                    } else {
-                        logger.info("[TitleGen] Auto-group: model offered '\(folderName)' but no folder matches — leaving ungrouped")
-                    }
-                }
+                // the title. [T-titlegen-folder-dedup]
+                await Self.applyFolderSuggestionIfOffered(
+                    folderName: folderName, offering: folderOffer.offering,
+                    sessionId: sessionId, logTag: "Auto-group")
                 await MainActor.run {
                     self?.titleGenAttempts = 3
                     self?.isTitleGenerating = false
@@ -189,6 +255,70 @@ extension AIChatViewModel {
         }
     }
 
+    // MARK: - [T-titlegen-folder-dedup] Shared folder-suggestion flow
+
+    /// Single source of truth for the folder-OFFER side, shared by every
+    /// title-generation entry point (auto after first turn, manual
+    /// regenerate, any future one): reads the auto-grouping toggle, applies
+    /// the unfiled requirement, and formats the deduped
+    /// `"name — description"` context lines. Two hand-copied versions of
+    /// this had already drifted apart in shape — do not inline a third.
+    ///
+    /// `requireUnfiled` also skips asking the model for a folder at all when
+    /// the session is filed: the answer could never be applied
+    /// (setFolderIfUnfiled's `WHERE folder_id IS NULL` guard), so offering
+    /// would only waste an output slot.
+    ///
+    /// [T-autogroup-folder-titles] Each line may also carry up to three titles
+    /// of the folder's recent chats (`"Work" — desc (e.g. "A", "B")`), so the
+    /// model sees what a folder actually holds rather than guessing from its
+    /// name. `hasTitleExamples` tells the prompt to add its note about them.
+    static func buildFolderOfferContext(sessionId: String, requireUnfiled: Bool) async
+        -> (folderNames: [String], folderContext: [String], offering: Bool, hasTitleExamples: Bool) {
+        guard AutoGroupingSetting.isOn else { return ([], [], false, false) }
+        if requireUnfiled {
+            guard let session = await ChatStore.shared.getSession(sessionId),
+                  session.folderId == nil else { return ([], [], false, false) }
+        }
+        // [FEAT-261108-19] One global switch (AutoGroupingSetting) decides:
+        // with it on, every group is a candidate. The per-group switch
+        // (ChatFolder.autoAssign, FEAT-261104-01) is no longer read. No groups
+        // → no group segment at all: the title call stays title-only.
+        var folders: [FolderOfferFormat.Folder] = []
+        var seen = Set<String>()
+        for f in await ChatStore.shared.listFolders() where seen.insert(f.name.lowercased()).inserted {
+            folders.append(FolderOfferFormat.Folder(id: f.id, name: f.name, desc: f.desc))
+        }
+        guard !folders.isEmpty else {
+            logger.info("[TitleGen] Folder offer: no groups — skipped (title only)")
+            return ([], [], false, false)
+        }
+        let recent = await ChatStore.shared.recentSessionTitlesByFolder(
+            perFolder: FolderOfferFormat.fetchPerFolder)
+        let offer = FolderOfferFormat.lines(folders: folders, recent: recent)
+        // Counts only: the titles are the user's chats and stay out of the log.
+        logger.info("[TitleGen] Folder offer: folders=\(offer.folders.count)/\(folders.count) withTitles=\(offer.withTitles) exampleChars=\(offer.exampleChars)")
+        return (offer.folders.map(\.name), offer.lines, true, offer.withTitles > 0)
+    }
+
+    /// Single source of truth for the folder-APPLY side: existing folders
+    /// only (never create one from a model's answer), unfiled sessions only
+    /// (SQL-guarded), silent skip on no match. `logTag` is the only per-path
+    /// difference — e.g. "Auto-group" vs "Auto-group (regenerate)".
+    static func applyFolderSuggestionIfOffered(
+        folderName: String?, offering: Bool, sessionId: String, logTag: String
+    ) async {
+        guard offering, let folderName, !folderName.isEmpty else { return }
+        // [FEAT-261108-19] Every group was offered, so any group of that name
+        // may take it.
+        if let folder = await ChatStore.shared.findFolderByName(folderName) {
+            let applied = await ChatStore.shared.setFolderIfUnfiled(folder.id, forSession: sessionId, source: FolderSource.auto)
+            logger.info("[TitleGen] \(logTag): '\(folderName)' -> \(folder.id.prefix(8)) applied=\(applied)")
+        } else {
+            logger.info("[TitleGen] \(logTag): model offered '\(folderName)' but no folder matches — leaving ungrouped")
+        }
+    }
+
     /// [T-title-gen-fallback-first-message-ios] Apply a first-user-message
     /// fallback title, but only if the session is still untitled (another
     /// attempt / regenerate may have set one in the meantime).
@@ -202,6 +332,9 @@ extension AIChatViewModel {
             return
         }
         await ChatStore.shared.updateSessionTitle(sessionId, title: fallback, category: nil)
+        // Like a generated title: the Live Activity and the continued-processing
+        // card show it while the run is still going.
+        await MainActor.run { SessionActivityTracker.shared.updateSessionTitle(sessionId, title: fallback) }
         logger.info("[TitleGen] Applied fallback title from first user message: \"\(fallback)\" (attempt \(attempt))")
     }
 
@@ -280,14 +413,24 @@ extension AIChatViewModel {
         // alternates — beyond that the cause is systemic, not per-model.
         let maxAttempts = 5
         var lastError: Error? = nil
+        // [T-titlegen-regenerate-folder] Folder suggestion under the same
+        // rules as the auto path — shared helper, see
+        // [T-titlegen-folder-dedup]. Filed sessions get no folder offer at
+        // all; setFolderIfUnfiled's `WHERE folder_id IS NULL` remains the
+        // authoritative guard.
+        let folderOffer = await buildFolderOfferContext(
+            sessionId: sessionId, requireUnfiled: true)
         for (idx, entry) in candidates.prefix(maxAttempts).enumerated() {
             do {
-                // Regenerate deliberately IGNORES the folder slot: the user's
-                // intent at this entry point is "give me a better title", and
-                // silently re-filing the session would be a surprise move.
-                let (title, category, _) = try await callSubModelForTitle(
+                let (title, category, folderName) = try await callSubModelForTitle(
                     conversationSummary: summary,
-                    subEntry: entry
+                    subEntry: entry,
+                    folderNames: folderOffer.folderNames,
+                    folderContext: folderOffer.folderContext,
+                    titleExamples: folderOffer.hasTitleExamples,
+                    // [T-opencode-dedicated-channel] Same as the auto path: a
+                    // regenerate is still this conversation's traffic.
+                    sessionId: sessionId
                 )
                 let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
                     .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
@@ -296,6 +439,10 @@ extension AIChatViewModel {
                     continue
                 }
                 await ChatStore.shared.updateSessionTitle(sessionId, title: trimmed, category: category)
+                // [T-titlegen-folder-dedup] Shared conservative application.
+                await applyFolderSuggestionIfOffered(
+                    folderName: folderName, offering: folderOffer.offering,
+                    sessionId: sessionId, logTag: "Auto-group (regenerate)")
                 if idx > 0 {
                     logger.info("[TitleGen] regenerate succeeded on fallback candidate \(idx + 1) (\(entry.model.id))")
                 }
@@ -368,17 +515,20 @@ extension AIChatViewModel {
             throw NSError(domain: "TitleGen", code: -1, userInfo: [NSLocalizedDescriptionKey: "No sub model available"])
         }
 
-        let folders = await ChatStore.shared.listFolders()
-        var folderLines: [String] = []
+        // [FEAT-261104-01] Same example lines as auto-grouping (manual
+        // placements first, 10 groups x 5 titles, character budget) — but
+        // every group is a candidate here: the user picks the result.
+        var suggestFolders: [FolderOfferFormat.Folder] = []
         var seenNames = Set<String>()
-        for f in folders where seenNames.insert(f.name.lowercased()).inserted {
-            var memberTitles: [String] = []
-            for sid in await ChatStore.shared.sessionIdsInFolder(f.id).prefix(3) {
-                if let t = await ChatStore.shared.getSession(sid)?.title { memberTitles.append(t) }
-            }
-            let descPart = (f.desc?.isEmpty == false) ? " (\(f.desc!))" : ""
-            folderLines.append("- \"\(f.name)\"\(descPart): \(memberTitles.joined(separator: " / "))")
+        for f in await ChatStore.shared.listFolders() where seenNames.insert(f.name.lowercased()).inserted {
+            suggestFolders.append(FolderOfferFormat.Folder(id: f.id, name: f.name, desc: f.desc))
         }
+        let suggestOffer = suggestFolders.isEmpty
+            ? (folders: [FolderOfferFormat.Folder](), lines: [String](), withTitles: 0, exampleChars: 0)
+            : FolderOfferFormat.lines(
+                folders: suggestFolders,
+                recent: await ChatStore.shared.recentSessionTitlesByFolder(perFolder: FolderOfferFormat.fetchPerFolder))
+        let folderLines = suggestOffer.lines.map { "- " + $0 }
 
         // [T-ios-folder-suggest-anchor-nondeterminism] Sorted for the same
         // reason as the anchor loop above: the caller's ids come from a Set, so
@@ -398,7 +548,7 @@ extension AIChatViewModel {
 
         let foldersBlock = folderLines.isEmpty
             ? "The user has no folders yet."
-            : "Existing folders with sample member titles:\n\(folderLines.joined(separator: "\n"))"
+            : "Existing folders (recent member titles after \"e.g.\"):\n\(folderLines.joined(separator: "\n"))"
         let prompt = """
         The user selected these chat sessions to file into a folder:
         \(sessionLines.joined(separator: "\n"))
@@ -413,7 +563,9 @@ extension AIChatViewModel {
         {"decision": "create", "name": "Trip Planning", "description": "Flights, hotels and itineraries for upcoming trips"}
         """
 
-        let provider = await AIChatViewModel.makeAgentProvider(for: entry)
+        // [T-opencode-every-entry] A suggestion spans several sessions, so it
+        // is no single chat's traffic: its own one-off id.
+        let provider = await AIChatViewModel.makeAgentProvider(for: entry, sessionId: OpenCodeChannel.oneOffSessionId())
         var text = ""
         do {
             let stream = try await provider.streamAgentMessage(
@@ -467,11 +619,18 @@ extension AIChatViewModel {
     /// (a sub-model has no basis for reasoning about opaque ids; the caller
     /// resolves the name locally, where duplicate names tie-break by most
     /// recent member activity).
+    /// - Parameter sessionId: [T-opencode-dedicated-channel] the conversation
+    ///   this title is being generated FOR. Title generation is a sub-task, but
+    ///   it is still traffic belonging to that conversation, and an OpenCode
+    ///   instance rejects any request without `x-opencode-session` — so it must
+    ///   carry the same id as the turns around it rather than going out bare.
     private static func callSubModelForTitle(
         conversationSummary: String,
         subEntry: ModelEntry? = nil,
         folderNames: [String] = [],
-        folderContext: [String] = []
+        folderContext: [String] = [],
+        titleExamples: Bool = false,
+        sessionId: String? = nil
     ) async throws -> (String, String?, String?) {
         guard let entry = subEntry else {
             throw NSError(domain: "TitleGen", code: -1, userInfo: [NSLocalizedDescriptionKey: "No sub model available"])
@@ -488,7 +647,7 @@ extension AIChatViewModel {
         // `injectThinkingParams` and emits `enable_thinking: false` /
         // `reasoning_effort: "none"` / `thinking_budget: 0` per model
         // family.
-        let provider = await AIChatViewModel.makeAgentProvider(for: entry)
+        let provider = await AIChatViewModel.makeAgentProvider(for: entry, sessionId: sessionId)
         logger.info("[TitleGen] Using provider: \(provider.name), model: \(entry.model.id), thinkingLevel=.off")
 
         let langInjection = titleLanguageInjection()
@@ -510,27 +669,36 @@ extension AIChatViewModel {
             // sharpen this membership judgment.
             let list = (folderContext.isEmpty ? folderNames.map { "\"\($0)\"" } : folderContext)
                 .joined(separator: "; ")
+            // [T-autogroup-folder-titles] Only when some group carries example
+            // titles; without them the segment is unchanged.
+            let examplesNote = titleExamples
+                ? "The quoted titles after \"e.g.\" are recent chats already in that group; they only show the group's topic and are not titles for this conversation. "
+                : ""
             folderSegment = """
+
             The user organizes chats into groups. Existing groups: [\(list)]. \
-            If this conversation clearly belongs to one of these groups, set "folder" to that exact group name. \
-            If it does not clearly match any group, or you are unsure, set "folder" to null. \
+            \(examplesNote)If this conversation clearly belongs to one of these groups, set "folder" to that exact group name. \
+            If it does not clearly match any group, or you are unsure, set "folder" to null — leaving it ungrouped is better than a wrong group. \
             Never invent a new group name.
 
             """
             exampleLine = #"{"title": "Debug Login Page Issue", "category": "code", "folder": null}"#
         }
 
+        // [FEAT-261104-01] The fixed instructions come first and the group
+        // list (which changes as groups and their chats change) after the
+        // conversation, so the prompt keeps a stable prefix.
         let prompt = """
         Based on the following conversation, generate a short title (max 6 words) that captures the topic. \
         Also pick a task category from: code, writing, research, analysis, creative, chat, math, translation, health, finance, travel, education, design, productivity, support, other.
 
-        \(folderSegment)\(langInjection)
-
-        You MUST respond with valid JSON only. Example:
-        \(exampleLine)
+        \(langInjection)
 
         Conversation:
         \(conversationSummary)
+        \(folderSegment)
+        You MUST respond with valid JSON only. Example:
+        \(exampleLine)
         """
 
         let messages = [AgentMessage(role: .user, parts: [.text(prompt)])]
@@ -688,3 +856,126 @@ extension AIChatViewModel {
     }
 
 }
+
+// MARK: - [T-autogroup-folder-titles] [FEAT-261104-01] Folder offer lines
+
+/// The folder-offer lines for the title prompt: `"name" — desc`, then up to
+/// `titlesPerFolder` titles of the folder's recent chats as examples. Pure
+/// (no store, no defaults) so MinisTests/Standalone/AutoGroupFolderTitlesTests
+/// .swift can compile and run it as is.
+///
+/// Size is bounded three ways: at most `maxFolders` folders (the most recently
+/// active), `titlesPerFolder` titles each, `titleLimit` characters a title,
+/// and `exampleCharBudget` characters of example titles in all. The budget is
+/// spent round-robin (every folder's 1st title, then every 2nd, ...) so the
+/// first folders cannot eat it; once the next title would go over, no further
+/// title is sent — none is cut in the middle. Folder names (and descriptions)
+/// are always sent.
+enum FolderOfferFormat {
+    struct Folder {
+        let id: String
+        let name: String
+        let desc: String?
+    }
+
+    /// One member chat's title and whether auto-grouping put it there.
+    struct Example {
+        let title: String
+        let auto: Bool
+    }
+
+    static let titlesPerFolder = 5
+    /// Rows read per folder: more than shown, so duplicates and default
+    /// titles can be skipped.
+    static let fetchPerFolder = 12
+    static let titleLimit = 40
+    /// Folders offered to the model at most (the most recently active ones).
+    static let maxFolders = 10
+    /// AUTO_GROUP_EXAMPLE_CHAR_BUDGET: characters of example titles per request.
+    static let exampleCharBudget = 1000
+    /// Placeholder titles that say nothing about a folder's topic.
+    static let defaultTitles: Set<String> = [
+        "new chat", "new conversation", "untitled", "untitled chat",
+        "新对话", "新對話", "新会话", "新會話", "新聊天", "未命名",
+    ]
+
+    /// One title as shown: one line, quotes made single, at most
+    /// `titleLimit` characters (an ellipsis marks a cut).
+    static func clean(_ title: String) -> String {
+        let flat = title.components(separatedBy: .newlines).joined(separator: " ")
+            .replacingOccurrences(of: "\"", with: "'")
+            .split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+        return flat.count > titleLimit ? String(flat.prefix(titleLimit - 1)) + "…" : flat
+    }
+
+    static func isDefault(_ cleaned: String) -> Bool {
+        defaultTitles.contains(cleaned.lowercased())
+    }
+
+    /// Manual placements first, then auto ones (each in the given newest-first
+    /// order) → at most `titlesPerFolder` distinct, non-empty, non-default.
+    static func sample(_ examples: [Example]) -> [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        for e in examples.filter({ !$0.auto }) + examples.filter(\.auto) {
+            let c = clean(e.title)
+            guard !c.isEmpty, !isDefault(c), seen.insert(c).inserted else { continue }
+            out.append(c)
+            if out.count == titlesPerFolder { break }
+        }
+        return out
+    }
+
+    /// Round-robin under the budget: `perFolder[i]` is folder i's titles in
+    /// priority order; returns what each folder keeps. Stops at the first
+    /// title that would exceed `budget` (exactly reaching it is fine).
+    static func budgeted(_ perFolder: [[String]], budget: Int = exampleCharBudget) -> [[String]] {
+        var kept = perFolder.map { _ in [String]() }
+        var used = 0
+        let rounds = perFolder.map(\.count).max() ?? 0
+        for round in 0..<rounds {
+            for (i, titles) in perFolder.enumerated() where round < titles.count {
+                let t = titles[round]
+                if used + t.count > budget { return kept }
+                used += t.count
+                kept[i].append(t)
+            }
+        }
+        return kept
+    }
+
+    /// The folders to offer: the `maxFolders` most recently active (folders
+    /// with members first, newest activity first; then empty ones in the
+    /// given order). Equal activity keeps the given order.
+    static func pick(folders: [Folder], activity: [String: Date]) -> [Folder] {
+        let ranked = folders.enumerated().sorted { a, b in
+            switch (activity[a.element.id], activity[b.element.id]) {
+            case let (x?, y?): return x != y ? x > y : a.offset < b.offset
+            case (_?, nil): return true
+            case (nil, _?): return false
+            case (nil, nil): return a.offset < b.offset
+            }
+        }
+        return ranked.prefix(maxFolders).map(\.element)
+    }
+
+    /// `folders` already deduped by name; `recent`: folderId → newest member
+    /// activity and member titles (manual first, newest first).
+    static func lines(folders: [Folder], recent: [String: (activity: Date, titles: [Example])])
+        -> (folders: [Folder], lines: [String], withTitles: Int, exampleChars: Int) {
+        let offered = pick(folders: folders, activity: recent.mapValues(\.activity))
+        let kept = budgeted(offered.map { sample(recent[$0.id]?.titles ?? []) })
+        var withTitles = 0
+        var chars = 0
+        let lines = zip(offered, kept).map { f, examples -> String in
+            var line = "\"\(f.name)\""
+            if let d = f.desc, !d.isEmpty { line += " — \(d)" }
+            guard !examples.isEmpty else { return line }
+            withTitles += 1
+            chars += examples.reduce(0) { $0 + $1.count }
+            return line + " (e.g. " + examples.map { "\"\($0)\"" }.joined(separator: ", ") + ")"
+        }
+        return (offered, lines, withTitles, chars)
+    }
+}
+// END FolderOfferFormat

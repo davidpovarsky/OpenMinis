@@ -21,12 +21,20 @@ class VoiceProvider: VoiceInputCapable, VoiceOutputCapable {
 
     /// Dedicated session: TTS responses can be large and slow, so use a
     /// generous request timeout instead of URLSession.shared's default.
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 120
-        config.timeoutIntervalForResource = 120
-        return URLSession(configuration: config)
-    }()
+    /// [FEAT-261021-14] One per voice provider instance, routed like that
+    /// instance's other requests (Settings > Network); configured exactly as
+    /// before when the route is direct.
+    var session: URLSession {
+        NetworkSessionFactory.session("voice", tag: networkTag, make: {
+            let config = URLSessionConfiguration.default
+            config.timeoutIntervalForRequest = 120
+            config.timeoutIntervalForResource = 120
+            return config
+        })
+    }
+
+    /// Policy tag of this voice provider instance.
+    var networkTag: String { NetworkSessionFactory.tag(forProvider: providerId) }
 
     init(providerId: String, baseURL: String, apiKey: String? = nil) {
         self.providerId = providerId
@@ -178,13 +186,21 @@ class VoiceProvider: VoiceInputCapable, VoiceOutputCapable {
         return base + p
     }
 
+    /// Whether an error response means the credential itself was rejected,
+    /// which surfaces as "check the API key". Default: any 401/403. Vendors
+    /// whose 401 also covers other failures override this so those keep
+    /// their own message ([T-openrouter-voice-catalog]).
+    func isAuthFailure(status: Int, body: Data?) -> Bool {
+        status == 401 || status == 403
+    }
+
     func executeRequest(_ request: URLRequest) async throws -> Data {
-        let (data, response) = try await Self.session.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw VoiceProviderError.parseError("Non-HTTP response")
         }
         guard (200..<300).contains(http.statusCode) else {
-            if http.statusCode == 401 || http.statusCode == 403 {
+            if isAuthFailure(status: http.statusCode, body: data) {
                 logger.error("Voice auth failed: HTTP \(http.statusCode)")
                 throw VoiceProviderError.authError
             }

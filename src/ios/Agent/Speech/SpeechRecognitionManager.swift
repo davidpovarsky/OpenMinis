@@ -72,11 +72,7 @@ final class SpeechRecognitionManager: ObservableObject {
     /// auto-fire path must not open a permission storm on launch).
     var permissionsAlreadyGranted: Bool {
         guard SFSpeechRecognizer.authorizationStatus() == .authorized else { return false }
-        if #available(iOS 17.0, *) {
-            return AVAudioApplication.shared.recordPermission == .granted
-        } else {
-            return AVAudioSession.sharedInstance().recordPermission == .granted
-        }
+        return AudioSessionPlatform.recordPermission == .granted
     }
 
     /// Short label for the badge (e.g. "EN", "FR", or a CJK glyph for zh / ja / ko).
@@ -138,6 +134,27 @@ final class SpeechRecognitionManager: ObservableObject {
             return aName.localizedCaseInsensitiveCompare(bName) == .orderedAscending
         }
         self.availableLocales = sorted
+
+        // [T-voice-interrupt-cannot-restart] Observe interruptions so a call /
+        // Siri that kills the engine is reflected in `state` immediately,
+        // instead of leaving the UI showing "recording" over a dead engine
+        // until the user taps and nothing happens.
+        NotificationCenter.default.addObserver(
+            forName: AudioSessionPlatform.interruptionNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            guard case .began = AudioSessionPlatform.interruption(note) else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.state == .recording else { return }
+                // Deliberately no auto-resume: this is a live dictation session
+                // whose partial transcript the user is watching. Tearing down
+                // keeps `recognizedText` (tearDown does not clear it) and hands
+                // control back, rather than silently reopening the mic after a
+                // call the user may still be on.
+                self.logger.info("Recording interrupted by the system — stopping")
+                self.tearDown()
+            }
+        }
     }
 
     // MARK: - Language Selection
@@ -189,16 +206,7 @@ final class SpeechRecognitionManager: ObservableObject {
             return false
         }
 
-        let audioStatus: Bool
-        if #available(iOS 17.0, *) {
-            audioStatus = await AVAudioApplication.requestRecordPermission()
-        } else {
-            audioStatus = await withCheckedContinuation { cont in
-                AVAudioSession.sharedInstance().requestRecordPermission { granted in
-                    cont.resume(returning: granted)
-                }
-            }
-        }
+        let audioStatus = await AudioSessionPlatform.requestRecordPermission()
         guard audioStatus else {
             logger.warning("Microphone permission not granted")
             return false
@@ -210,16 +218,25 @@ final class SpeechRecognitionManager: ObservableObject {
     // MARK: - Recording
 
     func startRecording() throws {
+        // [T-voice-interrupt-cannot-restart] This manager observes no audio
+        // interruptions at all, so a call/Siri that stops the engine leaves
+        // `state == .recording` with nothing running, and every later call
+        // returned silently here — the same "voice input never works again
+        // after an interruption" wedge as the VAD path. Reconcile against the
+        // engine instead of trusting the flag.
+        if state == .recording {
+            guard !audioEngine.isRunning else { return }   // genuinely recording
+            logger.warning("startRecording found a stale recording state (interrupted?) — tearing down first")
+            tearDown()
+        }
         guard state == .idle else { return }
 
         recognitionTask?.cancel()
         recognitionTask = nil
 
-        let audioSession = AVAudioSession.sharedInstance()
         // No `.duckOthers`: capturing the mic shouldn't quiet other apps' audio
         // (it sometimes stayed ducked after recording stopped).
-        try audioSession.setCategory(.record, mode: .measurement)
-        try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+        try AudioSessionPlatform.activateForDictation()
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
@@ -313,7 +330,7 @@ final class SpeechRecognitionManager: ObservableObject {
         recognitionTask = nil
         state = .idle
 
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        AudioSessionPlatform.deactivateAfterDictation()
     }
 
     private func computeRMS(buffer: AVAudioPCMBuffer) -> Float {

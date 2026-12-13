@@ -156,8 +156,8 @@ struct SessionMemoryView: View {
                     : "\(lineCount) lines (full)"
                 let label: String
                 switch dayOffset {
-                case 0: label = String(localized: "Today")
-                case 1: label = String(localized: "Yesterday")
+                case 0: label = AppLocalized("Today")
+                case 1: label = AppLocalized("Yesterday")
                 default: label = dateStr
                 }
                 items.append(AutoItem(
@@ -253,7 +253,6 @@ private struct MemoryContentView: View {
 
     @State private var editedContent: String = ""
     @State private var isEditing = false
-    @State private var saved = false
 
     var body: some View {
         Group {
@@ -291,17 +290,6 @@ private struct MemoryContentView: View {
                 }
             }
         }
-        .overlay(alignment: .bottom) {
-            if saved {
-                Text("Saved")
-                    .font(.caption)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.bottom, 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
     }
 
     private func save() {
@@ -315,14 +303,12 @@ private struct MemoryContentView: View {
             // would land on disk but the running app + peer devices
             // would keep using the stale identity until next launch.
             if url.lastPathComponent == "SOUL.md" {
-                SoulStore.refreshCache()
+                SoulStore.refreshCache(source: "memorySheet")
                 Task { await ChatStore.shared.markDirty(recordType: "SoulV2", recordId: "soul") }
             }
             isEditing = false
-            withAnimation { saved = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                withAnimation { saved = false }
-            }
+            // [UI-261105-01] Same floating "Saved" toast as the other editors.
+            MinisToast.show(AppLocalized("Saved"))
         } catch {
             // stay in editing mode on failure
         }
@@ -339,7 +325,6 @@ private struct MemoryWriteDetailView: View {
     @State private var showRevokeAlert = false
     @State private var revokeResult: String?
     @State private var showResultAlert = false
-    @State private var saved = false
 
     var body: some View {
         Group {
@@ -395,17 +380,6 @@ private struct MemoryWriteDetailView: View {
                 }
             }
         }
-        .overlay(alignment: .bottom) {
-            if saved {
-                Text("Saved")
-                    .font(.caption)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.bottom, 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
         .alert("Revoke Memory", isPresented: $showRevokeAlert) {
             Button("Cancel", role: .cancel) {}
             Button("Revoke", role: .destructive) {
@@ -429,10 +403,8 @@ private struct MemoryWriteDetailView: View {
         let result = replaceEntryInLog(oldContent: written, newContent: editedContent)
         if result != nil {
             isEditing = false
-            withAnimation { saved = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                withAnimation { saved = false }
-            }
+            // [UI-261105-01] Same floating "Saved" toast as the other editors.
+            MinisToast.show(AppLocalized("Saved"))
         }
     }
 
@@ -492,7 +464,7 @@ private struct MemoryWriteDetailView: View {
     /// not drift between the two entry points.
     private func revokeEntry() -> String {
         guard let written = item.writtenContent else {
-            return String(localized: "No written content to revoke.")
+            return AppLocalized("No written content to revoke.")
         }
         return MemoryWriteRevoker.revoke(writtenContent: written)
     }

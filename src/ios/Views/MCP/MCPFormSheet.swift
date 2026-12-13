@@ -35,6 +35,10 @@ struct MCPFormSheet: View {
     // [T-mcp-static-oauth] Authorization (HTTP transport only)
     private enum AuthMode: String, CaseIterable, Identifiable {
         case none = "None"
+        // [T-mcp-oauth-dcr] The zero-configuration path (issue #315): discover
+        // the authorization server from the MCP server's own 401 and register
+        // this app automatically, so the user never sees a Client ID.
+        case oauthBrowser = "Sign in with browser"
         case oauthStatic = "OAuth (Client ID + Secret)"
         var id: String { rawValue }
     }
@@ -48,6 +52,20 @@ struct MCPFormSheet: View {
     @State private var isAuthorized = false
     @State private var isAuthorizing = false
     @State private var oauthError: String?
+    // [T-mcp-oauth-signin] Browser sign-in state (GitHub #432). The sign-in
+    // is one action now: `signInPhase` is where it is while it runs, and
+    // `browserOAuth` is what the last sign-in discovered - the `oauth` block
+    // this entry is saved with. `discoveryNote` is a calm line (cancelled,
+    // declined, "enter the Client ID yourself"); `oauthError` is a failure.
+    @State private var signInPhase: MCPOAuthController.SignInPhase?
+    @State private var browserOAuth: MCPOAuthConfig?
+    @State private var needsSignInAgain = false
+    @State private var confirmResetSignIn = false
+    @State private var discoveryNote: String?
+    /// Why the form left the browser sign-in for the manual fields. Drawn
+    /// right under the picker: at the bottom of the section it was below the
+    /// fold, under the six fields it tells the user to fill in.
+    @State private var manualFallbackNote: String?
 
     // STDIO
     @State private var command: String = ""
@@ -75,6 +93,8 @@ struct MCPFormSheet: View {
 
     private var isEditing: Bool { server != nil }
 
+    private static let logger = AppLogger(category: "MCPOAuth")
+
     private var canSave: Bool {
         guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
         switch transport {
@@ -83,15 +103,38 @@ struct MCPFormSheet: View {
         }
     }
 
+    /// Copy / Share the server's JSON config.
+    private var exportMenu: some View {
+        Menu {
+            Button {
+                // Defer the side effect to the next runloop tick: on
+                // iPad the toolbar Menu's own dismissal otherwise races
+                // the pasteboard write / sheet present and swallows it,
+                // so the tap appeared to do nothing.
+                DispatchQueue.main.async { copyJSON() }
+            } label: {
+                Label(AppLocalized("Copy JSON"), systemImage: "doc.on.doc")
+            }
+            Button {
+                DispatchQueue.main.async { shareJSON() }
+            } label: {
+                Label(AppLocalized("Share JSON"), systemImage: "square.and.arrow.up")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .disabled(!canSave)   // need a name + a transport to export anything
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField(String(localized: "Server name"), text: $name)
+                    SettingsFormField(AppLocalized("Server name"), text: $name)
                         .disabled(isEditing)   // id is the key; renaming = delete+add
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    Picker(String(localized: "Transport"), selection: $transport) {
+                    Picker(AppLocalized("Transport"), selection: $transport) {
                         ForEach(Transport.allCases) { t in
                             Text(t.rawValue).tag(t)
                         }
@@ -104,37 +147,21 @@ struct MCPFormSheet: View {
                     httpSection
                 }
 
-                Section(String(localized: "Note (shown to the agent)")) {
-                    TextField(String(localized: "Optional description"), text: $note, axis: .vertical)
+                Section(AppLocalized("Note (shown to the agent)")) {
+                    SettingsFormField(AppLocalized("Optional description"), text: $note, axis: .vertical,
+                                      name: Text(AppLocalized("Note (shown to the agent)")))
                         .lineLimit(1...4)
                 }
             }
             .navigationTitle(Text(isEditing ? "Edit Server" : "Add Server"))
             .navigationBarTitleDisplayMode(.inline)
+            #if os(iOS)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Cancel")) { dismiss() }
+                    Button(AppLocalized("Cancel")) { dismiss() }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            // Defer the side effect to the next runloop tick: on
-                            // iPad the toolbar Menu's own dismissal otherwise races
-                            // the pasteboard write / sheet present and swallows it,
-                            // so the tap appeared to do nothing.
-                            DispatchQueue.main.async { copyJSON() }
-                        } label: {
-                            Label(String(localized: "Copy JSON"), systemImage: "doc.on.doc")
-                        }
-                        Button {
-                            DispatchQueue.main.async { shareJSON() }
-                        } label: {
-                            Label(String(localized: "Share JSON"), systemImage: "square.and.arrow.up")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-                    .disabled(!canSave)   // need a name + a transport to export anything
+                    exportMenu
                 }
             }
             // Full-width primary Save pinned to the bottom, above the keyboard.
@@ -151,10 +178,32 @@ struct MCPFormSheet: View {
                 .padding(.vertical, 12)
                 .background(.bar)
             }
+            #else
+            // The Mac sheet's toolbar shows one view per bottom-bar placement:
+            // a ToolbarItemGroup drew only its first item, and a .primaryAction
+            // item vanished once a confirm button was there. So the sheet draws
+            // its own bar - More leading, Cancel and the default Save trailing,
+            // with Esc and Return as in any Mac dialog.
+            .safeAreaInset(edge: .bottom) {
+                HStack {
+                    exportMenu
+                        .fixedSize()
+                    Spacer()
+                    Button(AppLocalized("Cancel")) { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                    Button("Save", action: save)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!canSave)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .background(.bar)
+            }
+            #endif
             // Self-dismissing "Copied" capsule, mirroring FileBrowserView.
             .overlay(alignment: .bottom) {
                 if copiedToast {
-                    Label(String(localized: "Copied"), systemImage: "checkmark.circle.fill")
+                    Label(AppLocalized("Copied"), systemImage: "checkmark.circle.fill")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
@@ -169,14 +218,16 @@ struct MCPFormSheet: View {
                 MCPConfigShareSheet(url: url)
             }
             .onAppear(perform: populate)
+            .task { await checkSignInStillWorks() }
         }
+        .settingsSheetForm()
     }
 
     private var httpSection: some View {
         Group {
-            Section(String(localized: "Server URL")) {
+            Section(AppLocalized("Server URL")) {
                 HStack {
-                    TextField("https://…", text: $url)
+                    SettingsFormField("https://…", text: $url, name: Text(AppLocalized("Server URL")))
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
@@ -185,10 +236,14 @@ struct MCPFormSheet: View {
                     envReferenceMenu(into: $url, separator: "")
                 }
             }
-            Section(String(localized: "Custom Headers")) {
-                keyValueEditor($headers, keyPlaceholder: String(localized: "Header"),
-                               valuePlaceholder: String(localized: "Value"),
+            Section {
+                keyValueEditor($headers, keyPlaceholder: AppLocalized("Header"),
+                               valuePlaceholder: AppLocalized("Value"),
                                showEnvPicker: true)
+            } header: {
+                Text(AppLocalized("Custom Headers"))
+            } footer: {
+                disabledReferenceWarning(in: [url] + headers.map(\.value))
             }
             oauthSection
         }
@@ -201,16 +256,26 @@ struct MCPFormSheet: View {
     @ViewBuilder
     private var oauthSection: some View {
         Section {
-            Picker(String(localized: "Authorization"), selection: $authMode) {
+            Picker(AppLocalized("Authorization"), selection: $authMode) {
                 ForEach(AuthMode.allCases) { m in
                     Text(m.rawValue).tag(m)
                 }
             }
+            // [T-mcp-oauth-dcr] Browser path: nothing to fill in. Everything
+            // below the button is discovered from the server.
+            if authMode == .oauthBrowser {
+                browserAuthRows
+            }
             if authMode == .oauthStatic {
-                TextField(String(localized: "Client ID"), text: $oauthClientId)
+                if let manualFallbackNote {
+                    Label(manualFallbackNote, systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                SettingsFormField(AppLocalized("Client ID"), text: $oauthClientId)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
-                SecureField(String(localized: "Client Secret (optional)"), text: $oauthClientSecret)
+                SecureField(AppLocalized("Client Secret (optional)"), text: $oauthClientSecret)
                     // [T-provider-label-keyboard] Same AutoFill opt-out as the
                     // provider form. This is the textbook trigger shape: a
                     // "Client ID" TextField directly above a SecureField reads
@@ -218,17 +283,18 @@ struct MCPFormSheet: View {
                     // password bar on the Client ID field. Unreported so far,
                     // but structurally identical to the provider-Label report.
                     .textContentType(.oneTimeCode)
+                    .settingsFieldAccessibilityLabel(AppLocalized("Client Secret (optional)"))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                TextField(String(localized: "Authorization Endpoint (https://…/authorize)"), text: $oauthAuthEndpoint)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.URL)
-                TextField(String(localized: "Token Endpoint (https://…/token)"), text: $oauthTokenEndpoint)
+                SettingsFormField(AppLocalized("Authorization Endpoint (https://…/authorize)"), text: $oauthAuthEndpoint)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .keyboardType(.URL)
-                TextField(String(localized: "Scopes (space-separated)"), text: $oauthScopes)
+                SettingsFormField(AppLocalized("Token Endpoint (https://…/token)"), text: $oauthTokenEndpoint)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                SettingsFormField(AppLocalized("Scopes (space-separated)"), text: $oauthScopes)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                 // [T-mcp-oauth-loopback] Default is the standardized loopback
@@ -236,24 +302,25 @@ struct MCPFormSheet: View {
                 // Editable for providers that need a different port/path or a
                 // custom-scheme redirect (auto-falls back to
                 // ASWebAuthenticationSession for non-localhost schemes).
-                TextField(MCPOAuthController.defaultRedirectURI, text: $oauthRedirectURI)
+                SettingsFormField(MCPOAuthController.defaultRedirectURI, text: $oauthRedirectURI,
+                                  name: Text(AppLocalized("Redirect URI")))
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .keyboardType(.URL)
 
                 HStack {
                     if isAuthorized {
-                        Label(String(localized: "Authorized"), systemImage: "checkmark.seal.fill")
+                        Label(AppLocalized("Authorized"), systemImage: "checkmark.seal.fill")
                             .foregroundStyle(.green)
                             .font(.subheadline)
                     } else {
-                        Label(String(localized: "Not authorized"), systemImage: "xmark.seal")
+                        Label(AppLocalized("Not authorized"), systemImage: "xmark.seal")
                             .foregroundStyle(.secondary)
                             .font(.subheadline)
                     }
                     Spacer()
                     if isAuthorized {
-                        Button(String(localized: "Sign Out"), role: .destructive) {
+                        Button(AppLocalized("Sign Out"), role: .destructive) {
                             MCPOAuthController.signOut(server: name.trimmingCharacters(in: .whitespaces))
                             isAuthorized = false
                         }
@@ -265,12 +332,22 @@ struct MCPFormSheet: View {
                         if isAuthorizing {
                             ProgressView()
                         } else {
-                            Text(isAuthorized ? String(localized: "Re-authorize") : String(localized: "Authorize…"))
+                            Text(isAuthorized ? AppLocalized("Re-authorize") : AppLocalized("Authorize…"))
                         }
                     }
                     .disabled(isAuthorizing || !canSave || oauthClientId.trimmingCharacters(in: .whitespaces).isEmpty)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                }
+            }
+            // [T-mcp-oauth-signin] Shown under either mode: the note that sent
+            // the user from the browser sign-in to the manual form used to sit
+            // in the browser rows, which that very switch had just hidden.
+            if authMode != .none {
+                if let discoveryNote {
+                    Text(discoveryNote)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 if let oauthError {
                     Text(oauthError)
@@ -287,45 +364,240 @@ struct MCPFormSheet: View {
         }
     }
 
-    /// Save first (the guest transport keys everything off the persisted
-    /// server), then run the interactive flow.
+    // [T-mcp-oauth-signin] The browser path's rows: one line of explanation,
+    // the state, and ONE button that finds the service, registers this app,
+    // opens the sign-in page and stores the result. The card that used to
+    // stand between "found" and "sign in" is gone: its Continue button did
+    // nothing (GitHub #432), and no other client asks for that second tap.
+    @ViewBuilder
+    private var browserAuthRows: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(AppLocalized("Minis will find this service's sign-in page automatically. No Client ID needed."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                if isAuthorized {
+                    Label(AppLocalized("Signed in"), systemImage: "checkmark.seal.fill")
+                        .foregroundStyle(.green)
+                        .font(.subheadline)
+                } else if needsSignInAgain {
+                    Label(AppLocalized("Sign-in expired"), systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.subheadline)
+                } else {
+                    Label(AppLocalized("Not signed in"), systemImage: "xmark.seal")
+                        .foregroundStyle(.secondary)
+                        .font(.subheadline)
+                }
+                Spacer()
+                Button {
+                    Task { await runBrowserSignIn() }
+                } label: {
+                    if isAuthorizing {
+                        ProgressView()
+                    } else {
+                        Text(isAuthorized || needsSignInAgain ? AppLocalized("Sign In Again") : AppLocalized("Sign In"))
+                    }
+                }
+                .disabled(!MCPOAuthSignInLogic.canSignIn(name: name, url: url, busy: isAuthorizing))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            if let signInPhase {
+                Text(Self.phaseText(signInPhase))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        // Each button is its own row: two buttons in one Form row share the
+        // row's tap.
+        if isAuthorized && !isAuthorizing {
+            Button(AppLocalized("Sign Out"), role: .destructive) {
+                MCPOAuthController.signOut(server: name.trimmingCharacters(in: .whitespaces))
+                isAuthorized = false
+                discoveryNote = nil
+            }
+            .font(.subheadline)
+        }
+        if (isAuthorized || needsSignInAgain || !(browserOAuth?.clientId.isEmpty ?? true)) && !isAuthorizing {
+            Button(AppLocalized("Reset Sign-In…"), role: .destructive) {
+                confirmResetSignIn = true
+            }
+            .font(.subheadline)
+            .confirmationDialog(
+                AppLocalized("Reset the sign-in for this service?"),
+                isPresented: $confirmResetSignIn,
+                titleVisibility: .visible
+            ) {
+                Button(AppLocalized("Reset"), role: .destructive) { resetBrowserSignIn() }
+                Button(AppLocalized("Cancel"), role: .cancel) {}
+            } message: {
+                Text(AppLocalized("You are signed out and Minis forgets its registration with the service. The next sign-in registers again."))
+            }
+        }
+    }
+
+    private static func phaseText(_ phase: MCPOAuthController.SignInPhase) -> String {
+        switch phase {
+        case .discovering: return AppLocalized("Finding the sign-in page…")
+        case .registeringAgain: return AppLocalized("The service no longer knew this app. Registering again…")
+        case .waitingForBrowser: return AppLocalized("Waiting for you to sign in in the browser…")
+        case .finishing: return AppLocalized("Finishing sign-in…")
+        }
+    }
+
+    /// [T-mcp-oauth-signin] The one sign-in action. Every way out of it leaves
+    /// something on screen: a state, a calm note, or an error (and a log line).
+    private func runBrowserSignIn() async {
+        oauthError = nil
+        discoveryNote = nil
+        manualFallbackNote = nil
+        let serverName = name.trimmingCharacters(in: .whitespaces)
+        let serverURL = url.trimmingCharacters(in: .whitespaces)
+        guard !serverName.isEmpty, !serverURL.isEmpty else {
+            Self.logger.error("[SignIn] started without a name or a URL")
+            oauthError = AppLocalized("Enter a server name and URL first.")
+            return
+        }
+        isAuthorizing = true
+        defer {
+            isAuthorizing = false
+            signInPhase = nil
+        }
+        do {
+            try await MCPOAuthController.shared.signIn(
+                server: serverName, serverURL: serverURL,
+                persist: { discovered in
+                    // Saved before the page opens: the sandbox and the
+                    // `resource` parameter read the stored entry.
+                    browserOAuth = discovered
+                    store.add(buildConfig())
+                },
+                progress: { signInPhase = $0 })
+            isAuthorized = true
+            needsSignInAgain = false
+        } catch let err as MCPOAuthDiscovery.DiscoveryError {
+            if case .dcrUnsupported = err {
+                // The documented fallback (TC-08): switch the user to the
+                // manual form and say why, rather than reporting a failure.
+                authMode = .oauthStatic
+                manualFallbackNote = AppLocalized("This service does not support automatic registration. Enter its Client ID below.")
+            } else {
+                Self.logger.error("[SignIn] '\(serverName)' discovery failed: \(err.localizedDescription)")
+                oauthError = err.localizedDescription
+            }
+        } catch MCPOAuthController.OAuthError.cancelled {
+            // Quiet on cancel (TC-16): closing the page is a decision, not an
+            // error to shout about — the row simply stays "not signed in".
+            discoveryNote = AppLocalized("Sign-in was not completed. You can try again.")
+        } catch MCPOAuthController.OAuthError.denied {
+            // TC-17: pressing Deny gets the same calm treatment, worded for a
+            // person rather than echoing `access_denied`.
+            discoveryNote = AppLocalized("Access was not granted. You can try again.")
+        } catch MCPOAuthController.OAuthError.timedOut {
+            discoveryNote = AppLocalized("Sign-in timed out. You can try again.")
+        } catch MCPOAuthController.OAuthError.grantRejected {
+            isAuthorized = false
+            needsSignInAgain = true
+            oauthError = MCPOAuthController.OAuthError.grantRejected.localizedDescription
+        } catch MCPOAuthController.OAuthError.clientRejected {
+            // Registered again once already; the service still says no.
+            Self.logger.error("[SignIn] '\(serverName)' the service rejected a fresh registration")
+            oauthError = AppLocalized("The service did not accept this app's registration. Try again later, or enter a Client ID yourself.")
+        } catch {
+            Self.logger.error("[SignIn] '\(serverName)' failed: \(error.localizedDescription)")
+            oauthError = error.localizedDescription
+        }
+        // A sign-in that failed after an earlier one succeeded has not signed
+        // the user out, unless the tokens were cleared on the way.
+        isAuthorized = MCPOAuthController.isAuthorized(server: serverName)
+    }
+
+    private func resetBrowserSignIn() {
+        let serverName = name.trimmingCharacters(in: .whitespaces)
+        MCPOAuthController.resetSignIn(server: serverName, clientId: browserOAuth?.clientId ?? "")
+        browserOAuth = nil
+        isAuthorized = false
+        needsSignInAgain = false
+        oauthError = nil
+        discoveryNote = AppLocalized("Signed out. The next sign-in registers this app again.")
+        // The entry keeps its mode, without the client that was just forgotten.
+        if isEditing || store.servers.contains(where: { $0.id == serverName }) {
+            store.add(buildConfig())
+        }
+    }
+
+    /// [T-mcp-oauth-signin] A saved sign-in the service has dropped shows as
+    /// "Sign-in expired", not as "Signed in": an expired token is renewed
+    /// here, and a refused renewal signs the entry out.
+    private func checkSignInStillWorks() async {
+        // Not `isAuthorized`: this may run before `populate` has set it.
+        guard let server, let oauth = server.oauth, !oauth.tokenEndpoint.isEmpty,
+              MCPOAuthController.isAuthorized(server: server.id) else { return }
+        if await MCPOAuthController.shared.freshness(server: server.id, oauth: oauth) == .needsSignIn {
+            isAuthorized = false
+            needsSignInAgain = true
+        }
+    }
+
     private func runAuthorize() async {
         oauthError = nil
+        discoveryNote = nil
         isAuthorizing = true
         defer { isAuthorizing = false }
         let config = buildConfig()
         store.add(config)
         MCPOAuthController.setClientSecret(oauthClientSecret, server: config.id)
-        guard let oauth = config.oauth else { return }
+        guard let oauth = config.oauth else {
+            // Cannot happen while this button only shows in the manual mode;
+            // said out loud in case that ever changes (#432 was this guard,
+            // silent, in the browser mode).
+            Self.logger.error("[Authorize] '\(config.id)' has no oauth settings to authorize with")
+            oauthError = AppLocalized("Enter the Client ID and both endpoints first.")
+            return
+        }
         do {
             try await MCPOAuthController.shared.authorize(server: config.id, oauth: oauth)
             isAuthorized = true
+            needsSignInAgain = false
+        } catch MCPOAuthController.OAuthError.cancelled {
+            discoveryNote = AppLocalized("Sign-in was not completed. You can try again.")
+        } catch MCPOAuthController.OAuthError.denied {
+            discoveryNote = AppLocalized("Access was not granted. You can try again.")
+        } catch MCPOAuthController.OAuthError.timedOut {
+            discoveryNote = AppLocalized("Sign-in timed out. You can try again.")
         } catch {
+            Self.logger.error("[Authorize] '\(config.id)' failed: \(error.localizedDescription)")
             oauthError = error.localizedDescription
         }
+        isAuthorized = MCPOAuthController.isAuthorized(server: config.id)
     }
 
     private var stdioSection: some View {
         Group {
-            Section(String(localized: "Command")) {
-                TextField("npx", text: $command)
+            Section(AppLocalized("Command")) {
+                SettingsFormField("npx", text: $command, name: Text(AppLocalized("Command")))
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
-                TextField(String(localized: "Arguments (space-separated)"), text: $argsText)
+                SettingsFormField(AppLocalized("Arguments (space-separated)"), text: $argsText)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
             }
             Section {
-                keyValueEditor($env, keyPlaceholder: String(localized: "Name"),
-                               valuePlaceholder: String(localized: "Value"),
+                keyValueEditor($env, keyPlaceholder: AppLocalized("Name"),
+                               valuePlaceholder: AppLocalized("Value"),
                                showEnvPicker: true)
             } header: {
                 Text("Environment Variables")
             } footer: {
-                Text("Use the braces button to insert a reference to an App environment variable as $$NAME. Its value is filled in at runtime.")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Use the braces button to insert a reference to an App environment variable as $$NAME. Its value is filled in at runtime.")
+                    disabledReferenceWarning(in: env.map(\.value))
+                }
             }
             Section {
-                TextField(String(localized: "Default 60"), text: $startupTimeoutText)
+                SettingsFormField(AppLocalized("Default 60"), text: $startupTimeoutText,
+                                  name: Text("Startup timeout (seconds)"))
                     .keyboardType(.numberPad)
             } header: {
                 Text("Startup timeout (seconds)")
@@ -340,25 +612,74 @@ struct MCPFormSheet: View {
         envVarStore.entries.map(\.key)
     }
 
+    /// [T-envvar-disable] Warn when a value references a disabled variable:
+    /// at runtime it expands to an empty value (the variable is not in the
+    /// environment), which is easy to miss in a saved config.
+    @ViewBuilder
+    private func disabledReferenceWarning(in values: [String]) -> some View {
+        let names = MCPEnvReferences.names(in: values).filter { disabledEnvKeys.contains($0) }
+        if !names.isEmpty {
+            Label(AppLocalized("\(names.map { "$$" + $0 }.joined(separator: ", ")) refers to a disabled environment variable and resolves to an empty value."),
+                  systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+        }
+    }
+
+    /// [T-envvar-disable] Names whose every entry is disabled.
+    private var disabledEnvKeys: Set<String> {
+        let enabled = Set(envVarStore.entries.filter { envVarStore.isEnabled(id: $0.id) }.map(\.key))
+        return Set(envVarStore.entries.map(\.key)).subtracting(enabled)
+    }
+
+    /// [T-mcp-envrow-delete-index-crash] A binding to ONE row, addressed by its
+    /// stable `id` rather than by its position.
+    ///
+    /// `ForEach(pairs) { $pair in … }` looks equivalent but is not: it hands
+    /// each row `pairs[i]`, a POSITIONAL binding. Deleting a row while one of
+    /// its `TextField`s still holds focus makes UIKit read that binding back
+    /// during teardown — `-[UICollectionView _resignOrRebaseFirstResponderView…]`
+    /// resigns first responder from inside the batch update that removes the
+    /// row, so `textFieldDidEndEditing` fires with the array ALREADY shortened.
+    /// The stale index then trips `Array._checkSubscript` and the app dies with
+    /// a SIGTRAP (crash reports 2026-09-17 07:03 / 07:04, 1.14 (20)); the delete
+    /// button sits in the same row as the field, so the focused row is exactly
+    /// the one being removed and the last row crashes every time.
+    ///
+    /// Looking the row up by id makes that read harmless: a removed row simply
+    /// isn't found, and the binding falls back to a detached value that the
+    /// setter drops. Writes still go to the real element while it exists.
+    private func rowBinding(_ pairs: Binding<[KeyValue]>, id: KeyValue.ID) -> Binding<KeyValue> {
+        Binding(
+            get: { pairs.wrappedValue.first { $0.id == id } ?? KeyValue() },
+            set: { newValue in
+                guard let idx = pairs.wrappedValue.firstIndex(where: { $0.id == id }) else { return }
+                pairs.wrappedValue[idx] = newValue
+            }
+        )
+    }
+
     private func keyValueEditor(_ pairs: Binding<[KeyValue]>, keyPlaceholder: String,
                                 valuePlaceholder: String, showEnvPicker: Bool = false) -> some View {
         Group {
-            ForEach(pairs) { $pair in
+            // Iterate identities, not elements: the body below must not capture
+            // a positional binding. See `rowBinding` above.
+            ForEach(pairs.wrappedValue.map(\.id), id: \.self) { id in
+                let pair = rowBinding(pairs, id: id)
                 HStack {
-                    TextField(keyPlaceholder, text: $pair.key)
+                    SettingsFormField(keyPlaceholder, text: pair.key)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     Divider()
-                    TextField(valuePlaceholder, text: $pair.value)
+                    SettingsFormField(valuePlaceholder, text: pair.value)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     if showEnvPicker {
-                        envReferenceMenu(into: $pair.value)
+                        envReferenceMenu(into: pair.value)
                     }
                     // Explicit per-row delete: empty rows go immediately; rows
                     // with content ask first (swipe-to-delete still works too).
                     Button {
-                        requestDelete(pair, in: pairs)
+                        requestDelete(pair.wrappedValue, in: pairs)
                     } label: {
                         Image(systemName: "minus.circle.fill")
                             .foregroundStyle(.red)
@@ -374,7 +695,7 @@ struct MCPFormSheet: View {
             Button {
                 pairs.wrappedValue.append(KeyValue())
             } label: {
-                Label(String(localized: "Add"), systemImage: "plus.circle")
+                Label(AppLocalized("Add"), systemImage: "plus.circle")
             }
         }
         .confirmationDialog(
@@ -382,10 +703,10 @@ struct MCPFormSheet: View {
             isPresented: deleteConfirmBinding(for: pairs),
             titleVisibility: .visible
         ) {
-            Button(String(localized: "Delete"), role: .destructive) {
+            Button(AppLocalized("Delete"), role: .destructive) {
                 confirmDelete(in: pairs)
             }
-            Button(String(localized: "Cancel"), role: .cancel) {
+            Button(AppLocalized("Cancel"), role: .cancel) {
                 pendingDeleteId = nil
             }
         }
@@ -436,8 +757,19 @@ struct MCPFormSheet: View {
                 Text("No App environment variables — add them in Settings → Environment Variables")
             } else {
                 ForEach(appEnvKeys, id: \.self) { key in
-                    Button("$$\(key)") {
-                        insertEnvReference(key, into: value, separator: separator)
+                    // [T-envvar-disable] A disabled variable can still be
+                    // referenced (the user may enable it later) but is marked:
+                    // until then it resolves to nothing.
+                    if disabledEnvKeys.contains(key) {
+                        Button {
+                            insertEnvReference(key, into: value, separator: separator)
+                        } label: {
+                            Label(AppLocalized("$$\(key) (disabled)"), systemImage: "nosign")
+                        }
+                    } else {
+                        Button("$$\(key)") {
+                            insertEnvReference(key, into: value, separator: separator)
+                        }
                     }
                 }
             }
@@ -478,7 +810,21 @@ struct MCPFormSheet: View {
             url = server.url ?? ""
             headers = (server.headers ?? [:]).map { KeyValue(key: $0.key, value: $0.value) }
             // [T-mcp-static-oauth]
-            if let oauth = server.oauth {
+            // [T-mcp-oauth-signin] A browser sign-in is saved as
+            // `mode: "dynamic"` and opens as one. Everything else with an
+            // `oauth` block is the manual form, as before. An entry the old
+            // build saved in the browser mode has no block at all (#432) and
+            // opens as "None": nothing in it tells it apart from one that
+            // never asked for a sign-in.
+            switch MCPOAuthSignInLogic.authKind(hasOAuthBlock: server.oauth != nil, mode: server.oauth?.mode) {
+            case .none:
+                break
+            case .browser:
+                authMode = .oauthBrowser
+                browserOAuth = server.oauth
+                isAuthorized = MCPOAuthController.isAuthorized(server: server.id)
+            case .manual:
+                guard let oauth = server.oauth else { break }
                 authMode = .oauthStatic
                 oauthClientId = oauth.clientId
                 oauthAuthEndpoint = oauth.authorizationEndpoint
@@ -510,6 +856,24 @@ struct MCPFormSheet: View {
             config.headers = hdrs.isEmpty ? nil : hdrs
             // [T-mcp-static-oauth] Non-secret oauth config rides servers.json;
             // the secret is Keychain-only (written on Save/Authorize).
+            // [T-mcp-oauth-signin] The browser mode is saved too: the block
+            // the last sign-in discovered, or the bare mode before the first
+            // one. Without it the entry reopened as "None" and the sandbox,
+            // which sends a token only for an entry with an `oauth` block,
+            // stopped sending it (#432).
+            if authMode == .oauthBrowser {
+                let b = MCPOAuthSignInLogic.browserBlock(discovered: browserOAuth.map {
+                    ($0.clientId, $0.authorizationEndpoint, $0.tokenEndpoint, $0.scopes, $0.redirectURI)
+                })
+                var oauth = MCPOAuthConfig()
+                oauth.mode = b.mode
+                oauth.clientId = b.clientId
+                oauth.authorizationEndpoint = b.authorizationEndpoint
+                oauth.tokenEndpoint = b.tokenEndpoint
+                oauth.scopes = b.scopes
+                oauth.redirectURI = b.redirectURI
+                config.oauth = oauth
+            }
             if authMode == .oauthStatic {
                 var oauth = MCPOAuthConfig()
                 oauth.clientId = oauthClientId.trimmingCharacters(in: .whitespaces)
@@ -552,6 +916,12 @@ struct MCPFormSheet: View {
                 MCPOAuthController.refreshBridgeIfAuthorized(server: config.id, oauth: oauth)
             }
         }
+        // [T-mcp-oauth-signin] A browser sign-in keeps its own secret (the
+        // registration's, if any); only the sandbox's copy is brought up to
+        // date with an edited URL.
+        if authMode == .oauthBrowser, let oauth = config.oauth, !oauth.clientId.isEmpty {
+            MCPOAuthController.refreshBridgeIfAuthorized(server: config.id, oauth: oauth)
+        }
         return config
     }
 
@@ -560,7 +930,7 @@ struct MCPFormSheet: View {
     /// Copy the current form's config as standard mcpServers JSON to the clipboard.
     private func copyJSON() {
         guard let json = store.exportServerJSON(buildConfig()) else { return }
-        UIPasteboard.general.string = json
+        Pasteboard.string = json
         copiedToast = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copiedToast = false }
     }
@@ -591,6 +961,8 @@ struct MCPFormSheet: View {
     }
 }
 
+// The Mac's share sheet: src/macos/Settings/Pages/ProviderPageShims.swift.
+#if os(iOS)
 /// Share sheet for the exported `<id>.json` config file. Mirrors ContentView's
 /// ShareSheet, including the Mac Catalyst UTI sanitization guard.
 private struct MCPConfigShareSheet: UIViewControllerRepresentable {
@@ -601,3 +973,24 @@ private struct MCPConfigShareSheet: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
+#endif
+
+// BEGIN MCPEnvReferences
+/// [T-envvar-disable] The `$$NAME` / `$${NAME}` references in MCP config
+/// values (the in-guest transport also expands `$NAME`, but only `$$` is the
+/// documented App-variable form the picker inserts), in first-seen order.
+enum MCPEnvReferences {
+    static func names(in values: [String]) -> [String] {
+        var seen: Set<String> = [], out: [String] = []
+        let re = try! NSRegularExpression(pattern: #"\$\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"#)
+        for v in values {
+            let ns = v as NSString
+            for m in re.matches(in: v, range: NSRange(location: 0, length: ns.length)) {
+                let name = ns.substring(with: m.range(at: 1))
+                if seen.insert(name).inserted { out.append(name) }
+            }
+        }
+        return out
+    }
+}
+// END MCPEnvReferences

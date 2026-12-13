@@ -11,7 +11,13 @@ import com.openminis.app.data.model.LLMResponse
 import com.openminis.app.data.model.LLMStreamChunk
 import com.openminis.app.data.model.LLMUsage
 import com.openminis.app.data.model.ThinkingLevel
+import com.openminis.app.data.model.WireToolIdMap
+import com.openminis.app.data.model.isKimiNativeToolId
+import com.openminis.app.data.model.logWireToolIds
+import com.openminis.app.data.model.wireToolIdWithSuffix
+import com.openminis.app.data.model.hasImageInput
 import com.openminis.app.provider.thinking.ThinkingResolveContext
+import com.openminis.app.provider.thinking.EffortRejectionMemory
 import com.openminis.app.provider.thinking.ThinkingRuleResolver
 import com.openminis.app.provider.LLMProvider
 import com.openminis.app.provider.applyUserAgentOverride
@@ -24,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -59,7 +66,7 @@ class OpenAIProvider private constructor(
     /** Codex account ID for OAuth mode (extracted from JWT). */
     var codexAccountId: String? = null,
     /** When true, route through /v1/responses even on API-key providers. */
-    private val useResponsesAPI: Boolean = false,
+    private val responsesOptIn: Boolean = false,
     /**
      * When true, force Chat Completions even when the bearer is provided
      * via OAuth. Set by OAuth-but-not-Codex callers (xAI Grok) — without
@@ -67,7 +74,14 @@ class OpenAIProvider private constructor(
      * heuristic incorrectly drags an OAuth bearer onto the Codex
      * Responses backend at chatgpt.com, where it 404s.
      */
-    private val forceChatCompletions: Boolean = false,
+    private val chatCompletionsOnly: Boolean = false,
+    /**
+     * [FIX-261114-46] The API is chosen per model ([EndpointRouting]): GitHub
+     * Copilot serves some models through Chat Completions and others only
+     * through the Responses API, from the same base URL and with the same
+     * OAuth bearer. Only read together with [chatCompletionsOnly].
+     */
+    private val endpointByModel: Boolean = false,
     /**
      * [T-provider-custom-user-agent] Per-provider User-Agent override.
      * null/blank → default UA; non-blank → replaces User-Agent on every
@@ -90,8 +104,15 @@ class OpenAIProvider private constructor(
      * which is wrong for Azure's deployments-path routing.
      */
     private val azureBase: String? = null,
-) : LLMProvider {
+) : LLMProvider, com.openminis.app.network.NetworkTagged {
     override val name = "OpenAI"
+
+    /**
+     * [T-quota-codex-subscription] The instance this provider serves, set by
+     * ProviderFactory for Codex (ChatGPT OAuth) instances only. Every reply's
+     * `x-codex-*` headers feed its quota.
+     */
+    var quotaInstanceId: String? = null
 
     /**
      * [T-android-thinking-rules-phase2] Owning provider-instance id, set by
@@ -101,6 +122,83 @@ class OpenAIProvider private constructor(
      * cache. Null → no custom rules (identical to Phase-1 built-in-only behaviour).
      */
     var thinkingRuleInstanceId: String? = null
+
+    /**
+     * [T-sse-idle-timeout] This instance's response idle timeout, in seconds
+     * ([com.openminis.app.provider.ResponseIdleTimeoutSetting]), set by
+     * ProviderFactory. Read on the Chat Completions path only; the Responses
+     * API / Codex path keeps its fixed budgets, as on iOS.
+     */
+    var responseIdleTimeoutSec: Int = com.openminis.app.provider.ResponseIdleTimeoutSetting.DEFAULT_SECONDS
+
+    /**
+     * [FIX-261029-08] The size of the next request in tokens, as the agent loop
+     * measured it before sending (0 = unknown). A large request is given
+     * longer for its first byte ([ResponseIdleTimeoutSetting.firstAnswerWaitSeconds]).
+     */
+    @Volatile var expectedPromptTokens: Int = 0
+
+    /**
+     * [T-android-model-custom-params] Per-model user overrides for this
+     * request: temperature / top_p / custom headers / extra body params.
+     *
+     * A post-construction `var` set by ProviderFactory, matching how
+     * [thinkingRuleInstanceId] and [sessionId] are wired — the private primary
+     * constructor is shared by a dozen call sites and several secondary
+     * constructors, so threading a new parameter through all of them would be a
+     * far larger change for no gain.
+     *
+     * Deliberately SEPARATE from [chatExtraBody] / [chatExtraHeaders], rather
+     * than reusing them: those are per-CALL passthrough owned by
+     * ModelUseOffloadHandler, which assigns them on a freshly built provider.
+     * Folding per-model settings into the same fields would mean one silently
+     * clobbering the other depending on call order. Keeping them apart also
+     * fixes the precedence deliberately — see [mergeModelOverridesBody].
+     *
+     * null = no overrides (the default for every caller that does not set it).
+     */
+    var modelOverrides: com.openminis.app.data.model.ModelOverrides? = null
+
+    /**
+     * [T-android-xai-priority] Whether this provider speaks xAI's Priority
+     * Processing extension, i.e. whether it is eligible to carry
+     * `service_tier: "priority"` when the user's global Fast Mode is on.
+     *
+     * This is a CAPABILITY flag, not the user's choice. The choice lives in
+     * the app-level [com.openminis.app.data.FastModePrefs] toggle that Codex
+     * Fast Mode already uses, and is read at request-BUILD time (see
+     * [buildRequestBody]) so flipping it applies to the very next request of
+     * an ongoing session — including offload / title-gen calls that never pass
+     * through ChatViewModel. Storing the user's answer here instead would
+     * freeze it at provider-construction time and miss those.
+     *
+     * False by default so every other provider's body is byte-for-byte
+     * unchanged. That matters beyond tidiness: `service_tier` is an xAI
+     * extension, and OpenAI-compatible relays that reject unknown body keys
+     * would 400 on it, so ProviderFactory sets this for ProviderType.xAI alone.
+     * A post-construction var rather than a constructor parameter for the same
+     * reason as [thinkingRuleInstanceId] — xAI resolves through two different
+     * constructors (API key and OAuth), and threading a flag through both
+     * duplicates it.
+     */
+    var supportsPriorityProcessing: Boolean = false
+
+    /**
+     * [T-android-xai-priority] The effective `service_tier` for this request,
+     * or null to omit the field. Consulted by both body builders.
+     *
+     * Omits rather than sending `"default"` when Fast Mode is off: "default" is
+     * xAI's own behaviour, so leaving the key out keeps the body byte-identical
+     * to before this feature existed.
+     */
+    // [T-speed-tier] xAI only has Priority: FAST and ULTRAFAST both send
+    // "priority" here, never "ultrafast".
+    internal fun resolvedServiceTier(): String? =
+        if (supportsPriorityProcessing && com.openminis.app.data.FastModePrefs.isEnabled()) {
+            "priority"
+        } else {
+            null
+        }
 
     /** API Key constructor (Chat Completions API by default; set useResponsesAPI=true for /v1/responses). */
     constructor(
@@ -118,7 +216,7 @@ class OpenAIProvider private constructor(
         model = model,
         basePath = basePath,
         extraHeaders = extraHeaders,
-        useResponsesAPI = useResponsesAPI,
+        responsesOptIn = useResponsesAPI,
         customUserAgent = customUserAgent,
         isAzure = isAzure,
         azureBase = azureBase,
@@ -132,13 +230,305 @@ class OpenAIProvider private constructor(
     ) : this(apiKey = null, oauthTokenProvider = oauthTokenProvider, model = model, codexAccountId = codexAccountId)
 
     companion object {
+        /** [T-android-max-tokens-default] iOS OpenAIAgentProvider.defaultMaxTokens. */
+        const val CHAT_COMPLETIONS_DEFAULT_MAX_TOKENS = 16_384
+        const val RESPONSES_DEFAULT_MAX_TOKENS = 32_768
+
+        /** [FIX-261128-01] The Responses schema's documented default. */
+        internal const val RESPONSES_IMAGE_DETAIL = "auto"
+
+        /**
+         * [FIX-261128-01 / GH#622] The one place a Responses `input_image` part is
+         * built.
+         *
+         * `detail` is REQUIRED by the Responses schema (openai-python
+         * `ResponseInputImageParam.detail: Required[...]`, documented default
+         * "auto"); OpenAI's own endpoint tolerates its absence, so we never sent
+         * it. A Responses -> Chat Completions gateway that matches input parts
+         * against the typed schema may not. Field report #622: an
+         * OpenAI-compatible relay that converts Responses to Chat Completions
+         * forwarded our `[input_text, input_image]` tool-result carrier as
+         * `[text, {"type":"unknown"}]`, and every later send of that chat 400'd
+         * ("Input should be 'text' ... input_value='unknown'") because
+         * read_image's pixels stay in history. The missing required field is
+         * the one schema gap in what we send (iOS and Windows omit it too);
+         * whether it is the relay's trigger is unverified. Sending the
+         * documented default is a no-op for OpenAI and makes the part
+         * schema-complete.
+         */
+        internal fun responsesInputImagePart(dataUrl: String): JSONObject = JSONObject().apply {
+            put("type", "input_image")
+            put("image_url", dataUrl)
+            put("detail", RESPONSES_IMAGE_DETAIL)
+        }
+
+        internal fun defaultMaxOutputTokensFor(chatCompletions: Boolean): Int =
+            if (chatCompletions) CHAT_COMPLETIONS_DEFAULT_MAX_TOKENS else RESPONSES_DEFAULT_MAX_TOKENS
+
+        /**
+         * [T-codex-gpt-image2-oauth-android] Does this model go through the
+         * Codex OAuth image_generation path rather than the ordinary
+         * Chat Completions / Responses APIs?
+         *
+         * [FIX-261105-16] A family match instead of a fixed list: gpt-image-2
+         * itself and every variant of it (`gpt-image-2.5-sunburst`,
+         * `gpt-image-2.5-flare`, and the coming `gpt-image-2.6-*`). A fixed
+         * list meant each new variant silently fell onto the Responses text
+         * path until someone remembered to add it here.
+         */
+        internal fun isCodexImageModelId(id: String): Boolean =
+            id == "gpt-image-2" || id.startsWith("gpt-image-2.") || id.startsWith("gpt-image-2-")
+
+        /**
+         * [T-codex-gpt-image25-android] Does the image_generation tool object
+         * name the image model? Every variant does; bare gpt-image-2 does not.
+         *
+         * A bare {type:image_generation} lets the backend pick its default,
+         * which is what gpt-image-2 has always relied on. Adding the field
+         * there would pin behaviour that is currently the backend's to choose.
+         */
+        internal fun codexImageToolNamesModel(id: String): Boolean =
+            isCodexImageModelId(id) && id != "gpt-image-2"
+
+        /** [FIX-261105-16] Last resort when the instance lists no usable text model. */
+        internal const val CODEX_IMAGE_FALLBACK_TOP_LEVEL = "gpt-5.5"
+
+        /** [FIX-261105-16] How many outer models one image request may try. */
+        internal const val CODEX_IMAGE_MAX_TOP_LEVEL_ATTEMPTS = 3
+
+        /**
+         * [FIX-261105-16] The outer model that last carried a Codex image
+         * request, per provider instance (key "" when the provider has no
+         * instance id). Process-lifetime only: a model the account loses later
+         * is simply rejected once and the next candidate takes over.
+         */
+        private val codexImageTopLevelCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+        internal fun cachedCodexImageTopLevel(instanceId: String?): String? =
+            codexImageTopLevelCache[instanceId.orEmpty()]
+
+        internal fun rememberCodexImageTopLevel(instanceId: String?, model: String) {
+            codexImageTopLevelCache[instanceId.orEmpty()] = model
+        }
+
+        internal fun clearCodexImageTopLevelCache() = codexImageTopLevelCache.clear()
+
+        /**
+         * [FIX-261105-16] Version of a `gpt-` id as a comparable list:
+         * "gpt-6.1-sol" -> [6,1], "gpt-5.5" -> [5,5], "gpt-5" -> [5].
+         * Mirrors iOS `ModelUseOffloadBridge.gptVersionTuple`.
+         */
+        internal fun gptVersionTuple(id: String): List<Int> =
+            id.dropWhile { !it.isDigit() }
+                .takeWhile { it.isDigit() || it == '.' }
+                .split('.')
+                .mapNotNull { it.toIntOrNull() }
+
+        private val versionDescending = Comparator<List<Int>> { a, b ->
+            for (i in 0 until maxOf(a.size, b.size)) {
+                val c = (b.getOrNull(i) ?: -1).compareTo(a.getOrNull(i) ?: -1)
+                if (c != 0) return@Comparator c
+            }
+            0
+        }
+
+        /**
+         * [FIX-261105-16] The outer (`model`) values a Codex image request
+         * tries, in order. The outer model only triggers the image_generation
+         * tool; the Codex backend rejects any model the ChatGPT account cannot
+         * use ("The 'gpt-5.5' model is not supported when using Codex with a
+         * ChatGPT account"), so it cannot be a constant.
+         *
+         * Same choice as iOS `resolveCodexTopLevelModel`: the instance's
+         * `gpt-*` text models, highest version first (list order breaks ties),
+         * never an image model. Then:
+         *   - the outer model that worked last time, if any, goes first;
+         *   - "gpt-5.5" is the last resort when nothing else is listed;
+         *   - at most [CODEX_IMAGE_MAX_TOP_LEVEL_ATTEMPTS] entries.
+         */
+        internal fun codexImageTopLevelCandidates(
+            models: List<LLMModel>,
+            cached: String?,
+        ): List<String> {
+            val ranked = models
+                .filter { m ->
+                    val id = m.id.lowercase()
+                    id.startsWith("gpt-") && !id.startsWith("gpt-image") && m.isTextOutput &&
+                        "image" !in m.outputModalities.orEmpty()
+                }
+                .map { it.id }
+                .distinct()
+                .withIndex()
+                .sortedWith(compareBy(versionDescending) { iv: IndexedValue<String> -> gptVersionTuple(iv.value) }
+                    .thenBy { it.index })
+                .map { it.value }
+            val ordered = buildList {
+                if (!cached.isNullOrEmpty()) add(cached)
+                addAll(ranked)
+                if (isEmpty()) add(CODEX_IMAGE_FALLBACK_TOP_LEVEL)
+            }.distinct()
+            return ordered.take(CODEX_IMAGE_MAX_TOP_LEVEL_ATTEMPTS)
+        }
+
+        /**
+         * [FIX-261105-16] Run [attempt] with each candidate outer model in
+         * turn. Moves on only when the attempt fails with
+         * [isCodexTopLevelModelRejected] before emitting anything; the last
+         * candidate's error, any other error, and an error after output are
+         * returned unchanged. [onSuccess] gets the candidate that completed.
+         */
+        internal fun <T> withCodexTopLevelFallback(
+            candidates: List<String>,
+            onRefused: (top: String, next: String, attempt: Int, total: Int) -> Unit = { _, _, _, _ -> },
+            onSuccess: (String) -> Unit = {},
+            attempt: (String) -> Flow<T>,
+        ): Flow<T> = kotlinx.coroutines.flow.flow {
+            for ((i, top) in candidates.withIndex()) {
+                var emitted = false
+                try {
+                    attempt(top).collect { chunk ->
+                        emitted = true
+                        emit(chunk)
+                    }
+                    onSuccess(top)
+                    return@flow
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    if (emitted || i == candidates.lastIndex || !isCodexTopLevelModelRejected(e)) throw e
+                    onRefused(top, candidates[i + 1], i + 2, candidates.size)
+                }
+            }
+        }
+
+        /**
+         * [FIX-261105-16] Whether a failure of /codex/images/generations is
+         * worth a second try on /codex/responses: the endpoint missing or
+         * refused for this plan (403 / 404 / 405), another 4xx, or a reply we
+         * could not read. Not for an expired login or a rate limit (the other
+         * endpoint shares both), and not for a network failure.
+         */
+        internal fun shouldTryResponsesAfterImagesEndpoint(error: Throwable): Boolean = when (error) {
+            is LLMError.InvalidApiKey, is LLMError.RateLimited, is LLMError.NetworkError -> false
+            is LLMError.ProviderError -> error.httpStatus == null || error.httpStatus in 400..499
+            else -> false
+        }
+
+        /**
+         * [FIX-261105-16] The Codex backend's refusal of the outer model for
+         * this account. Only this error moves on to the next candidate; any
+         * other failure (auth, safety refusal, network) is the answer.
+         */
+        internal fun isCodexTopLevelModelRejected(error: Throwable): Boolean {
+            val m = error.message?.lowercase() ?: return false
+            return "not supported when using codex with a chatgpt account" in m
+        }
+
         /**
          * [T-android-thinking-level-arch] Codex OAuth client version advertised
          * in the Version / User-Agent headers. Bumped 0.142.3 → 0.144.1 to
          * match the CLIProxyAPI/sub2api upstream (fixes a gpt-5.6-luna 404 seen
          * on the older client). Shared constant so future bumps touch one place.
+         *
+         * [T-gpt6-astra] 0.144.1 → 0.153.3. OpenAI gates models on the
+         * advertised client version: gpt-6-astra's `minimal_client_version`
+         * is 0.153.0, and an older client gets a 400 or an empty reply for it.
+         * Tracks CLIProxyAPI c77b1369, which moved its default to 0.153.3.
+         * Only the number changes; the UA shape below is unchanged.
          */
-        private const val CODEX_CLIENT_VERSION = "0.144.1"
+        /**
+         * [T-codex-dynamic-discovery GH#319] `internal`, not `private`: model
+         * DISCOVERY must advertise the same client version as inference.
+         * OpenAI gates model availability on this number, so if the two ever
+         * drifted the picker could list a model that every send then refuses.
+         * Sharing the one constant makes that drift unrepresentable.
+         *
+         * GH#319 asked us to re-check whether a newer version is required, and
+         * the check was run rather than assumed: on a live ChatGPT account at
+         * 0.153.3, discovery returned gpt-6-astra / gpt-5.6-{sol,terra,luna} /
+         * gpt-5.5, and gpt-6-astra and gpt-5.6-luna both completed a real
+         * inference request (2026-09-11). At that point Codex CLI stable was
+         * 0.154.0 and bumping would have changed a validated fingerprint with
+         * no evidence behind it, so it was left alone — with the note that the
+         * signal to revisit is "a discovered model is listed and then refused".
+         *
+         * [T-gpt6-sol-luna] 0.153.3 → 0.155.0. That signal arrived: gpt-6-sol
+         * and gpt-6-luna are gated above 0.153.3, and CLIProxyAPI moved its
+         * default codex client to 0.155.0 in the same commit that added these
+         * two ids to its registry (2430354330af). The gate is a floor, so the
+         * models that were verified callable at 0.153.3 stay callable.
+         *
+         * NOT verified against a live account here — this session has no Codex
+         * OAuth token to probe with. If gpt-6-astra or a gpt-5.6-* model starts
+         * failing after this bump, this constant is the first thing to suspect.
+         *
+         * [T-codex-discovery-client-version] 0.155.0 → 0.159.0. Users report
+         * that a Codex OAuth refresh never lists gpt-6.1-sol, while the
+         * official Codex app and CLIProxyAPI do. The discovery route's answer
+         * is authoritative and replaces the list wholesale, so the built-in
+         * gpt-6.1-sol entry cannot help once discovery succeeds. CLIProxyAPI
+         * moved its default Codex client from 0.155.0 to 0.159.0 in the same
+         * commit that added gpt-6.1-sol (c8a2bfe8f, "feat(models): add
+         * gpt-6.1-sol model"), the same pattern as the 0.155.0 bump for
+         * gpt-6-sol/luna above. The working assumption is that the backend
+         * filters its catalog by client_version and 0.155.0 is below 6.1 Sol's
+         * floor. That is an ASSUMPTION: no real account was probed.
+         *
+         * One constant for every Codex-backend call — inference (Version and
+         * User-Agent headers), discovery (client_version query and User-Agent,
+         * CodexModelsApi) and the quota probe (User-Agent, QuotaStore) — so
+         * the listed models and the models a send will accept cannot diverge.
+         * The UA shape `codex_cli_rs/<v> (Android; arm64)` is unchanged.
+         *
+         * [FEAT-261118-02] 0.159.0 -> 0.169.0. A Codex OAuth refresh did not
+         * list gpt-6.2-astra / gpt-6.2-sol: the catalogue gives both a
+         * `minimal_client_version` of 0.166.0, above what was advertised.
+         * Same working assumption as the two bumps above (the backend filters
+         * by client_version), and equally NOT probed with a real account.
+         *
+         * [PAR-261212-01] Port of iOS a9f665b01 / 4499e19d1. gpt-6.3-astra
+         * declares `minimal_client_version` 0.177.0, yet an iOS device log
+         * (2026-12-12) shows /codex/models?client_version=0.177.0 listing 8
+         * models and no 6.3 for a paid account that has it. The official
+         * clients present 0.177.1 (Codex Desktop's codex-cli) and 0.177.3
+         * (npm's latest). So the floor is 0.177.3, and the version presented
+         * is the newer of the floor and npm's latest release of @openai/codex
+         * (CodexClientVersion): a fixed version goes stale the day Codex
+         * ships, and every new model was a new build of the app.
+         */
+        internal const val CODEX_CLIENT_VERSION_FLOOR = "0.177.3"
+
+        /**
+         * The version every Codex request presents. One value on purpose:
+         * discovery, inference and the quota probe must present the same one.
+         */
+        internal val CODEX_CLIENT_VERSION: String get() = CodexClientVersion.current
+
+        /** [T-codex-routing-hint] Header name, as the official client spells it. */
+        internal const val CODEX_ROUTING_HINT_HEADER = "x-codex-routing-hint"
+
+        /**
+         * [T-android-codex-prompt-cache-headers] The conversation-identity
+         * headers of a ChatGPT-backend (Codex OAuth) Responses request: both
+         * carry the body's `prompt_cache_key`. None when there is no key.
+         */
+        internal fun codexConversationHeaders(promptCacheKey: String?): Map<String, String> {
+            val key = promptCacheKey?.trim().orEmpty()
+            if (key.isEmpty()) return emptyMap()
+            return linkedMapOf("Session_id" to key, "Conversation_id" to key)
+        }
+
+        /**
+         * [T-codex-routing-hint] `model=<slug>`, plus `;tier=<tier>` when the
+         * body carries a service_tier — the official client's exact format.
+         * Null when there is no model to name.
+         */
+        internal fun codexRoutingHint(model: String?, serviceTier: String?): String? {
+            val m = model?.trim().orEmpty()
+            if (m.isEmpty()) return null
+            val tier = serviceTier?.trim().orEmpty()
+            return if (tier.isEmpty()) "model=$m" else "model=$m;tier=$tier"
+        }
 
         /**
          * [T-android-stale-conn-retry-hang] Streaming time-to-first-byte
@@ -147,11 +537,18 @@ class OpenAIProvider private constructor(
          *
          * [T-android-ttfb-upload-split / #188] This window now starts at
          * `requestBodyEnd` (upload complete), NOT at call start — a large
-         * multimodal body over a slow proxy could burn the whole 30s just
+         * multimodal body over a slow proxy could burn the whole budget just
          * uploading, so a healthy-but-slow server looked like a dead
          * connection. See [STREAM_UPLOAD_CAP_MS] for the upload-phase bound.
+         *
+         * Raised 30s -> 120s (user report): complex agent turns,
+         * locally-hosted large models, and slow relay endpoints can legitimately
+         * take well over 30s to emit the first response header, and the old
+         * budget cancelled those healthy requests as false timeouts. readTimeout
+         * is 600s, so 120s stays comfortably inside it while still catching a
+         * genuinely dead connection.
          */
-        private const val STREAM_TTFB_TIMEOUT_MS = 30_000L
+        private const val STREAM_TTFB_TIMEOUT_MS = 120_000L
 
         /**
          * [T-android-ttfb-upload-split / #188] Overall ceiling for the UPLOAD
@@ -180,16 +577,58 @@ class OpenAIProvider private constructor(
             oauthTokenProvider: suspend () -> String,
             model: LLMModel,
             basePath: String,
+            /**
+             * [T-copilot-provider] Static headers added to every request.
+             * Copilot needs a fixed editor-identity set (Editor-Version,
+             * Copilot-Integration-Id, …) alongside the bearer; without them
+             * the API refuses the request. Defaulted empty so existing
+             * callers (xAI, Kimi) are unchanged.
+             */
+            extraHeaders: Map<String, String> = emptyMap(),
+            /**
+             * [FIX-261114-46] Pick Chat Completions or the Responses API per
+             * model (GitHub Copilot). Both go to [basePath] with the same
+             * bearer and headers; never to the Codex backend.
+             */
+            endpointByModel: Boolean = false,
         ): OpenAIProvider = OpenAIProvider(
             apiKey = null,
             oauthTokenProvider = oauthTokenProvider,
             model = model,
             basePath = basePath,
-            forceChatCompletions = true,
+            chatCompletionsOnly = true,
+            endpointByModel = endpointByModel,
+            extraHeaders = extraHeaders,
         )
     }
 
     private val isOAuth: Boolean get() = oauthTokenProvider != null
+
+    /** [FIX-261114-46] Key of what this endpoint said about this model's API. */
+    private val endpointMemoryKey: String get() = EndpointRouting.Memory.key(basePath, model.id)
+
+    /**
+     * [FIX-261114-46] The current model is reached through the Responses API
+     * although this is an OAuth-compatible instance: its `supported_endpoints`
+     * list it, or the endpoint refused it on Chat Completions earlier.
+     */
+    private val routesToResponsesByModel: Boolean
+        get() = endpointByModel &&
+            EndpointRouting.usesResponses(model, EndpointRouting.Memory.get(endpointMemoryKey))
+
+    /** Responses API at [basePath]: the per-instance switch, or the model's own route. */
+    private val useResponsesAPI: Boolean get() = responsesOptIn || routesToResponsesByModel
+
+    private val forceChatCompletions: Boolean get() = chatCompletionsOnly && !routesToResponsesByModel
+
+    /**
+     * [FIX-261114-46] The ChatGPT backend (chatgpt.com/backend-api/codex) with
+     * its client fingerprint: an OAuth bearer that is neither an
+     * OpenAI-compatible instance nor one routed to `/responses` at its own
+     * base. Everything Codex-only tests this, not [isOAuth] - an OAuth
+     * bearer alone also describes Copilot on the Responses API.
+     */
+    private val isCodexOAuth: Boolean get() = isOAuth && !chatCompletionsOnly
 
     // MARK: - Image passthrough [T-android-model-use-image-passthrough GH#62]
 
@@ -238,6 +677,52 @@ class OpenAIProvider private constructor(
      * Mirrors iOS OpenAIProvider.extraHeaders (promoted to all endpoints).
      */
     var chatExtraHeaders: Map<String, String> = emptyMap()
+
+    // MARK: - Per-request headers [T-android-copilot-per-request-headers]
+
+    /**
+     * Headers DERIVED from the outgoing body, applied to every chat/responses
+     * request. Null (the default) for every provider that does not need them.
+     *
+     * Exists because some headers are only correct per request and are wrong
+     * the moment they are pinned at construction. GitHub Copilot is the case
+     * that forced it: `X-Initiator` must say `agent` when the loop is feeding
+     * tool results back and `user` when a person typed, and
+     * `Copilot-Vision-Request` must be set only when images are actually
+     * attached. Both were fixed at build time to `user` / absent, so every
+     * agent turn was labelled as human traffic — which is the specific thing
+     * that gets a Copilot account flagged — and `X-Request-Id` repeated one
+     * UUID for the whole life of the provider instead of identifying a request.
+     *
+     * A lambda rather than a subclass hook, so the shared request builder stays
+     * free of provider-specific branching; the same reason iOS keeps it a
+     * closure. Applied in [buildRequest], which is the single choke point every
+     * chat and responses call already passes through.
+     */
+    var perRequestHeaders: ((org.json.JSONObject) -> Map<String, String>)? = null
+
+    /**
+     * [T-android-opencode-session-header] Id of the conversation this provider
+     * is serving, used only to derive OpenCode Go's `x-opencode-session`
+     * header (see [com.openminis.app.provider.OpenCodeSessionHeader]).
+     *
+     * A `var` read at request time rather than a constructor value, because a
+     * provider outlives the event this id changes on: a brand-new chat builds
+     * its provider while still a draft (`ChatViewModel.loadSession`), and the
+     * real UUID only exists once `ensureSession()` persists the row on the
+     * first send. Capturing at construction would leave that first turn — the
+     * one that opens the upstream cache entry — without the header, and the
+     * turn after it with one, which is precisely the instability OpenCode
+     * asks clients to avoid. Reading late means the promotion is picked up
+     * with no provider rebuild.
+     *
+     * Written from the chat ViewModel's main-thread flow and read on the
+     * request-building coroutine; `@Volatile` publishes that hand-off. Only
+     * ever a whole-reference assignment, so no further synchronisation is
+     * needed.
+     */
+    @Volatile
+    var sessionId: String? = null
 
     /**
      * Absolute-path endpoint override. When set (must start with "/"), it
@@ -334,6 +819,27 @@ class OpenAIProvider private constructor(
     private val usesChatCompletionsAPI: Boolean get() = forceChatCompletions || (!isOAuth && !useResponsesAPI)
 
     /**
+     * [T-ctx-count-reasoning] Same gate as `echoReasoning` in [buildRequestBody]
+     * (Chat Completions only; Mistral / Cerebras reject the field).
+     */
+    override fun echoesReasoningContent(thinkingLevel: ThinkingLevel): Boolean {
+        if (!usesChatCompletionsAPI) return false
+        val level = clampThinkingLevel(thinkingLevel)
+        val modelAlwaysReasons = model.supportsReasoning == true
+        val modelMayReason = model.supportsReasoning ?: true
+        return (level.isEnabled || modelAlwaysReasons) && modelMayReason && !(isMistral || isCerebras)
+    }
+
+    /**
+     * [T-android-max-tokens-default] Output budget when the model declares no
+     * maxOutputTokens. Port of iOS OpenAIAgentProvider.defaultMaxTokens:
+     * 16K on Chat Completions, 32K on the Responses API (OAuth / Codex, or
+     * the per-instance switch). Android used the global 16K for both.
+     */
+    override val defaultMaxOutputTokens: Int
+        get() = defaultMaxOutputTokensFor(usesChatCompletionsAPI)
+
+    /**
      * [T-android-tool-splits-reply-fix] Chat Completions streams ONE
      * monolithic `content` string per assistant response — qwen endpoints
      * flush trailing content chunks AFTER tool_calls deltas (chunking
@@ -350,8 +856,16 @@ class OpenAIProvider private constructor(
      * image_generation tool (wire model gpt-5.5, tools=[{type:image_generation}]).
      * Only meaningful on the Codex OAuth path; everything else (the GPT-5.x
      * Codex models and their existing OAuth flow) is untouched by this gate.
+     *
+     * [T-codex-gpt-image25-android] The 2.5 variants route identically — the
+     * only difference is that they name themselves inside the tool object
+     * (see [buildCodexImageBody]). Membership lives in
+     * [isCodexImageModelId] so the routing gate and the body builder cannot
+     * disagree about which ids are image models: a model listed in the picker
+     * but missing from this gate would silently take the ordinary Responses
+     * path and fail as an unknown model.
      */
-    private val isCodexImageModel: Boolean get() = isOAuth && model.id == "gpt-image-2"
+    private val isCodexImageModel: Boolean get() = isCodexOAuth && isCodexImageModelId(model.id)
 
     private suspend fun getToken(): String {
         oauthTokenProvider?.let { return it() }
@@ -388,7 +902,7 @@ class OpenAIProvider private constructor(
     // or the server itself stopped emitting bytes. Each milestone goes
     // through AppLogger.info at the OkHttpEvents tag with the call's
     // identity hash so concurrent streams can be disambiguated.
-    private val client = OkHttpClient.Builder()
+    private val baseClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(600, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -400,8 +914,27 @@ class OpenAIProvider private constructor(
         .eventListenerFactory { OkHttpNetTraceListener() }
         .build()
 
+    /** [T-net-android-phase3] Policy tag (prov:<instanceId>), set by ProviderFactory. */
+    override var netTag: String? = null
+
+    /**
+     * [T-net-android-phase3] The client for this request: [baseClient] itself
+     * unless Settings > Network routes this provider through the local entry
+     * (NetworkHttp). Read per request, so a route change applies to the next
+     * request without rebuilding the provider.
+     */
+    private val client: OkHttpClient get() = com.openminis.app.network.NetworkHttp.client(netTag, baseClient)
+
     /** Detect OpenRouter base URL. */
     private val isOpenRouter: Boolean = basePath.contains("openrouter.ai")
+
+    /**
+     * [T-kimi-native-tool-id] The request goes to a Kimi model: Moonshot's
+     * own endpoint, or a Kimi model id on any OpenAI-compatible host (K2 on
+     * OpenRouter, Groq, ...). Read per request: the model can change.
+     */
+    private val keepsKimiToolIds: Boolean
+        get() = basePath.lowercase().contains("moonshot") || model.id.lowercase().contains("kimi")
 
     /**
      * [OpenMinis#191] OpenRouter does NOT enable Anthropic prompt caching
@@ -429,8 +962,11 @@ class OpenAIProvider private constructor(
     private val needsOpenRouterAnthropicCacheControl: Boolean
         get() = isOpenRouter && model.id.lowercase().startsWith("anthropic/")
 
-    /** Detect DashScope (Alibaba Qwen) base URL. */
-    private val isDashScope: Boolean = basePath.contains("dashscope")
+    /**
+     * Detect DashScope (Alibaba Qwen) base URL, including the per-workspace
+     * maas.aliyuncs.com domain (FIX-261103-13, OpenMinis#520).
+     */
+    private val isDashScope: Boolean = com.openminis.app.provider.BailianEndpoint.matches(basePath)
 
     /**
      * [T-android-mistral-reasoning-422] (GH OpenMinis#87, iOS 29065ca0)
@@ -455,6 +991,25 @@ class OpenAIProvider private constructor(
      * over-suppress (harmless — the field is optional for everyone else).
      */
     private val isMistral: Boolean = basePath.lowercase().contains("mistral.ai")
+
+    /**
+     * [T-android-cerebras-reasoning-400] Talking to Cerebras' inference API
+     * (OpenMinis#361). Mirrors iOS OpenAIProvider.isCerebras.
+     *
+     * Cerebras validates strictly in two ways that both bite us:
+     *  - its assistant message is a CLOSED schema, exactly like Mistral's, so
+     *    echoing a captured `reasoning_content` in history answers
+     *    `400 … property 'messages.N.assistant.reasoning_content' is unsupported`
+     *    — turn 1 succeeds and every turn after it fails;
+     *  - it re-hosts Qwen-named models (`qwen-3.8-27b`) that would otherwise
+     *    match the `*qwen*` thinking rule and be handed Qwen's native
+     *    `enable_thinking`, which Cerebras does not accept. Their documented
+     *    control is root `reasoning_effort`.
+     *
+     * Same known limit as [isMistral]: a relay under its own hostname is not
+     * detected, which fails safe — the request goes out as it does today.
+     */
+    private val isCerebras: Boolean = basePath.lowercase().contains("cerebras.ai")
 
     /**
      * [OpenMinis#163] Talking to xAI's own API (api.x.ai), as opposed to a relay
@@ -587,9 +1142,207 @@ class OpenAIProvider private constructor(
         imageParts: List<LLMMessage.ImagePart>,
         tools: List<AgentToolDefinition>,
         thinkingLevel: ThinkingLevel,
-    ): Flow<LLMStreamChunk> = rawStreamMessage(
-        messages, systemPrompt, maxTokens, temperature, imageParts, tools, thinkingLevel,
-    ).failOnSilentEmptyCompletion(name)
+    ): Flow<LLMStreamChunk> {
+        if (!isCodexImageModel) {
+            // [FIX-261112-01] Re-sent a tier lower when the endpoint refuses the effort.
+            return retryOnEndpointMismatch {
+                retryOnEffortRejection {
+                    // [FIX-261118-02] Re-sent as Fast when the server refuses Ultrafast.
+                    retryOnTierRejection {
+                        // [FIX-261119-30] Re-sent with `instructions` when the developer message is refused.
+                        retryOnDeveloperRejection {
+                            rawStreamMessage(
+                                messages, systemPrompt, maxTokens, temperature, imageParts, tools, thinkingLevel,
+                            )
+                        }
+                    }
+                }
+            }.failOnSilentEmptyCompletion(name)
+        }
+        val viaResponses = {
+            codexImageStreamWithFallback(
+                messages, systemPrompt, maxTokens, temperature, imageParts, tools, thinkingLevel,
+            )
+        }
+        if (codexImageRoute == CodexImageRoute.RESPONSES) return viaResponses()
+        return kotlinx.coroutines.flow.flow {
+            val bytes = try {
+                generateImageViaCodexImagesEndpoint(codexImagePrompt(messages))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (codexImageRoute != CodexImageRoute.AUTO || !shouldTryResponsesAfterImagesEndpoint(e)) throw e
+                com.openminis.app.logging.AppLogger.warning(
+                    "OpenAIProvider",
+                    "[ModelUseRoute] codex images endpoint failed (${e.message?.take(200)}); trying /codex/responses",
+                )
+                null
+            }
+            if (bytes == null) {
+                viaResponses().collect { emit(it) }
+                return@flow
+            }
+            emit(
+                    LLMStreamChunk.MediaAttachment(
+                        LLMMediaAttachment(
+                            type = LLMMediaAttachment.MediaType.IMAGE,
+                            mimeType = detectImageMime(bytes),
+                            data = bytes,
+                        ),
+                    ),
+                )
+            emit(LLMStreamChunk.Finished("end_turn"))
+        }.flowOn(Dispatchers.IO)
+    }
+
+    /**
+     * [FIX-261105-16] Which Codex backend endpoint an image request uses.
+     *
+     * IMAGES_ENDPOINT: /codex/images/generations, the Images-API shape the
+     * official Codex client and magpie use. No outer model at all.
+     * RESPONSES: /codex/responses with the image_generation tool. Needs an
+     * outer text model the account can use.
+     * AUTO (default): the images endpoint, then /codex/responses if it
+     * fails in a way the other endpoint might not
+     * ([shouldTryResponsesAfterImagesEndpoint]).
+     *
+     * Measured on the Pixel 6 (2026-11-05): both endpoints produced images
+     * for gpt-image-2, 2.5-sunburst and 2.5-flare; the images endpoint took
+     * about 15 s against about 21 s and has no outer model to be refused.
+     */
+    enum class CodexImageRoute { AUTO, IMAGES_ENDPOINT, RESPONSES }
+
+    var codexImageRoute: CodexImageRoute = CodexImageRoute.AUTO
+
+    /** The latest user text, as [buildCodexImageBody] reads it. */
+    private fun codexImagePrompt(messages: List<LLMMessage>): String {
+        val lastUser = messages.lastOrNull { it.role == LLMMessage.Role.USER }
+        return lastUser?.let { m ->
+            m.content.takeIf { it.isNotBlank() }
+                ?: m.contentParts.filterIsInstance<AgentContentPart.Text>()
+                    .joinToString(" ") { it.text }.trim()
+        }.orEmpty()
+    }
+
+    /**
+     * [FIX-261105-16] Body for POST /backend-api/codex/images/generations.
+     * Images-API shape, as the official Codex client and magpie send it: no
+     * reasoning, no complexity, no stream / store / tool fields.
+     */
+    internal fun buildCodexImagesEndpointBody(prompt: String): JSONObject = JSONObject().apply {
+        put("model", model.id)
+        put("prompt", prompt)
+        put("n", 1)
+    }
+
+    /**
+     * [FIX-261105-16] One image from /codex/images/generations. Synchronous
+     * JSON reply: `{"data":[{"b64_json":"..."}]}`; a `url` item is fetched.
+     */
+    private suspend fun generateImageViaCodexImagesEndpoint(prompt: String): ByteArray {
+        val token = getToken()
+        val bodyBytes = buildCodexImagesEndpointBody(prompt).toString().toByteArray(Charsets.UTF_8)
+        val jsonMediaType = "application/json".toMediaType()
+        val requestBody = object : okhttp3.RequestBody() {
+            override fun contentType() = jsonMediaType
+            override fun contentLength() = bodyBytes.size.toLong()
+            override fun writeTo(sink: okio.BufferedSink) { sink.write(bodyBytes) }
+        }
+        val builder = Request.Builder()
+            .url("https://chatgpt.com/backend-api/codex/images/generations")
+            .post(requestBody)
+            .header("Authorization", "Bearer $token")
+            .header("Version", CODEX_CLIENT_VERSION)
+            .header("Openai-Beta", "responses=experimental")
+            .header("User-Agent", "codex_cli_rs/$CODEX_CLIENT_VERSION (Android; arm64)")
+            .header("Originator", "codex_cli_rs")
+            .header("Accept", "application/json")
+            .header("x-codex-imagegen-request-id", java.util.UUID.randomUUID().toString())
+            .header("x-codex-image-turn-id", java.util.UUID.randomUUID().toString())
+        codexAccountId?.let { builder.header("Chatgpt-Account-Id", it) }
+        builder.applyUserAgentOverride(customUserAgent, defaultUserAgent = null)
+        com.openminis.app.logging.AppLogger.info(
+            "OpenAIProvider",
+            "[ModelUseRoute] route=codex-images-endpoint url=chatgpt.com/backend-api/codex/images/generations model=${model.id}",
+        )
+        val text = try {
+            client.newCall(builder.build()).execute().use { resp ->
+                if (isCodexOAuth) com.openminis.app.quota.QuotaObservationSink.recordCodexResponse(quotaInstanceId, resp.headers)
+                val body = resp.body?.string().orEmpty()
+                com.openminis.app.logging.AppLogger.info(
+                    "OpenAIProvider",
+                    "[ModelUseRoute] codex images endpoint status=${resp.code} bodyLen=${body.length}",
+                )
+                if (!resp.isSuccessful) throw mapHttpError(resp.code, body, resp.header("Retry-After"))
+                body
+            }
+        } catch (e: LLMError) {
+            throw e
+        } catch (e: Exception) {
+            throw mapError(e)
+        }
+        val item = try {
+            JSONObject(text).optJSONArray("data")?.optJSONObject(0)
+        } catch (e: Exception) {
+            throw LLMError.ProviderError("Unreadable image reply: ${text.take(200)}")
+        } ?: throw LLMError.ProviderError("No image data in Codex response: ${text.take(200)}")
+        item.optString("b64_json").takeIf { it.isNotEmpty() }?.let { b64 ->
+            return try {
+                Base64.decode(b64, Base64.DEFAULT)
+            } catch (e: Exception) {
+                throw LLMError.ProviderError("Failed to decode generated image: ${e.message}")
+            }
+        }
+        val url = item.optString("url").takeIf { it.isNotEmpty() }
+            ?: throw LLMError.ProviderError("No image data in Codex response: ${text.take(200)}")
+        return client.newCall(Request.Builder().url(url).build()).execute().use { r ->
+            if (!r.isSuccessful) throw mapHttpError(r.code, r.body?.string().orEmpty())
+            r.body?.bytes() ?: ByteArray(0)
+        }
+    }
+
+    /**
+     * [FIX-261105-16] The instance's model list, for choosing the Codex image
+     * request's outer model ([codexImageTopLevelCandidates]). Set by
+     * ProviderFactory on Codex OAuth providers; empty elsewhere, which leaves
+     * only the "gpt-5.5" last resort.
+     */
+    var codexImageInstanceModels: List<LLMModel> = emptyList()
+
+    /**
+     * [FIX-261105-16] Codex image request with outer-model fallback. A refusal
+     * of the outer model ("... not supported when using Codex with a ChatGPT
+     * account") moves on to the next candidate, at most
+     * [CODEX_IMAGE_MAX_TOP_LEVEL_ATTEMPTS] in all; the one that works is
+     * remembered for this instance. Any other error, or one after a chunk was
+     * already emitted, is returned as is.
+     */
+    private fun codexImageStreamWithFallback(
+        messages: List<LLMMessage>,
+        systemPrompt: String?,
+        maxTokens: Int,
+        temperature: Double?,
+        imageParts: List<LLMMessage.ImagePart>,
+        tools: List<AgentToolDefinition>,
+        thinkingLevel: ThinkingLevel,
+    ): Flow<LLMStreamChunk> = withCodexTopLevelFallback(
+        candidates = codexImageTopLevelCandidates(
+            codexImageInstanceModels, cachedCodexImageTopLevel(quotaInstanceId),
+        ),
+        onRefused = { top, next, n, total ->
+            com.openminis.app.logging.AppLogger.warning(
+                "OpenAIProvider",
+                "[ModelUseRoute] codex image: outer model $top refused for this account, " +
+                    "trying $next ($n/$total)",
+            )
+        },
+        onSuccess = { top -> rememberCodexImageTopLevel(quotaInstanceId, top) },
+    ) { top ->
+        rawStreamMessage(
+            messages, systemPrompt, maxTokens, temperature, imageParts, tools, thinkingLevel,
+            codexTopLevel = top,
+        ).failOnSilentEmptyCompletion(name)
+    }
 
     private fun rawStreamMessage(
         messages: List<LLMMessage>,
@@ -599,7 +1352,12 @@ class OpenAIProvider private constructor(
         imageParts: List<LLMMessage.ImagePart>,
         tools: List<AgentToolDefinition>,
         thinkingLevel: ThinkingLevel,
+        codexTopLevel: String? = null,
     ): Flow<LLMStreamChunk> = callbackFlow {
+        // [FIX-261114-46] Decided once per attempt: the body, the URL and the
+        // stream parser must agree, and what the endpoint taught about this
+        // model can change while the request is in flight.
+        val chatCompletions = usesChatCompletionsAPI
         val body = if (isCodexImageModel) {
             // [T-gpt-image2-codex-backend-route-android] gpt-image-2 on an
             // OpenAI OAuth (Codex) instance is driven through the Codex backend
@@ -621,13 +1379,47 @@ class OpenAIProvider private constructor(
                 "OpenAIProvider",
                 "[ModelUseRoute] gpt-image-2 → route=codex-backend " +
                     "url=chatgpt.com/backend-api/codex/responses isOAuth=$isOAuth " +
-                    "hasAccountId=${codexAccountId != null}",
+                    "hasAccountId=${codexAccountId != null} model=${model.id} " +
+                    "topLevel=${codexTopLevel ?: CODEX_IMAGE_FALLBACK_TOP_LEVEL}",
             )
-            buildCodexImageBody(messages)
-        } else if (usesChatCompletionsAPI) {
+            buildCodexImageBody(messages, codexTopLevel ?: CODEX_IMAGE_FALLBACK_TOP_LEVEL)
+        } else if (chatCompletions) {
             buildRequestBody(messages, systemPrompt, maxTokens, stream = true, temperature = temperature, imageParts = imageParts, tools = tools, thinkingLevel = thinkingLevel)
         } else {
             buildResponsesAPIBody(messages, systemPrompt, maxTokens, stream = true, imageParts = imageParts, tools = tools, thinkingLevel = thinkingLevel)
+        }
+        // [FIX-261118-02] Ultrafast this endpoint already refused for this
+        // model goes out as "priority". Nothing else about the tier changes.
+        val tierKey = ServiceTierFallback.key(basePath, model.id)
+        val tierFallbackAllowed = !isCodexImageModel &&
+            ServiceTierFallback.routeAllowed(isCodexOAuth, isAzure, basePath)
+        if (tierFallbackAllowed && ServiceTierFallback.applyTo(body, tierKey)) {
+            com.openminis.app.logging.AppLogger.info(
+                "OpenAIProvider",
+                "[SpeedTier] model=${model.id} ultrafast -> priority (refused earlier by this endpoint)",
+            )
+        }
+        // [FIX-261119-30] Whether this request carries the system prompt as a
+        // developer message, to recognise a refusal of that below.
+        val developerKey = DeveloperInstructions.Memory.key(basePath, model.id)
+        val sentDeveloperInstructions = !isCodexImageModel && !chatCompletions &&
+            body.optJSONArray("input")?.optJSONObject(0)?.optString("role") == DeveloperInstructions.ROLE &&
+            body.optString("instructions", "x").isEmpty()
+        // [T-speed-tier] What this request asked for, to compare with the tier
+        // response.completed echoes back.
+        val requestedServiceTier = body.optString("service_tier", "").takeIf { it.isNotEmpty() }
+        // [FIX-261112-01] A tier this endpoint already refused for this model
+        // goes out one lower; the effort actually sent is kept to recognise a
+        // refusal of it below.
+        val effortKey = EffortRejectionMemory.key(basePath, model.id)
+        val sentEffort = if (isCodexImageModel) null else {
+            EffortRejectionMemory.applyTo(body, effortKey)?.let { (from, to) ->
+                com.openminis.app.logging.AppLogger.info(
+                    "Thinking",
+                    "[effort_stepdown] model=${model.id} $from -> $to (refused earlier by this endpoint)",
+                )
+            }
+            EffortRejectionMemory.effortOf(body)
         }
         // T302: serialize the request body exactly once. Pre-T302 we called
         // body.toString() three times per request (debug log + OAuth byte
@@ -658,7 +1450,17 @@ class OpenAIProvider private constructor(
                 memBefore, serStartNs, failure = null,
             )
         }
-        val request = buildRequest(bodyStr)
+        // [T-codex-routing-hint] Derived from the FINAL body, so the header can
+        // never disagree with the model / tier actually sent.
+        // [T-android-codex-prompt-cache-headers] The cache key is read back
+        // from the same final body, so the conversation headers can never
+        // disagree with `prompt_cache_key`.
+        val request = buildRequest(
+            bodyStr,
+            codexRoutingHint(body.optString("model"), body.optString("service_tier")),
+            promptCacheKey = body.optString("prompt_cache_key"),
+            responsesApi = !chatCompletions,
+        )
         val headerMap = mutableMapOf<String, String>()
         for (name in request.headers.names()) {
             headerMap[name] = request.headers[name] ?: ""
@@ -688,7 +1490,7 @@ class OpenAIProvider private constructor(
                 "[T321] → REQ url=${request.url} model=${model.id} stream=${body.optBoolean("stream", false)} " +
                     "headerKeys=${request.headers.names()} authPresent=$authPresent " +
                     "messages=$msgsLen tools=$toolsLen temp=$temp maxTokens=$maxTok hasSystem=$hasSystem " +
-                    "useResponsesAPI=${!usesChatCompletionsAPI} bodyLen=${bodyStr.length}"
+                    "useResponsesAPI=${!chatCompletions} bodyLen=${bodyStr.length}"
             )
         }
 
@@ -697,7 +1499,23 @@ class OpenAIProvider private constructor(
         // watchdog below can (a) start the TTFB clock only after upload and
         // (b) evict THIS ONE connection on timeout.
         val watchState = CallWatchState()
-        val call = client.newCall(request.newBuilder().tag(CallWatchState::class.java, watchState).build())
+        // [T-sse-idle-timeout] The per-provider setting sets the first-byte
+        // budget, and raises the socket read timeout when it is above the
+        // client's 600 s so the transport does not end first.
+        // [FIX-261029-08] Both API paths (Responses was fixed at 120 s), and a
+        // large request is given 1.2 s per 1000 tokens, up to 600 s. Codex
+        // sign-in has no setting row, so it reads the 120 s default.
+        val ttfbBudgetMs = com.openminis.app.provider.ResponseIdleTimeoutSetting.firstAnswerWaitSeconds(
+            responseIdleTimeoutSec, expectedPromptTokens,
+        ) * 1000L
+        val raisedReadSec =
+            com.openminis.app.provider.ResponseIdleTimeoutSetting.readTimeoutSeconds(responseIdleTimeoutSec)
+        // [PAR-261101-01] One connection per stream, never a reused one.
+        val streamClient = com.openminis.app.network.NetworkHttp.oneStreamClient(client)
+        val callClient = if (raisedReadSec != null) {
+            streamClient.newBuilder().readTimeout(raisedReadSec.toLong(), TimeUnit.SECONDS).build()
+        } else streamClient
+        val call = callClient.newCall(request.newBuilder().tag(CallWatchState::class.java, watchState).build())
         // [T-android-stale-conn-retry-hang] Time-to-first-byte watchdog. A
         // request written into a dead pooled h2 tunnel (local proxy socket
         // survives a network flap) produces NO further events — no headers,
@@ -731,13 +1549,13 @@ class OpenAIProvider private constructor(
                 } else {
                     // Upload finished — tight TTFB budget measured from that point.
                     val sinceUploadMs = (nowNanos - uploadDoneAt) / 1_000_000L
-                    if (sinceUploadMs >= STREAM_TTFB_TIMEOUT_MS) { timedOutPhase = "ttfb"; break }
+                    if (sinceUploadMs >= ttfbBudgetMs) { timedOutPhase = "ttfb"; break }
                 }
                 delay(pollMs)
             }
             if (timedOutPhase != null && !headersArrived.get()) {
                 ttfbTimedOut.set(true)
-                val budgetS = if (timedOutPhase == "ttfb") STREAM_TTFB_TIMEOUT_MS / 1000 else STREAM_UPLOAD_CAP_MS / 1000
+                val budgetS = if (timedOutPhase == "ttfb") ttfbBudgetMs / 1000 else STREAM_UPLOAD_CAP_MS / 1000
                 com.openminis.app.logging.AppLogger.warning(
                     "OpenAIProvider",
                     "[T-android-ttfb-upload-split] no response headers ($timedOutPhase phase, ${budgetS}s) — cancelling call + evicting connection (stale pooled connection?)",
@@ -758,13 +1576,17 @@ class OpenAIProvider private constructor(
         } catch (e: IOException) {
             if (ttfbTimedOut.get()) {
                 throw LLMError.TransientError(
-                    "no response from server (${STREAM_TTFB_TIMEOUT_MS / 1000}s TTFB) — check network/proxy",
+                    "No response from the server ${ttfbBudgetMs / 1000} seconds after the request — it had not started answering",
                 )
             }
             throw e
         } finally {
             headersArrived.set(true)
             ttfbWatchdog.cancel()
+        }
+        // [T-quota-codex-subscription] Codex replies, errors included.
+        if (isCodexOAuth) {
+            com.openminis.app.quota.QuotaObservationSink.recordCodexResponse(quotaInstanceId, response.headers)
         }
         // T321: response-side diagnostic log (status + select header values).
         run {
@@ -790,7 +1612,7 @@ class OpenAIProvider private constructor(
             // T302: skip the LLMRequestLog write entirely on release builds —
             // not just to avoid the (already-truncated) retention cost, but to
             // dodge constructing the Entry / headerMap copies that go with it.
-            if (com.openminis.app.BuildConfig.DEBUG) {
+            if (com.openminis.app.BuildConfig.DEV_TOOLS) {
                 com.openminis.app.debug.LLMRequestLog.add(
                     com.openminis.app.debug.LLMRequestLog.Entry(
                         provider = "openai",
@@ -803,9 +1625,62 @@ class OpenAIProvider private constructor(
                     )
                 )
             }
-            throw mapHttpError(response.code, errorBody)
+            val mapped = mapHttpError(response.code, errorBody, response.header("Retry-After"))
+            // [FIX-261112-01] The endpoint refused the effort tier itself (Kimi
+            // behind a relay and xhigh): remember it and let the caller re-send.
+            if (sentEffort != null &&
+                EffortRejectionMemory.isEffortRejection(response.code, errorBody, sentEffort) &&
+                EffortRejectionMemory.record(effortKey, sentEffort)
+            ) {
+                com.openminis.app.logging.AppLogger.warning(
+                    "Thinking",
+                    "[effort_rejected] model=${model.id} effort=$sentEffort status=${response.code}; re-sending a tier lower",
+                )
+                throw EffortRejectedRetry(mapped)
+            }
+            // [FIX-261118-02] The server refused Ultrafast itself: remember it
+            // and let the caller re-send once as "priority".
+            if (tierFallbackAllowed && requestedServiceTier == ServiceTierFallback.ULTRAFAST &&
+                ServiceTierFallback.isTierRejection(response.code, errorBody)
+            ) {
+                ServiceTierFallback.record(tierKey)
+                com.openminis.app.logging.AppLogger.warning(
+                    "OpenAIProvider",
+                    "[SpeedTier] model=${model.id} service_tier=ultrafast refused, status=${response.code}; " +
+                        "re-sending with service_tier=priority",
+                )
+                throw ServiceTierRejectedRetry(mapped)
+            }
+            // [FIX-261119-30] The endpoint refused the developer message:
+            // remember it and let the caller re-send once with the prompt
+            // back in `instructions`.
+            if (sentDeveloperInstructions && DeveloperInstructions.isRejection(response.code, errorBody)) {
+                DeveloperInstructions.Memory.record(developerKey)
+                com.openminis.app.logging.AppLogger.warning(
+                    "OpenAIProvider",
+                    "[developer_instructions] model=${model.id} refused the developer message, status=${response.code}; " +
+                        "re-sending with the system prompt in instructions",
+                )
+                throw DeveloperInstructionsRejectedRetry(mapped)
+            }
+            // [FIX-261114-46] The model is not served through the API this
+            // request used (Copilot: `unsupported_api_for_model`). Remember
+            // the other one for it and let the caller re-send, once.
+            if (endpointByModel && !isCodexImageModel &&
+                EndpointRouting.refusedApi(response.code, errorBody, sentToResponses = !chatCompletions)
+            ) {
+                EndpointRouting.Memory.record(endpointMemoryKey, usesResponses = chatCompletions)
+                com.openminis.app.logging.AppLogger.warning(
+                    "OpenAIProvider",
+                    "[endpoint_mismatch] model=${model.id} refused on " +
+                        "${if (chatCompletions) EndpointRouting.CHAT_COMPLETIONS else EndpointRouting.RESPONSES}; " +
+                        "re-sending through the other API",
+                )
+                throw EndpointMismatchRetry(mapped)
+            }
+            throw mapped
         }
-        if (com.openminis.app.BuildConfig.DEBUG) {
+        if (com.openminis.app.BuildConfig.DEV_TOOLS) {
             com.openminis.app.debug.LLMRequestLog.add(
                 com.openminis.app.debug.LLMRequestLog.Entry(
                     provider = "openai",
@@ -832,7 +1707,10 @@ class OpenAIProvider private constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                cancel("Image stream error", mapError(e))
+                // [FIX-261105-16] Fail the flow with the real error. cancel()
+                // turned it into a CancellationException("Image stream
+                // error"), so the caller showed that and lost the message.
+                channel.close(mapError(e))
             } finally {
                 reader.close()
                 response.close()
@@ -851,7 +1729,7 @@ class OpenAIProvider private constructor(
         // Responses API: function_call items are keyed by their item_id (fc_…). We store
         // the call_id separately because the agent loop needs the call_id to correlate
         // tool results, but the next request must echo back the item_id verbatim — so we
-        // emit a combined "callId|fcId" identifier that splitResponsesAPIIds() unpacks.
+        // emit a combined "callId|fcId" identifier that ResponsesWireIds.split() unpacks.
         data class ResponsesToolCallAccumulator(var callId: String = "", var name: String = "", val args: StringBuilder = StringBuilder(), var started: Boolean = false)
         val responsesToolCalls = mutableMapOf<String, ResponsesToolCallAccumulator>()
         // One-shot info log the first time the Responses API streams a reasoning
@@ -876,7 +1754,13 @@ class OpenAIProvider private constructor(
         // T321: turn-level SSE counters for empty-response triage.
         var sseEventCount = 0
         var contentLen = 0
+        // [T-android-incomplete-keep-partial] True once a text delta carried at
+        // least one non-whitespace character. See the response.incomplete handler.
+        var sawNonBlankText = false
         var reasoningLen = 0
+        // [T-android-openrouter-reasoning-details] Opaque `reasoning.encrypted`
+        // items seen: they carry no text, so reasoningLen alone would read 0.
+        var encryptedReasoningChunks = 0
         var toolCallEventCount = 0
         var sawFinishReason = false
         var sawUsageBlock = false
@@ -888,15 +1772,44 @@ class OpenAIProvider private constructor(
         // does not send a second one.
         var sentFinished = false
 
+        // [FIX-261104-12] (#521) The header watchdog above ends with the
+        // headers; this one bounds the silence that follows. See
+        // StreamSilenceWatch. On a stall it cancels the call and closes this
+        // connection, which ends readLine below, and the turn fails with a
+        // transient (retried) error instead of waiting out the 600 s read
+        // timeout.
+        val silence = StreamSilenceWatch(
+            firstAnswerMs = ttfbBudgetMs,
+            idleMs = responseIdleTimeoutSec.coerceAtLeast(1) * 1000L,
+            startNanos = watchState.uploadDoneAtNanos.get().takeIf { it != 0L } ?: callStartNanos,
+        )
+        val silenceStall = java.util.concurrent.atomic.AtomicReference<StreamSilenceWatch.Stall?>(null)
+        val silenceWatchdog = launch {
+            while (true) {
+                delay(250L)
+                val stall = silence.check() ?: continue
+                silenceStall.set(stall)
+                com.openminis.app.logging.AppLogger.warning(
+                    "OpenAIProvider",
+                    "[FIX-261104-12] stream silent after headers: ${silence.message(stall)} " +
+                        "sinceCallStartMs=${(System.nanoTime() - callStartNanos) / 1_000_000L} sawFirstEvent=${silence.sawFirstEvent} " +
+                        "model=${model.id} — cancelling call + closing connection",
+                )
+                call.cancel()
+                try { watchState.connection.get()?.socket()?.close() } catch (_: Throwable) {}
+                break
+            }
+        }
         try {
             send(LLMStreamChunk.Started)
             var line: String?
 
             // Branch streaming parser based on API format
-            val isResponsesAPI = !usesChatCompletionsAPI
+            val isResponsesAPI = !chatCompletions
 
             while (reader.readLine().also { line = it } != null) {
                 val l = line ?: continue
+                silence.onLine(isData = l.startsWith("data:"))
                 // Tolerate `data:` with or without the optional space — the
                 // HTML5 SSE spec only treats one leading space as ignorable,
                 // and some OpenAI-compatible servers (e.g. China Telecom's
@@ -939,7 +1852,23 @@ class OpenAIProvider private constructor(
                     )
                     continue
                 }
-                android.util.Log.d("ToolChain[Provider]", "RAW SSE: $payload")
+                // [T-android-vm-store-leak] Gated on DEBUG. This dumps the ENTIRE
+                // raw SSE payload for every event — ~8.5k lines and 1.4 MB in a
+                // 3-hour device log, 20% of the whole file. The `$payload`
+                // interpolation builds that string BEFORE logcat decides whether
+                // anything is listening, so a release build paid the allocation
+                // and the I/O in full. Note the T321 summary right below this
+                // deliberately logs only counts and lengths "never the actual
+                // delta text — keeps log volume bounded"; this line was quietly
+                // undoing that.
+                //
+                // NOT the cause of the stutter this was filed under (the log
+                // shows the heaviest SSE hour had ZERO of the blocking GCs), but
+                // it is real per-token overhead on the hot streaming path and
+                // does not belong in a shipped build.
+                if (com.openminis.app.BuildConfig.DEBUG) {
+                    android.util.Log.d("ToolChain[Provider]", "RAW SSE: $payload")
+                }
                 sseEventCount++
 
                 // T321: per-event delta-field summary. Only counts/lengths,
@@ -952,13 +1881,15 @@ class OpenAIProvider private constructor(
                         val cLen = delta.optString("content", "").length
                         val rcLen = delta.optString("reasoning_content", "").length
                         val rLen = delta.optString("reasoning", "").length
+                            .coerceAtLeast(delta.optString("reasoning_text", "").length)
                         val tcLen = delta.optJSONArray("tool_calls")?.length() ?: 0
                         val role = delta.optString("role", "")
                         if (cLen + rcLen + rLen + tcLen > 0 || delta.has("role")) {
-                            com.openminis.app.logging.AppLogger.debug(
-                                "OpenAIProvider",
+                            // [T-android-log-hotpath] Per SSE event: built only
+                            // when someone can read it (debug build / Verbose).
+                            com.openminis.app.logging.AppLogger.trace("OpenAIProvider") {
                                 "[T321] SSE delta: contentLen=$cLen rcLen=$rcLen rLen=$rLen toolCalls=$tcLen role='$role'"
-                            )
+                            }
                         }
                         contentLen += cLen
                         reasoningLen += rcLen + rLen
@@ -967,12 +1898,22 @@ class OpenAIProvider private constructor(
                         // Responses API event-typed diagnostics
                         val dLen = ev.optString("delta", "").length
                         if (type.contains("delta") || type == "response.completed" || type == "response.output_item.added" || type == "response.output_item.done") {
-                            com.openminis.app.logging.AppLogger.debug(
-                                "OpenAIProvider",
+                            com.openminis.app.logging.AppLogger.trace("OpenAIProvider") {
                                 "[T321] SSE responses type=$type deltaLen=$dLen"
-                            )
+                            }
                         }
-                        if (type == "response.output_text.delta") contentLen += dLen
+                        if (type == "response.output_text.delta") {
+                            contentLen += dLen
+                            // [T-android-incomplete-keep-partial] contentLen alone
+                            // can't distinguish " " from real text, and the
+                            // response.incomplete handler needs that difference to
+                            // decide between keeping a truncated answer and failing
+                            // the turn. Track it here, where the delta text is in
+                            // hand, rather than buffering the whole response.
+                            if (!sawNonBlankText && ev.optString("delta", "").isNotBlank()) {
+                                sawNonBlankText = true
+                            }
+                        }
                         if (type.startsWith("response.reasoning_")) reasoningLen += dLen
                     }
                 }
@@ -1081,26 +2022,108 @@ class OpenAIProvider private constructor(
                                 // rather than falling back through the group.
                                 throw LLMError.TransientError("[$code] $message")
                             }
-                            throw LLMError.ProviderError("[$code] $message")
+                            // [T-responses-overflow-status] A streamed failure has no
+                            // HTTP status, and ContextOverflowGuard deliberately refuses
+                            // status-less errors — so a structured context_length_exceeded
+                            // was never treated as an overflow (no ratio raise, no GH#352
+                            // self-heal, silent cross-model fallback on a pinned session).
+                            // That code is the request-too-big 400 in all but transport.
+                            val status = if (code == "context_length_exceeded") 400 else null
+                            throw LLMError.ProviderError("[$code] $message", httpStatus = status)
                         }
                         type == "response.incomplete" -> {
                             // [T-responses-terminal-events] The server ended the
                             // response early; incomplete_details.reason is
-                            // "max_output_tokens" or "content_filter". Partial
-                            // output has already been streamed — surface WHY it
-                            // stopped instead of silently ending the stream.
+                            // "max_output_tokens" or "content_filter".
                             val reason = event.optJSONObject("response")
                                 ?.optJSONObject("incomplete_details")
                                 ?.optString("reason")?.takeIf { it.isNotEmpty() }
                                 ?: "unknown"
+
+                            // [T-android-model-refusal] The safety system blocked
+                            // the response. A DECLINE, not a truncation and not a
+                            // transport error: finish with content_filter (with or
+                            // without partial text) so the agent loop surfaces
+                            // "the model declined" on the reply instead of a
+                            // truncated-reply mark or a generic incomplete error.
+                            // iOS OpenAIAgentProvider maps incomplete +
+                            // content_filter to .refusal the same way.
+                            if (reason == com.openminis.app.provider.StopReasons.CONTENT_FILTER) {
+                                com.openminis.app.logging.AppLogger.warning(
+                                    "OpenAIProvider",
+                                    "[OpenAIStream] response.incomplete reason=content_filter — " +
+                                        "OpenAI safety system blocked this response (contentLen=$contentLen)"
+                                )
+                                finishReason = com.openminis.app.provider.StopReasons.CONTENT_FILTER
+                                sawFinishReason = true
+                                break
+                            }
+
+                            // [T-android-incomplete-keep-partial] Only fail the
+                            // turn when there is genuinely nothing to show.
+                            //
+                            // The old code threw unconditionally, and the comment
+                            // above it ("Partial output has already been streamed
+                            // — surface WHY") described an intent the code did not
+                            // implement: throwing here discards the streamed text,
+                            // so a truncated-but-useful answer was reported to the
+                            // user as a hard failure with nothing rendered.
+                            //
+                            // Reported against a Responses-format relay proxying
+                            // Claude: the model spent its whole budget in the
+                            // reasoning phase and emitted one space of visible
+                            // text, then `response.incomplete
+                            // reason=max_output_tokens` with
+                            // `usage.output_tokens=0`. Raising the setting could
+                            // not help (the budget went to reasoning, and the
+                            // relay reports output_tokens=0 regardless), so every
+                            // retry failed the same way and the turn was lost.
+                            //
+                            // Truncation is a normal terminal condition, not an
+                            // error: Chat Completions already models it as
+                            // `finish_reason=length` and ends the stream
+                            // normally. Treating the Responses spelling the same
+                            // way keeps the two API flavours consistent and lets
+                            // the agent loop persist what did arrive.
+                            //
+                            // `contentLen` counts text deltas actually forwarded
+                            // downstream, so it is the honest test for "does the
+                            // user have something to read". Whitespace-only output
+                            // (the reported case) counts as nothing, since a bubble
+                            // containing one space is indistinguishable from a bug.
+                            val hasUsableOutput = sawNonBlankText
+                            if (hasUsableOutput) {
+                                com.openminis.app.logging.AppLogger.warning(
+                                    "OpenAIProvider",
+                                    "Responses API response.incomplete — reason=$reason; " +
+                                        "keeping ${contentLen}ch of partial output (finish_reason=length)"
+                                )
+                                // Same terminal shape Chat Completions uses for a
+                                // budget-truncated answer, so downstream code needs
+                                // no new branch: the loop stops, the text persists,
+                                // and the UI can mark it truncated.
+                                finishReason = "length"
+                                sawFinishReason = true
+                                break
+                            }
+
                             com.openminis.app.logging.AppLogger.error(
                                 "OpenAIProvider",
-                                "Responses API response.incomplete — reason=$reason"
+                                "Responses API response.incomplete — reason=$reason (no usable output)"
                             )
                             throw LLMError.ProviderError(
                                 "Response ended incomplete (reason: $reason)" +
                                     if (reason == "max_output_tokens") {
-                                        " — output hit max_output_tokens; raise the model's Max Output Tokens or shorten the request."
+                                        // The old text told the user to raise Max
+                                        // Output Tokens. When reasoning consumed
+                                        // the budget that advice is actively
+                                        // misleading — this user tried 128k, 32k
+                                        // and 16k, all identical — so name the
+                                        // real lever too.
+                                        " — the model used its entire output budget before producing a reply" +
+                                            " (often the thinking phase on a reasoning model). Try turning off or" +
+                                            " lowering Deep Thinking, shortening the request, or raising the model's" +
+                                            " Max Output Tokens."
                                     } else ""
                             )
                         }
@@ -1126,18 +2149,24 @@ class OpenAIProvider private constructor(
                             if (!sawFinishReason) {
                                 sawFinishReason = true
                                 // [T-codex-fast-mode] The response object inside
-                                // response.completed echoes the EFFECTIVE
-                                // service_tier — "priority" here is definitive
-                                // proof Fast Mode was honored; "default"/absent
-                                // means requested-but-downgraded (OpenAI silently
-                                // downgrades ineligible accounts). Mirrors iOS
-                                // 63a71146.
-                                val serviceTier = resp?.optString("service_tier", "")
-                                    ?.takeIf { it.isNotEmpty() } ?: "n/a"
+                                // response.completed echoes a service_tier.
+                                // [T-ultrafast-no-false-downgrade] Logged only, never
+                                // read as proof either way: on ChatGPT auth the
+                                // server routes the tier itself and may echo
+                                // "default" while a faster tier was honoured
+                                // (openai/codex issue #14204; CLIProxyAPI #6090).
+                                val echoedTier = resp?.optString("service_tier", "")?.takeIf { it.isNotEmpty() }
+                                val serviceTier = echoedTier ?: "n/a"
                                 com.openminis.app.logging.AppLogger.info(
                                     "OpenAIProvider",
-                                    "[T321] Responses finish_reason=$finishReason status=$status service_tier=$serviceTier contentLen=$contentLen reasoningLen=$reasoningLen toolCallAccumulators=${responsesToolCalls.size}"
+                                    "[T321] Responses finish_reason=$finishReason status=$status service_tier=$serviceTier requested_tier=${requestedServiceTier ?: "none"} contentLen=$contentLen reasoningLen=$reasoningLen toolCallAccumulators=${responsesToolCalls.size}"
                                 )
+                                if (requestedServiceTier != null && echoedTier != requestedServiceTier) {
+                                    com.openminis.app.logging.AppLogger.info(
+                                        "OpenAIProvider",
+                                        "[SpeedTier] requested service_tier=$requestedServiceTier, server echoed service_tier=${echoedTier ?: "n/a"} (not verifiable for ChatGPT auth) model=${model.id}",
+                                    )
+                                }
                             }
                             resp?.optJSONObject("usage")?.let { usage ->
                                 sawUsageBlock = true
@@ -1173,11 +2202,28 @@ class OpenAIProvider private constructor(
                             // counts so we can round-trip DeepSeek V4's `reasoning_content: ""`.
                             val hasRcKey = d.has("reasoning_content")
                             val hasReasoningKey = d.has("reasoning")
-                            if (hasRcKey || hasReasoningKey) {
+                            // [T-android-copilot-reasoning-text] GitHub Copilot
+                            // streams reasoning as `delta.reasoning_text`, a
+                            // third spelling this parser did not know. Captured
+                            // stream, claude-sonnet-5 via api.githubcopilot.com:
+                            //
+                            //   "delta":{"content":null,"role":"assistant",
+                            //            "reasoning_text":" this is a standard mod"}
+                            //
+                            // 274 such deltas arrived and every one was dropped —
+                            // `reasoningLen=0` at stream end — so Deep Thinking
+                            // was on, the model really did reason, and the user
+                            // saw no thinking text. The name already existed in
+                            // this file for the Responses API
+                            // (`response.reasoning_text.delta`); only the
+                            // chat-completions branch had never seen it.
+                            val hasReasoningTextKey = d.has("reasoning_text")
+                            if (hasRcKey || hasReasoningKey || hasReasoningTextKey) {
                                 sawReasoningField = true
                             }
                             val rc = d.safeOptString("reasoning_content", "")
                                 .ifEmpty { d.safeOptString("reasoning", "") }
+                                .ifEmpty { d.safeOptString("reasoning_text", "") }
                             if (rc.isNotEmpty()) {
                                 reasoningAccum.append(rc)
                                 if (!sawReasoningDelta) {
@@ -1188,6 +2234,27 @@ class OpenAIProvider private constructor(
                                     )
                                 }
                                 send(LLMStreamChunk.ThinkingDelta(rc))
+                            }
+                            // [T-android-openrouter-reasoning-details] OpenRouter's
+                            // structured `reasoning_details` array, which some
+                            // models send INSTEAD of the string fields above.
+                            // Skipped when this chunk already had string
+                            // reasoning (same text twice); see ReasoningDetails.
+                            ReasoningDetails.parse(d)?.let { rd ->
+                                sawReasoningField = true
+                                encryptedReasoningChunks += rd.encryptedCount
+                                if (rd.text.isNotEmpty()) {
+                                    reasoningAccum.append(rd.text)
+                                    reasoningLen += rd.text.length
+                                    if (!sawReasoningDelta) {
+                                        sawReasoningDelta = true
+                                        com.openminis.app.logging.AppLogger.info(
+                                            "OpenAIProvider",
+                                            "Chat Completions: first reasoning_details delta arrived on ${model.id} — streaming Thinking content"
+                                        )
+                                    }
+                                    send(LLMStreamChunk.ThinkingDelta(rd.text))
+                                }
                             }
                         }
 
@@ -1233,7 +2300,10 @@ class OpenAIProvider private constructor(
                                 }
                                 // Emit input delta
                                 if (acc.id.isNotEmpty() && acc.args.isNotEmpty()) {
-                                    android.util.Log.d("ToolChain[Provider]", "→ ToolInputDelta id=${acc.id} accumulated=${acc.args.length}chars")
+                                    // [T-android-log-hotpath] Fires per tool-argument chunk.
+                                    if (com.openminis.app.logging.AppLogger.traceEnabled) {
+                                        android.util.Log.d("ToolChain[Provider]", "→ ToolInputDelta id=${acc.id} accumulated=${acc.args.length}chars")
+                                    }
                                     send(LLMStreamChunk.ToolInputDelta(acc.id, acc.args.toString()))
                                 }
                             }
@@ -1243,11 +2313,17 @@ class OpenAIProvider private constructor(
                         choice.safeOptString("finish_reason", "").let {
                             if (it.isNotEmpty()) {
                                 finishReason = it
+                                if (it == com.openminis.app.provider.StopReasons.CONTENT_FILTER && !sawFinishReason) {
+                                    com.openminis.app.logging.AppLogger.warning(
+                                        "OpenAIProvider",
+                                        "[OpenAIStream] finish_reason=content_filter — OpenAI safety system blocked this response",
+                                    )
+                                }
                                 if (!sawFinishReason) {
                                     sawFinishReason = true
                                     com.openminis.app.logging.AppLogger.info(
                                         "OpenAIProvider",
-                                        "[T321] finish_reason=$it contentLen=$contentLen reasoningLen=$reasoningLen toolCallEvents=$toolCallEventCount accumulators=${toolCallAccumulators.size}"
+                                        "[T321] finish_reason=$it contentLen=$contentLen reasoningLen=$reasoningLen encryptedReasoningChunks=$encryptedReasoningChunks toolCallEvents=$toolCallEventCount accumulators=${toolCallAccumulators.size}"
                                     )
                                 }
                             }
@@ -1264,6 +2340,9 @@ class OpenAIProvider private constructor(
                     }
                 }
             }
+            // [FIX-261104-12] A stall that ended the read as end-of-stream
+            // rather than as an exception is still the stall.
+            silenceStall.get()?.let { throw LLMError.TransientError(silence.message(it)) }
 
             // [T-android-think-prefix-stream] Stream-end flush, for streams that
             // end without a `[DONE]` sentinel. finishTurn() is idempotent, so
@@ -1355,8 +2434,35 @@ class OpenAIProvider private constructor(
                     "OpenAIProvider",
                     "[T321] stream ended WITHOUT finish_reason: events=$sseEventCount " +
                         "contentLen=$contentLen reasoningLen=$reasoningLen " +
+                        "encryptedReasoningChunks=$encryptedReasoningChunks " +
                         "toolCallEvents=$toolCallEventCount sawUsage=$sawUsageBlock model=${model.id}"
                 )
+                // [T-android-fallback-providererror] A stream that produced
+                // NOTHING AT ALL — no SSE event, no content, no tool call, no
+                // usage — did not "finish early", it never started. Completing
+                // the flow normally reports an empty successful turn, so the
+                // group-fallback decision is never reached and a dead endpoint
+                // keeps its turn instead of handing off to the next model.
+                // TransientError (no httpStatus: there was no HTTP failure, the
+                // body was simply empty) puts it on the same-provider retry
+                // ladder first, and group fallback picks it up if that is
+                // exhausted.
+                //
+                // Deliberately NARROW. The two richer cases keep their existing,
+                // better-suited recovery and must NOT be converted to throws:
+                //   * partial content then a drop  -> ChatViewModel's
+                //     [T-android-silent-stream-drop] interrupted-reply banner,
+                //     which preserves the text the user already read;
+                //   * an empty turn that still had events -> the
+                //     <system-reminder> one-round retry + empty-response hint.
+                // Throwing for either would discard those recoveries.
+                if (sseEventCount == 0 && contentLen == 0 && reasoningLen == 0 &&
+                    toolCallEventCount == 0 && !sawUsageBlock
+                ) {
+                    throw LLMError.TransientError(
+                        "stream closed without producing any data (model=${model.id})"
+                    )
+                }
             } else {
                 com.openminis.app.logging.AppLogger.info(
                     "OpenAIProvider",
@@ -1372,8 +2478,12 @@ class OpenAIProvider private constructor(
                 "[T321] stream parse exception: ${e.javaClass.simpleName}: ${e.message} @ $frames " +
                     "(events=$sseEventCount contentLen=$contentLen reasoningLen=$reasoningLen)"
             )
-            cancel("Stream error", mapError(e))
+            // [FIX-261104-12] The watchdog's cancel surfaces here as an
+            // IOException ("Canceled" / "Socket closed"): report the stall.
+            val stall = silenceStall.get()
+            cancel("Stream error", if (stall != null) LLMError.TransientError(silence.message(stall)) else mapError(e))
         } finally {
+            silenceWatchdog.cancel()
             reader.close()
             response.close()
         }
@@ -1446,8 +2556,10 @@ class OpenAIProvider private constructor(
         val token = getToken()
         builder.applyKeyAuth(token)
         builder.header("Content-Type", "application/json")
-        // ctor extraHeaders, then user headers LAST — replace semantics.
-        for ((k, v) in extraHeaders) builder.header(k, v)
+        // [T-android-provider-entry-rules] Provider rules and User-Agent first,
+        // then the caller's headers LAST - replace semantics, as documented.
+        builder.applyProviderHeaders(url, bodyObject?.toString())
+        builder.applyProviderUserAgent()
         for ((k, v) in headers) builder.header(k, v)
 
         com.openminis.app.logging.AppLogger.info(
@@ -1540,15 +2652,14 @@ class OpenAIProvider private constructor(
                 .post(requestBody)
                 .applyKeyAuth(token)
                 .header("Content-Type", "application/json")
-            for ((key, value) in extraHeaders) {
-                builder.header(key, value)
-            }
+            // [T-android-provider-entry-rules] Same provider rules as chat.
+            builder.applyProviderHeaders(url, bodyStr)
             // [T-android-model-use-image-passthrough GH#62] Per-call passthrough
-            // headers, merged after the ctor extraHeaders so they can add/override.
+            // headers, merged after the provider headers so they can add/override.
             for ((key, value) in imageExtraHeaders) {
                 builder.header(key, value)
             }
-            builder.applyUserAgentOverride(customUserAgent)
+            builder.applyProviderUserAgent()
             val request = builder.build()
 
             com.openminis.app.logging.AppLogger.info(
@@ -1666,13 +2777,13 @@ class OpenAIProvider private constructor(
                 .url(url)
                 .post(multipart.build())
                 .applyKeyAuth(token)
-            for ((key, value) in extraHeaders) {
-                builder.header(key, value)
-            }
+            // [T-android-provider-entry-rules] Same provider rules as chat
+            // (multipart body: no body-derived headers).
+            builder.applyProviderHeaders(url, null)
             for ((key, value) in imageExtraHeaders) {
                 builder.header(key, value)
             }
-            builder.applyUserAgentOverride(customUserAgent)
+            builder.applyProviderUserAgent()
             val request = builder.build()
 
             com.openminis.app.logging.AppLogger.info(
@@ -1784,7 +2895,12 @@ class OpenAIProvider private constructor(
         return LLMResponse(text, "end_turn", null, attachments)
     }
 
-    private fun buildRequestBody(
+    // `internal` rather than private so the serialization can be asserted
+    // directly in unit tests. The tool-result-image regression this guards
+    // (T-android-toolresult-image-dropped) is a property of the request BODY,
+    // and going through MockWebServer to read it only adds a network dependency
+    // to a question that is pure JSON construction.
+    internal fun buildRequestBody(
         messages: List<LLMMessage>,
         systemPrompt: String?,
         maxTokens: Int,
@@ -1802,7 +2918,11 @@ class OpenAIProvider private constructor(
         // server returns "400 unknown variant `image_url`". Decided once
         // here so the structured-contentParts loop and the legacy
         // imageParts loop below stay consistent.
-        val supportsImages = "image" in (model.inputModalities ?: emptyList())
+        // [T-android-vision-native-check-misses-image_input] hasImageInput, not a
+        // raw membership test: this compared the catalog string EXACTLY, so
+        // "image_input" (OpenAI/OpenRouter) and "Image" both read as "no vision"
+        // and the pixels below were swapped for a text placeholder.
+        val supportsImages = model.hasImageInput
         val body = JSONObject()
         body.put("model", model.id)
         if (isOpenRouter) {
@@ -1811,6 +2931,14 @@ class OpenAIProvider private constructor(
             body.put("max_completion_tokens", maxTokens)
         }
         body.put("stream", stream)
+
+        // [T-android-xai-priority] xAI Priority Processing, driven by the same
+        // app-level Fast Mode toggle as Codex (FastModePrefs), read here at
+        // request-build time so a flip applies to the very next request.
+        // Emitted only for xAI-capable providers, so every other provider's
+        // body is unchanged — `service_tier` is an xAI extension and a strict
+        // OpenAI-compatible relay would 400 on the unknown key.
+        resolvedServiceTier()?.let { body.put("service_tier", it) }
 
         if (temperature != null) {
             body.put("temperature", temperature)
@@ -1861,6 +2989,19 @@ class OpenAIProvider private constructor(
             body.put("tool_choice", "auto")
         }
 
+        // [B02] Wire tool ids of this request (wireToolId, at most 40 chars):
+        // a Responses-origin history stores `call_…|fc_…`, which strict
+        // Chat Completions gateways and relays to Anthropic / Bedrock reject.
+        // Replaces capChatToolCallId (T-android-tool-call-id-too-long, 64
+        // chars). The stored history keeps the raw ids.
+        // [T-kimi-native-tool-id] A request to Kimi keeps Kimi's own
+        // `functions.<name>:<idx>` ids (owner decision 2026-10-18); every
+        // other target, and every other id shape, keeps the strict rule.
+        val wireIds = if (keepsKimiToolIds) {
+            WireToolIdMap(keepAsIs = ::isKimiNativeToolId)
+        } else {
+            WireToolIdMap()
+        }
         val messagesArray = JSONArray()
         if (systemPrompt != null) {
             messagesArray.put(JSONObject().apply {
@@ -1885,7 +3026,13 @@ class OpenAIProvider private constructor(
         // history while Mistral forbids it, and neither advertises
         // supportsReasoning via /v1/models — opposite requirements on the same
         // generic openAI provider path. Hence a spec-driven vendor flag.
-        val forbidReasoningField = isMistral
+        // [T-android-cerebras-reasoning-400] Cerebras (OpenMinis#361) has the
+        // same closed assistant schema: echoing a captured reasoning_content in
+        // history answers `400 … property
+        // 'messages.N.assistant.reasoning_content' is unsupported`, so turn 1
+        // works and turn 2 onwards always fails. Endpoint-scoped so MiMo /
+        // DeepSeek — which require the field's PRESENCE — are untouched.
+        val forbidReasoningField = isMistral || isCerebras
         val includeReasoning =
             (thinkingLevel.isEnabled || modelAlwaysReasons) && modelMayReason && !forbidReasoningField
         val echoReasoning = includeReasoning
@@ -1932,15 +3079,22 @@ class OpenAIProvider private constructor(
                             }
                         }
                         val textParts = msg.contentParts.filterIsInstance<AgentContentPart.Text>()
-                        if (textParts.isNotEmpty()) {
+                        val toolUseParts = msg.contentParts.filterIsInstance<AgentContentPart.ToolUse>()
+                        // [FIX-261024-04] A tool-only turn still carries
+                        // `content` ("" - TG 95907: some OpenAI-compatible
+                        // servers reject an assistant message without the
+                        // key). Not null: llama.cpp and xAI reject null there,
+                        // while OpenAI, DeepSeek, Qwen, vLLM, Ollama and
+                        // OpenRouter accept "" - which is also what an empty
+                        // stored text part already sent.
+                        if (textParts.isNotEmpty() || toolUseParts.isNotEmpty()) {
                             obj.put("content", textParts.joinToString("") { it.text })
                         }
-                        val toolUseParts = msg.contentParts.filterIsInstance<AgentContentPart.ToolUse>()
                         if (toolUseParts.isNotEmpty()) {
                             val toolCallsArr = JSONArray()
                             for (tu in toolUseParts) {
                                 toolCallsArr.put(JSONObject().apply {
-                                    put("id", capChatToolCallId(tu.id))
+                                    put("id", wireIds.idFor(tu.id))
                                     put("type", "function")
                                     put("function", JSONObject().apply {
                                         put("name", tu.name)
@@ -1958,13 +3112,96 @@ class OpenAIProvider private constructor(
                         val textParts = msg.contentParts.filterIsInstance<AgentContentPart.Text>()
                         val imageParts = msg.contentParts.filterIsInstance<AgentContentPart.ImageData>()
 
+                        // [T-android-parallel-toolresult-image-split] Every
+                        // `tool` reply first, image carriers AFTER the whole run.
+                        //
+                        // THE reported bug. This used to emit, per result,
+                        // `tool` immediately followed by that result's image
+                        // carrier `user` message. With ONE tool call the carrier
+                        // lands after the only `tool` message and nothing is
+                        // split, which is why the single-image case always
+                        // worked. With TWO parallel calls it lands BETWEEN them:
+                        //
+                        //   assistant  tool_calls:[call_01, call_02]
+                        //   tool       call_01
+                        //   user       [Image returned by read_image]   <-- splits the run
+                        //   tool       call_02
+                        //
+                        // OpenAI-compatible endpoints require the `tool` replies
+                        // answering an assistant's tool_calls to follow it
+                        // CONTIGUOUSLY. The interposed user message ends the run,
+                        // so call_02 is seen as unanswered and DeepSeek rejects
+                        // the request with `[400] No tool output found for tool
+                        // call call_…`. Providers differ only in strictness —
+                        // GLM tolerates the same body, which is why one model
+                        // worked and the other did not; the request was
+                        // malformed either way.
+                        //
+                        // Collect the carriers and append them after the loop so
+                        // the tool run stays unbroken, no matter how many calls
+                        // were made in parallel.
+                        val imageCarriers = mutableListOf<JSONObject>()
                         for (tr in toolResults) {
                             messagesArray.put(JSONObject().apply {
                                 put("role", "tool")
-                                put("tool_call_id", capChatToolCallId(tr.id))
+                                put("tool_call_id", wireIds.idFor(tr.id))
                                 put("content", tr.content)
                             })
+                            // [T-android-toolresult-image-dropped] THE reported bug.
+                            // read_image hands its pixels back on the ToolResult
+                            // (ChatViewModel sets imageData on the part), but this
+                            // loop only ever emitted `content`, so on a native-vision
+                            // model the bytes were dropped at the provider boundary
+                            // and the model answered "I can't actually see pixels" —
+                            // with a green, successful-looking tool card above it.
+                            //
+                            // Chat Completions has no image block inside a `tool`
+                            // message (the schema takes a plain string), so the
+                            // pixels ride on a following USER message that references
+                            // the call. Anthropic can nest the image directly in its
+                            // tool_result and does (AnthropicProvider ~L600); this is
+                            // the same intent expressed in the shape this API allows.
+                            val trBytes = tr.imageData
+                            if (trBytes != null && trBytes.isNotEmpty() && supportsImages) {
+                                // [T-android-image-upload-format] Accepted format +
+                                // MIME taken from the bytes that go out.
+                                val upload = com.openminis.app.provider.ImageBudget
+                                    .prepareForUpload(trBytes, tr.imageMimeType)
+                                imageCarriers.add(JSONObject().apply {
+                                    put("role", "user")
+                                    put("content", JSONArray().apply {
+                                        put(JSONObject().apply {
+                                            put("type", "text")
+                                            // Name the call, not just the tool.
+                                            // Two parallel read_image results
+                                            // both said "[Image returned by
+                                            // read_image]", so once the carriers
+                                            // are grouped after the run the model
+                                            // had nothing to tell them apart by.
+                                            put(
+                                                "text",
+                                                "[Image returned by ${tr.name} " +
+                                                    "(tool_call_id: ${wireIds.idFor(tr.id)})]",
+                                            )
+                                        })
+                                        put(
+                                            if (upload != null) JSONObject().apply {
+                                                put("type", "image_url")
+                                                put("image_url", JSONObject().apply {
+                                                    put("url", upload.dataUrl())
+                                                })
+                                            } else JSONObject().apply {
+                                                put("type", "text")
+                                                put("text", com.openminis.app.provider.ImageBudget.UNSENDABLE_IMAGE_PLACEHOLDER)
+                                            },
+                                        )
+                                    })
+                                })
+                            }
                         }
+                        // Carriers go here — after EVERY `tool` reply, so the run
+                        // answering the assistant's tool_calls is contiguous.
+                        for (carrier in imageCarriers) messagesArray.put(carrier)
                         // T132: emit text + image_url parts as a structured user
                         // message. The previous structured-contentParts branch
                         // dropped AgentContentPart.ImageData entirely — only the
@@ -1992,17 +3229,21 @@ class OpenAIProvider private constructor(
                                         }
                                         is AgentContentPart.ImageData -> {
                                             if (supportsImages) {
-                                                // T-imgsize: backstop — re-encode oversize
-                                                // history image bytes before base64-inlining.
-                                                val safeBytes = com.openminis.app.provider.ImageBudget.compressUnderBudget(part.data)
-                                                val safeMime = if (safeBytes === part.data) part.mimeType else "image/jpeg"
-                                                val b64 = Base64.encodeToString(safeBytes, Base64.NO_WRAP)
-                                                contentArray.put(JSONObject().apply {
-                                                    put("type", "image_url")
-                                                    put("image_url", JSONObject().apply {
-                                                        put("url", "data:$safeMime;base64,$b64")
-                                                    })
-                                                })
+                                                // T-imgsize + [T-android-image-upload-format]:
+                                                // accepted format, byte budget, and a MIME
+                                                // that matches the bytes actually sent.
+                                                val upload = com.openminis.app.provider.ImageBudget.prepareForUpload(part.data, part.mimeType)
+                                                contentArray.put(
+                                                    if (upload != null) JSONObject().apply {
+                                                        put("type", "image_url")
+                                                        put("image_url", JSONObject().apply {
+                                                            put("url", upload.dataUrl())
+                                                        })
+                                                    } else JSONObject().apply {
+                                                        put("type", "text")
+                                                        put("text", com.openminis.app.provider.ImageBudget.UNSENDABLE_IMAGE_PLACEHOLDER)
+                                                    },
+                                                )
                                             } else {
                                                 // T264: target model has no vision modality —
                                                 // emit a text placeholder in place of the pixels.
@@ -2058,16 +3299,33 @@ class OpenAIProvider private constructor(
                     if (attachTopLevelImages) {
                         for (part in imageParts) {
                             if (supportsImages) {
-                                // T-imgsize: provider-boundary backstop.
-                                val safeBytes = com.openminis.app.provider.ImageBudget.compressUnderBudget(part.data)
-                                val safeMime = if (safeBytes === part.data) part.mimeType else "image/jpeg"
-                                val b64 = Base64.encodeToString(safeBytes, Base64.NO_WRAP)
-                                val imageUrl = JSONObject()
-                                imageUrl.put("url", "data:$safeMime;base64,$b64")
-                                contentArray.put(JSONObject().apply {
-                                    put("type", "image_url")
-                                    put("image_url", imageUrl)
-                                })
+                                // T-imgsize + [T-android-image-upload-format]:
+                                // provider-boundary format, budget and MIME.
+                                val upload = com.openminis.app.provider.ImageBudget.prepareForUpload(part.data, part.mimeType)
+                                contentArray.put(
+                                    if (upload != null) JSONObject().apply {
+                                        put("type", "image_url")
+                                        put("image_url", JSONObject().put("url", upload.dataUrl()))
+                                    } else JSONObject().apply {
+                                        put("type", "text")
+                                        put("text", com.openminis.app.provider.ImageBudget.UNSENDABLE_IMAGE_PLACEHOLDER)
+                                    },
+                                )
+                                // [T-android-image-path-metadata] Tell the model
+                                // WHERE the image it can see actually lives, so
+                                // file-level follow-ups (re-read at full
+                                // resolution, crop, OCR, EXIF, checksum) are
+                                // possible at all. The note explicitly says this
+                                // is the same image shown above, not another one
+                                // — without that, N images + N notes read as 2N.
+                                com.openminis.app.tools.VisionGroupResolver
+                                    .visionImagePathNote(part.linuxPath)
+                                    ?.let { note ->
+                                        contentArray.put(JSONObject().apply {
+                                            put("type", "text")
+                                            put("text", note)
+                                        })
+                                    }
                             } else {
                                 // T264: target model has no vision modality — emit
                                 // a text placeholder in place of the pixels.
@@ -2124,12 +3382,35 @@ class OpenAIProvider private constructor(
         // "Duplicate value for tool_call_id ... in message[N]" whenever
         // any id repeats across the full messages array.
         globallyDedupeToolCallIds(messagesArray)
-        body.put("messages", messagesArray)
+        logWireToolIds("chat", wireIds)
+        // [T-android-chat-tool-adjacency] (#382 / #352) Last gate on the tool
+        // pairing, by POSITION: every tool_calls block is followed at once by
+        // exactly its replies. The layers above pair by id only, so a history
+        // whose results are not adjacent or are duplicated went out as built,
+        // and the same 400 came back on every retry. Runs after the dedupe so
+        // each call id is unique. See ChatCompletionsToolPairing.
+        val paired = ChatCompletionsToolPairing.sanitize(messagesArray)
+        if (paired.changed) {
+            android.util.Log.w(
+                "OpenAIProvider",
+                "[sanitize-chat] repaired outgoing tool pairing: " +
+                    "movedReplies=${paired.movedReplies} " +
+                    "droppedDuplicateReplies=${paired.droppedDuplicateReplies} " +
+                    "droppedOrphanReplies=${paired.droppedOrphanReplies} " +
+                    "placeholderCalls=${paired.placeholderCalls} messages=${messagesArray.length()}",
+            )
+        }
+        body.put("messages", paired.messages)
+        // [FIX-261029-10] Chat Completions sends the key too, only where iOS
+        // does: the official OpenAI endpoint, and Azure GPT-5.6+ / GPT-6 (GH
+        // #504). Every other base (strict-schema gateways) gets none.
+        if (sendsPromptCacheKey()) body.put("prompt_cache_key", promptCacheKey(messages, systemPrompt))
 
         // [T-android-model-use-passthrough-mode GH#72] Merge user-supplied extra
         // body fields verbatim (no OpenAI→native conversion — callers own the
         // shape). User keys win over our defaults, but `model` is force-kept so a
         // stray override can't misroute. Mirrors generateImage's merge + iOS.
+        mergeModelOverridesBody(body, temperature)
         mergeChatExtraBody(body)
 
         return body
@@ -2142,9 +3423,51 @@ class OpenAIProvider private constructor(
      * keys overwrite; `model` is force-restored last. Skipped for Codex OAuth
      * (its body is part of the client fingerprint and must stay untouched).
      */
+    /**
+     * [T-android-model-custom-params] Apply the user's per-model overrides to a
+     * request body. Called by BOTH builders, mirroring [mergeChatExtraBody].
+     *
+     * @param explicitTemperature the temperature the CALLER passed. Non-null
+     *   means the caller forced a specific value (today only
+     *   ModelUseOffloadHandler does, from `minis-model-use`'s own argument), and
+     *   an explicit per-call value must beat a stored per-model default — so the
+     *   override is applied only when this is null. Every ordinary chat path
+     *   passes null, which is precisely the case the user's setting exists for.
+     *
+     * Ordering: this runs BEFORE [mergeChatExtraBody], so an explicit per-call
+     * `extra_body` still wins over a stored override on the same key.
+     *
+     * Codex OAuth is exempt for the same reason [mergeChatExtraBody] exempts it:
+     * that body is part of the client fingerprint the ChatGPT backend validates,
+     * and injecting user keys into it risks the whole path 400-ing.
+     */
+    private fun mergeModelOverridesBody(body: JSONObject, explicitTemperature: Double?) {
+        val o = modelOverrides ?: return
+        if (isCodexOAuth) return  // Codex OAuth exemption
+
+        // null means "inherit / send nothing", never 0.0 — 0.0 is a legitimate
+        // fully-deterministic temperature, which is why the field is nullable.
+        if (explicitTemperature == null) {
+            o.temperature?.let { body.put("temperature", it) }
+        }
+        o.topP?.let { body.put("top_p", it) }
+
+        // extraBodyParams is a kotlinx JsonObject while the body is org.json,
+        // so round-trip through the serialized form — the same idiom the export
+        // path already uses (ProviderRepository ~2768) — which preserves nested
+        // structure instead of flattening it to a toString().
+        o.extraBodyParams?.let { extra ->
+            runCatching { JSONObject(extra.toString()) }.getOrNull()?.let { parsed ->
+                for (k in parsed.keys()) body.put(k, parsed.get(k))
+            }
+        }
+        // `model` is ours to decide, exactly as mergeChatExtraBody restores it.
+        body.put("model", model.id)
+    }
+
     private fun mergeChatExtraBody(body: JSONObject) {
         if (chatExtraBody.isEmpty()) return
-        if (isOAuth && !forceChatCompletions) return  // Codex OAuth exemption
+        if (isCodexOAuth) return  // Codex OAuth exemption
         for ((k, v) in chatExtraBody) body.put(k, v ?: JSONObject.NULL)
         body.put("model", model.id)
     }
@@ -2184,7 +3507,8 @@ class OpenAIProvider private constructor(
                             seen[rawId] = 1
                         } else {
                             val next = used + 1
-                            renamedId = "$rawId-$next"
+                            // Within the 40-char wire cap, as iOS renamedId.
+                            renamedId = wireToolIdWithSuffix(rawId, next)
                             seen[rawId] = next
                             renamedCount += 1
                             call.put("id", renamedId)
@@ -2213,10 +3537,17 @@ class OpenAIProvider private constructor(
      * the OAuth byte build, and the OkHttp RequestBody. Per-call peak heap
      * dropped by ~2× the body size (often tens of MB on long agent loops).
      */
-    private suspend fun buildRequest(bodyStr: String): Request {
+    // internal (not private) so tests can inspect the real request headers.
+    internal suspend fun buildRequest(
+        bodyStr: String,
+        routingHint: String? = null,
+        promptCacheKey: String? = null,
+        /** [FIX-261114-46] The API [bodyStr] was built for; the caller's own decision when it made one. */
+        responsesApi: Boolean = useResponsesAPI,
+    ): Request {
         val token = getToken()
 
-        if (isOAuth && !forceChatCompletions) {
+        if (isCodexOAuth) {
             // Codex OAuth — use ChatGPT backend Responses API
             // Use MediaType without charset — ChatGPT backend rejects "application/json; charset=utf-8"
             val jsonMediaType = "application/json".toMediaType()
@@ -2235,6 +3566,21 @@ class OpenAIProvider private constructor(
                 .header("User-Agent", "codex_cli_rs/$CODEX_CLIENT_VERSION (Android; arm64)")
                 .header("Originator", "codex_cli_rs")
             codexAccountId?.let { builder.header("Chatgpt-Account-Id", it) }
+            // [T-codex-routing-hint] The official Codex client sends
+            // `x-codex-routing-hint` on every ChatGPT-backend Responses request
+            // (codex-rs/core/src/client.rs build_routing_hint_header), and
+            // CLIProxyAPI #6090 added it for parity. Aligns our request with
+            // the native client; it is NOT proven to be required for Fast or
+            // Ultrafast to take effect. Only on this Codex OAuth branch, never
+            // on API-key / non-ChatGPT backends.
+            routingHint?.let { builder.header(CODEX_ROUTING_HINT_HEADER, it) }
+            // [T-android-codex-prompt-cache-headers] The ChatGPT backend keys
+            // its prompt cache on the conversation identity in the HEADERS;
+            // `prompt_cache_key` in the body alone hit ~16% in a user's log
+            // (cached_tokens = 0 on most turns seconds apart). Same value as
+            // the body key, as CLIProxyAPI's cacheHelper and iOS bd4ea2975 do.
+            // Only on this Codex OAuth branch.
+            for ((name, value) in codexConversationHeaders(promptCacheKey)) builder.header(name, value)
             // [T-provider-custom-user-agent] Applied last so a non-blank
             // override wins over the Codex default UA. In practice null on
             // this OAuth path (the UI only exposes it for custom-base
@@ -2248,7 +3594,7 @@ class OpenAIProvider private constructor(
             return builder.build()
         }
 
-        val endpointPath = if (useResponsesAPI) "/responses" else "/chat/completions"
+        val endpointPath = if (responsesApi) "/responses" else "/chat/completions"
         // [T-android-azure-openai] Azure routes via the deployments path and
         // auths with the api-key header. azureUrl() returns null when not in
         // Azure mode / no base, so the standard basePath join stays the default.
@@ -2279,9 +3625,7 @@ class OpenAIProvider private constructor(
             .post(requestBody)
             .applyKeyAuth(token)
             .header("Content-Type", "application/json")
-        for ((key, value) in extraHeaders) {
-            builder.header(key, value)
-        }
+        builder.applyProviderHeaders(requestUrl, bodyStr)
         // [T-android-model-use-passthrough-mode] Per-call chat header overrides,
         // applied AFTER the ctor extraHeaders → same-name REPLACE over any
         // default (incl. Authorization/Content-Type). Empty on normal calls.
@@ -2291,34 +3635,88 @@ class OpenAIProvider private constructor(
         // [T-provider-custom-user-agent] Covers both chat/completions and
         // /responses (this builder serves both). Applied after extraHeaders
         // so the per-provider override wins. null/blank → default UA.
-        builder.applyUserAgentOverride(customUserAgent)
+        //
+        // [T-android-copilot-editor-ua] …except when extraHeaders already
+        // carries a User-Agent, which means the provider's identity is part of
+        // its PROTOCOL rather than branding. Copilot is the case: it rejects
+        // requests that do not look like the editor plugin, and the branded
+        // `Minis/…` default was overwriting `GitHubCopilotChat/…` on every
+        // chat request — visible in a captured trace. The same reasoning the
+        // Codex path expresses by passing `defaultUserAgent = null` a few
+        // hundred lines above; here it is derived so no provider has to
+        // remember. An explicit per-instance override still wins, and for
+        // Copilot that cannot happen anyway (supportsCustomUserAgent is false).
+        builder.applyProviderUserAgent()
         return builder.build()
     }
 
-    private fun parseChatCompletionsUsage(usage: JSONObject): LLMUsage {
-        val promptTokens = usage.optInt("prompt_tokens", 0)
-        // DeepSeek reports cache hits at `usage.prompt_cache_hit_tokens` instead
-        // of the OpenAI-native `prompt_tokens_details.cached_tokens`. Mirrors
-        // iOS OpenAIProvider.swift:629-630. Without this fallback, DeepSeek V4
-        // looked like it never cached even when it did, masking T122's win.
-        val cacheRead = usage.optJSONObject("prompt_tokens_details")
-            ?.optInt("cached_tokens")?.takeIf { it > 0 }
-            ?: usage.optInt("prompt_cache_hit_tokens", 0).takeIf { it > 0 }
-        // OpenAI/DeepSeek `prompt_tokens` is the FULL input (cached + fresh), so
-        // subtract the cached portion to keep `inputTokens` meaning fresh-only —
-        // matching the Anthropic convention. Otherwise the cached tokens are
-        // counted twice in `input + cacheRead` (deflates the cache-hit rate;
-        // DeepSeek 99% hit showed as ~48%). Guard: only subtract when it stays
-        // non-negative; no cache field (cacheRead == null) → unchanged.
-        // latestContextTokens stays the full prompt (that IS the context size).
-        val freshInput = cacheRead?.let { (promptTokens - it).takeIf { d -> d >= 0 } } ?: promptTokens
-        return LLMUsage(
-            inputTokens = freshInput,
-            outputTokens = usage.optInt("completion_tokens", 0),
-            cacheReadInputTokens = cacheRead,
-            latestContextTokens = promptTokens,
-        )
+    /**
+     * [T-android-provider-entry-rules] The headers EVERY request this provider
+     * sends must carry, in one place, so no endpoint can forget one. The chat
+     * builder, image generation, image edit and the model-use passthrough all
+     * call it; before this, the last three skipped every line below and an
+     * OpenCode Go entry answered them with 400 "missing x-opencode-session".
+     * A source-scan test pins that every `Request.Builder()` in this file that
+     * dials the provider goes through here.
+     *
+     * Order (later wins on a same-name header):
+     *  1. ctor [extraHeaders] - provider identity (OpenRouter, Copilot editor).
+     *  2. [perRequestHeaders] - derived from THIS request's JSON body (Copilot
+     *     X-Initiator / X-Request-Id). Skipped for a non-JSON body (multipart
+     *     image edit); a malformed body degrades to "no derived headers"
+     *     rather than failing the send.
+     *  3. OpenCode Go `x-opencode-session` - off the live [sessionId], gated on
+     *     [requestUrl] (the address actually dialled, which an absolute
+     *     endpoint override or Azure routing can move away from the base).
+     *     Empty for every other host and for a draft/blank id.
+     *  4. [modelOverrides] custom headers - the user's per-model headers, after
+     *     the provider defaults so they can replace one. Authorization /
+     *     Content-Type are only touched when the user names them.
+     * Per-call caller headers and the User-Agent are applied by the caller,
+     * after this, because their position differs per endpoint.
+     */
+    private fun Request.Builder.applyProviderHeaders(requestUrl: String, jsonBody: String?): Request.Builder {
+        for ((key, value) in extraHeaders) header(key, value)
+        if (jsonBody != null) {
+            perRequestHeaders?.let { derive ->
+                val parsed = runCatching { org.json.JSONObject(jsonBody) }.getOrNull()
+                if (parsed != null) for ((key, value) in derive(parsed)) header(key, value)
+            }
+        }
+        for ((key, value) in com.openminis.app.provider.OpenCodeSessionHeader.headersFor(requestUrl, sessionId)) {
+            header(key, value)
+        }
+        modelOverrides?.customHeaders?.let { headers -> for ((key, value) in headers) header(key, value) }
+        return this
     }
+
+    /**
+     * [T-provider-custom-user-agent] The per-instance User-Agent, or the
+     * branded default. [T-android-copilot-editor-ua] No branded default when
+     * [extraHeaders] already carries a User-Agent: then the provider's identity
+     * is part of its PROTOCOL (Copilot rejects requests that do not look like
+     * the editor plugin), not branding.
+     */
+    private fun Request.Builder.applyProviderUserAgent(): Request.Builder = applyUserAgentOverride(
+        customUserAgent,
+        defaultUserAgent = if (extraHeaders.keys.any { it.equals("User-Agent", true) }) {
+            null
+        } else {
+            com.openminis.app.provider.MinisUserAgent.DEFAULT
+        },
+    )
+
+    private fun parseChatCompletionsUsage(usage: JSONObject): LLMUsage =
+        // [T-usage-step1] Shared parser (USAGE_METRICS_SPEC.md 2.1). Still
+        // subtracts the cache read from prompt_tokens (DeepSeek 99% hit used
+        // to show as ~48%) and keeps the never-negative guard, and now also:
+        // takes the LARGEST of cached_tokens / prompt_cache_hit_tokens /
+        // Moonshot's top-level cached_tokens (a reported 0 no longer hides a
+        // real hit), reads the cache write (OpenRouter cache_write_tokens,
+        // relays' cache_creation_input_tokens) and subtracts it too when that
+        // stays non-negative, and records whether any cache key was present.
+        // latestContextTokens stays the full prompt (that IS the context size).
+        com.openminis.app.usage.ProviderUsageParser.openAIChat(usage).toLLMUsage()
 
     /**
      * Inject provider-specific thinking parameters into the request body.
@@ -2385,6 +3783,7 @@ class OpenAIProvider private constructor(
             usesUnifiedReasoningEffort = usesUnifiedReasoningEffort,
             isMistral = isMistral,
             isDashScope = isDashScope,
+            isCerebras = isCerebras,
             isXAI = isXAI,
             offEffort = explicitOffEffort(),
         )
@@ -2431,13 +3830,14 @@ class OpenAIProvider private constructor(
 
     /**
      * [T-codex-gpt-image2-oauth-android] Build the Codex image_generation
-     * request body. The wire model is gpt-5.5 (the Codex backend invokes the
-     * underlying gpt-image-2 via the built-in image_generation tool); the user
+     * request body. The wire model is a text model the account can use
+     * ([topLevelModel], see [codexImageTopLevelCandidates]); the Codex backend
+     * invokes the image model via the built-in image_generation tool. The user
      * turn is the fixed "Use the image generation tool to create: <prompt>"
      * instruction. The <prompt> is the latest user text — plain string content
      * or the concatenated text parts of the last user message.
      */
-    private fun buildCodexImageBody(messages: List<LLMMessage>): JSONObject {
+    private fun buildCodexImageBody(messages: List<LLMMessage>, topLevelModel: String): JSONObject {
         val lastUser = messages.lastOrNull { it.role == LLMMessage.Role.USER }
         val prompt = lastUser?.let { m ->
             m.content.takeIf { it.isNotBlank() }
@@ -2445,15 +3845,33 @@ class OpenAIProvider private constructor(
                     .joinToString(" ") { it.text }.trim()
         }.orEmpty()
         return JSONObject().apply {
-            put("model", "gpt-5.5")
+            // [FIX-261105-16] Chosen per account (codexImageTopLevelCandidates);
+            // a fixed "gpt-5.5" is refused by accounts that cannot use it.
+            put("model", topLevelModel)
             put("instructions", "You are a helpful assistant. Use tools when available.")
             put("input", JSONArray().put(JSONObject().apply {
                 put("role", "user")
                 put("content", "Use the image generation tool to create: $prompt")
             }))
             put("store", false)
-            put("tools", JSONArray().put(JSONObject().put("type", "image_generation")))
-            put("reasoning", JSONObject().put("effort", "low"))
+            // [T-codex-gpt-image25-android] Name the image model in the tool
+            // object for every variant (2.5, 2.6, ...); leave it off for
+            // gpt-image-2.
+            //
+            // A bare {type:image_generation} lets the backend pick its default,
+            // which is what gpt-image-2 has always relied on — adding the field
+            // there would pin behaviour that is currently the backend's to
+            // choose, so this stays additive and that path is byte-identical.
+            // Mirrors CLIProxyAPI PR #5642.
+            val imageTool = JSONObject().put("type", "image_generation")
+            if (codexImageToolNamesModel(model.id)) imageTool.put("model", model.id)
+            put("tools", JSONArray().put(imageTool))
+            // [FIX-261105-15, INV-261105-04] No `reasoning` here, on purpose. The backend now
+            // falls back to the envelope's reasoning.effort for the image
+            // tool's `complexity`, and "low" is a complexity gpt-image-2 / 2.5
+            // reject with a 400. Omitting the field (not sending null) works
+            // on both the old and the new backend; `complexity` itself is
+            // left to the backend too.
             put("include", JSONArray())
             put("tool_choice", "auto")
             put("parallel_tool_calls", true)
@@ -2593,6 +4011,13 @@ class OpenAIProvider private constructor(
         // returned a refusal message instead of an image.
         if (imageCallFailed || refusalText != null) {
             val reason = refusalText?.trim()
+            // [FIX-261105-16] Text without a failed image call is the model
+            // answering instead of drawing (on the Pixel 6, an empty prompt got
+            // "What would you like the image to depict?"). Calling that a
+            // safety rejection sent the user looking in the wrong place.
+            if (!imageCallFailed && !reason.isNullOrBlank()) {
+                throw LLMError.ProviderError("The model replied without an image: $reason")
+            }
             throw LLMError.ProviderError(
                 "Image generation was rejected by the safety system" +
                     (reason?.takeIf { it.isNotBlank() }?.let { ": $it" } ?: "."),
@@ -2644,13 +4069,12 @@ class OpenAIProvider private constructor(
         supportsImages: Boolean,
         noVisionPlaceholder: String?,
     ): JSONObject = if (supportsImages) {
-        // T-imgsize: provider-boundary backstop.
-        val safeBytes = com.openminis.app.provider.ImageBudget.compressUnderBudget(data)
-        val safeMime = if (safeBytes === data) mimeType else "image/jpeg"
-        val b64 = Base64.encodeToString(safeBytes, Base64.NO_WRAP)
-        JSONObject().apply {
-            put("type", "input_image")
-            put("image_url", "data:$safeMime;base64,$b64")
+        // T-imgsize + [T-android-image-upload-format]: provider-boundary
+        // format, budget and MIME.
+        val upload = com.openminis.app.provider.ImageBudget.prepareForUpload(data, mimeType)
+        if (upload != null) responsesInputImagePart(upload.dataUrl()) else JSONObject().apply {
+            put("type", "input_text")
+            put("text", com.openminis.app.provider.ImageBudget.UNSENDABLE_IMAGE_PLACEHOLDER)
         }
     } else {
         JSONObject().apply {
@@ -2663,7 +4087,9 @@ class OpenAIProvider private constructor(
         }
     }
 
-    private fun buildResponsesAPIBody(
+    // `internal` for the same reason as [buildRequestBody]: the tool-result-image
+    // regression is asserted against the constructed JSON directly.
+    internal fun buildResponsesAPIBody(
         messages: List<LLMMessage>,
         systemPrompt: String?,
         maxTokens: Int,
@@ -2692,10 +4118,20 @@ class OpenAIProvider private constructor(
         // keeping the two paths symmetric prevents future regressions when
         // a non-vision model gets routed through Responses (e.g. via
         // forceResponsesAPI on a custom provider).
-        val supportsImages = "image" in (model.inputModalities ?: emptyList())
+        // [T-android-vision-native-check-misses-image_input] hasImageInput, not a
+        // raw membership test: this compared the catalog string EXACTLY, so
+        // "image_input" (OpenAI/OpenRouter) and "Image" both read as "no vision"
+        // and the pixels below were swapped for a text placeholder.
+        val supportsImages = model.hasImageInput
         val body = JSONObject()
         body.put("model", model.id)
         body.put("stream", stream)
+        // [T-android-xai-priority] xAI documents service_tier for both text
+        // inference endpoints. xAI currently always resolves to the Chat
+        // Completions path (forceChatCompletions), so this is belt-and-braces
+        // — but keeping the two builders in step means a future routing change
+        // does not silently drop the user's Fast Mode choice.
+        resolvedServiceTier()?.let { body.put("service_tier", it) }
         body.put("store", false)
         body.put("parallel_tool_calls", true)
         // Stable per-conversation cache key so the Responses API can hit prompt
@@ -2708,7 +4144,11 @@ class OpenAIProvider private constructor(
         // Responses-API cache regardless of how byte-stable the prefix was —
         // that's the missing piece between Android (~70%) and iOS (90%+) on
         // the Codex OAuth / forceResponsesAPI path.
-        body.put("prompt_cache_key", derivePromptCacheKey(messages))
+        // [FIX-261029-10] Same allowlist and key as iOS (PromptCacheKeys):
+        // every current Responses route is on it (Codex OAuth, or a base the
+        // user switched to the Responses API); Azure GPT-5.6+ / GPT-6 gets the
+        // model + system prompt key that new chats share.
+        if (sendsPromptCacheKey()) body.put("prompt_cache_key", promptCacheKey(messages, systemPrompt))
         // T-responses-include: `include: ["reasoning.encrypted_content"]` is a
         // ChatGPT-backend-only field. Third-party Responses-API-compatible
         // proxies (non-OpenAI) don't recognize it and reject the request with
@@ -2717,7 +4157,7 @@ class OpenAIProvider private constructor(
         // also accepts the field, so we keep it on for OAuth (Codex) only —
         // the encrypted reasoning content is what lets the ChatGPT backend
         // re-attach prior reasoning across turns without store=true.
-        if (isOAuth) {
+        if (isCodexOAuth) {
             body.put("include", JSONArray().put("reasoning.encrypted_content"))
         }
         // Thinking level → Responses API `reasoning.effort`. Mirrors iOS
@@ -2736,7 +4176,7 @@ class OpenAIProvider private constructor(
         // `encrypted_content` — the reasoning deltas arrive empty, so the
         // Thinking region never renders even though the model reasoned (token
         // usage shows it did). This was the Codex-OAuth "thinking on but UI
-        // shows nothing" bug (XIN). Mirrors iOS OpenAIAgentProvider.swift:415
+        // shows nothing" bug (user report). Mirrors iOS OpenAIAgentProvider.swift:415
         // (`["effort": effort, "summary": "auto"]`). OpenAI ignores the variant
         // it doesn't support and falls back to an auto-equivalent, so it's safe
         // on every Responses-flavor endpoint.
@@ -2748,7 +4188,10 @@ class OpenAIProvider private constructor(
         // [T-android-thinking-level-arch] `thinkingLevel` is already clamped by
         // LLMProvider.streamMessage/sendMessage before reaching here.
         val effort = if (thinkingLevel.isEnabled) {
-            mapThinkingLevelToResponsesEffort(thinkingLevel)?.let { clampEffortForModel(it) }
+            // [PAR-261112-01] An unrecognised Kimi id never sends "xhigh" here either.
+            mapThinkingLevelToResponsesEffort(thinkingLevel)?.let {
+                ThinkingRuleResolver.familyEffortFloor(clampEffortForModel(it), model.id.lowercase(), model.reasoningEffortValues)
+            }
         } else null
         when {
             // [T-android-mistral-reasoning-422] Mistral rejects the reasoning
@@ -2765,7 +4208,7 @@ class OpenAIProvider private constructor(
                 "reasoning",
                 JSONObject().put("effort", effort).put("summary", "auto"),
             )
-            isOAuth -> body.put(
+            isCodexOAuth -> body.put(
                 "reasoning",
                 JSONObject().put("effort", "low").put("summary", "auto"),
             )
@@ -2779,7 +4222,24 @@ class OpenAIProvider private constructor(
             !thinkingLevel.isEnabled && model.supportsReasoning == true &&
                 !model.id.lowercase().let { it.contains("mimo") || it.contains("agnes") } -> {
                 explicitOffEffort()?.let { offEffort ->
-                    body.put("reasoning", JSONObject().put("effort", offEffort))
+                    // [OpenMinis#377] Clamp the off tier onto what this model
+                    // accepts. explicitOffEffort() answers "which vendor is
+                    // this" (official OpenAI → "none") and never "what does
+                    // this model take" — so gpt-6-astra, which declares
+                    // [low…max] and rejects "none", got HTTP 400
+                    // invalid_request_error on every compaction, including all
+                    // four halving retries. The enabled branch above has always
+                    // clamped; this one did not.
+                    // [FEAT-261118-02] gpt-6.2-* never gets "none", declared
+                    // tiers or not: a relay or a fresh /v1/models entry lists
+                    // none, and clampOffEffort alone would pass it through.
+                    val safe = ThinkingRuleResolver.offEffortForModel(
+                        offEffort,
+                        model.id.lowercase(),
+                        model.reasoningEffortValues,
+                        clampDeclared = true,
+                    )
+                    body.put("reasoning", JSONObject().put("effort", safe))
                 }
             }
         }
@@ -2790,7 +4250,7 @@ class OpenAIProvider private constructor(
         // 637cd890/5f148144: maxTokens > 0, and Codex OAuth excluded — the
         // codex_cli_rs body shape is a client fingerprint and must not carry
         // fields the real CLI doesn't send.
-        if (maxTokens > 0 && !isOAuth) {
+        if (maxTokens > 0 && !isCodexOAuth) {
             body.put("max_output_tokens", maxTokens)
         }
 
@@ -2804,11 +4264,31 @@ class OpenAIProvider private constructor(
         // through, so no isOAuth narrowing. Ineligible upstreams ignore the
         // field or silently downgrade (receipt visible via the
         // response.completed service_tier log).
-        if (com.openminis.app.data.FastModePrefs.isEnabled() &&
-            model.id.contains("gpt", ignoreCase = true)
-        ) {
-            body.put("service_tier", "priority")
+        //
+        // [T-android-xai-priority] Guarded on the key being absent so this
+        // cannot clobber a per-instance tier set above. The two gates are
+        // disjoint today (that toggle is xAI-only, this one gpt-only, and xAI
+        // never reaches this builder), so the guard changes no current
+        // behaviour — it just means neither feature can silently overwrite the
+        // other if either's routing widens later. Both want the same value
+        // anyway, so "first writer wins" loses nothing.
+        //
+        // [T-speed-tier] Three tiers now: STANDARD omits the key, FAST sends
+        // "priority", ULTRAFAST sends "ultrafast" — but only for an allow-listed
+        // model (SpeedTiers.supportsUltrafast); on any other model a stored
+        // Ultrafast choice falls back to "priority" so a request never carries a
+        // tier its model is not known to take.
+        if (!body.has("service_tier") && model.id.contains("gpt", ignoreCase = true)) {
+            com.openminis.app.data.SpeedTiers
+                .effective(com.openminis.app.data.FastModePrefs.tier(), model)
+                .wireValue
+                ?.let { body.put("service_tier", it) }
         }
+        // [T-android-ultrafast-align] Say so when Ultrafast was chosen but is not
+        // what this model / account supports (iOS ultrafastUnsupportedNote).
+        com.openminis.app.data.SpeedTiers
+            .ultrafastUnsupportedNote(com.openminis.app.data.FastModePrefs.tier(), model)
+            ?.let { com.openminis.app.logging.AppLogger.info("OpenAIProvider", "[SpeedTier] $it") }
 
         if (systemPrompt != null) {
             body.put("instructions", systemPrompt)
@@ -2831,6 +4311,8 @@ class OpenAIProvider private constructor(
         // structured content parts become typed input items — function_call /
         // function_call_output — instead of free-text role/content pairs.
         val input = JSONArray()
+        // [FIX-261102-10] Every tool id on this request goes through this map.
+        val wireIds = ResponsesWireIds(messages)
         // [T-android-responses-toplevel-images] Same contract as
         // buildRequestBody: top-level images ride on the LAST user message.
         val lastUserIdx = messages.indexOfLast { it.role == LLMMessage.Role.USER }
@@ -2851,32 +4333,73 @@ class OpenAIProvider private constructor(
                             }
                         }
                         for (tu in msg.contentParts.filterIsInstance<AgentContentPart.ToolUse>()) {
-                            val (callId, fcId) = splitResponsesAPIIds(tu.id)
-                            val safeCallId = capResponsesId(callId)
+                            val (callId, fcId) = ResponsesWireIds.split(tu.id)
                             // Responses API requires both `id` (fc_…) and `call_id` (call_…).
-                            // When the message was synthesized outside a Responses round-trip
-                            // (e.g. injected from Chat Completions history) the fcId is null —
-                            // generate a deterministic synthetic so the API still accepts it.
-                            val safeFcId = fcId?.let { capResponsesId(it) }
-                                ?: "fc_syn_${safeCallId.takeLast(24)}"
                             input.put(JSONObject().apply {
                                 put("type", "function_call")
-                                put("id", safeFcId)
-                                put("call_id", safeCallId)
+                                put("id", wireIds.itemId(callId, fcId))
+                                put("call_id", wireIds.callId(callId))
                                 put("name", tu.name)
                                 put("arguments", tu.input.toString())
                             })
                         }
                     }
                     LLMMessage.Role.USER -> {
+                        // [T-android-responses-toolresult-image-split] Every
+                        // function_call_output first, image carriers AFTER the
+                        // whole run — the Responses twin of
+                        // T-android-parallel-toolresult-image-split (030d059cb),
+                        // which fixed only the Chat Completions branch.
+                        //
+                        // Emitting a result's carrier right after its output put
+                        // a `user` item BETWEEN parallel outputs:
+                        //   function_call        call_00 (read_image)
+                        //   function_call        call_01 (shell_execute)
+                        //   function_call_output call_00
+                        //   user  [Image returned by read_image]   <-- splits the run
+                        //   function_call_output call_01
+                        // and DeepSeek's /v1/responses rejected the request with
+                        // `[400] No tool output found for tool call call_01_…`
+                        // (field report: deepseek-flash, a read_image run in
+                        // parallel with a shell command). One call never splits
+                        // anything, which is why single read_image turns worked.
+                        val imageCarriers = mutableListOf<JSONObject>()
                         for (tr in msg.contentParts.filterIsInstance<AgentContentPart.ToolResult>()) {
-                            val (callId, _) = splitResponsesAPIIds(tr.id)
+                            val (callId, _) = ResponsesWireIds.split(tr.id)
                             input.put(JSONObject().apply {
                                 put("type", "function_call_output")
-                                put("call_id", capResponsesId(callId))
+                                put("call_id", wireIds.callId(callId))
                                 put("output", tr.content)
                             })
+                            // [T-android-toolresult-image-dropped] Same defect as the
+                            // Chat Completions branch: function_call_output takes a
+                            // string `output`, so read_image's pixels had nowhere to
+                            // go and were silently dropped. Emit them as a following
+                            // user turn carrying an input_image block.
+                            val trBytes = tr.imageData
+                            if (trBytes != null && trBytes.isNotEmpty() && supportsImages) {
+                                imageCarriers.add(JSONObject().apply {
+                                    put("role", "user")
+                                    put("content", JSONArray().apply {
+                                        put(JSONObject().apply {
+                                            put("type", "input_text")
+                                            put("text", "[Image returned by ${tr.name}]")
+                                        })
+                                        put(
+                                            responsesImageBlock(
+                                                trBytes,
+                                                tr.imageMimeType ?: "image/jpeg",
+                                                supportsImages,
+                                                null,
+                                            ),
+                                        )
+                                    })
+                                })
+                            }
                         }
+                        // Carriers go here — after EVERY function_call_output, so
+                        // the outputs answering the parallel calls stay contiguous.
+                        for (carrier in imageCarriers) input.put(carrier)
                         // T132: emit text + input_image content for the user
                         // turn so vision-capable Responses-API models actually
                         // see the bytes. Without the input_image branch the
@@ -2901,32 +4424,15 @@ class OpenAIProvider private constructor(
                                         }
                                     }
                                     is AgentContentPart.ImageData -> {
-                                        if (supportsImages) {
-                                            // T-imgsize: backstop for Responses API path.
-                                            val safeBytes = com.openminis.app.provider.ImageBudget.compressUnderBudget(part.data)
-                                            val safeMime = if (safeBytes === part.data) part.mimeType else "image/jpeg"
-                                            val b64 = Base64.encodeToString(safeBytes, Base64.NO_WRAP)
-                                            contentArray.put(JSONObject().apply {
-                                                put("type", "input_image")
-                                                // Responses API takes image_url
-                                                // as a *string*, not the
-                                                // {"url":...} object shape used
-                                                // by Chat Completions.
-                                                put("image_url", "data:$safeMime;base64,$b64")
-                                            })
-                                        } else {
-                                            // T264: target model has no vision modality —
-                                            // emit a text placeholder. [T-android-vision-group
-                                            // / GH#182] Vision-Group read_image hint when
-                                            // seeded (carries the path); else the historical
-                                            // literal. Note: Responses API uses "input_text"
-                                            // type (vs "text" on Chat Completions).
-                                            contentArray.put(JSONObject().apply {
-                                                put("type", "input_text")
-                                                put("text", part.noVisionPlaceholder
-                                                    ?: "[Image attached but this model does not support vision input]")
-                                            })
-                                        }
+                                        // [FIX-261128-01] Same encoder as the
+                                        // tool-result carrier and top-level
+                                        // images: budget/format backstop, the
+                                        // unsendable placeholder, the T264 /
+                                        // GH#182 no-vision placeholder, and
+                                        // the schema-complete input_image.
+                                        contentArray.put(
+                                            responsesImageBlock(part.data, part.mimeType, supportsImages, part.noVisionPlaceholder),
+                                        )
                                     }
                                     // [T-android-responses-toplevel-images]
                                     // ToolUse/ToolResult are handled above for
@@ -3064,7 +4570,39 @@ class OpenAIProvider private constructor(
                 })
             }
         }
-        body.put("input", input)
+        // [T-android-responses-orphan-tool-output] Last gate on the tool
+        // pairing, over the ids this request actually carries (split on "|"
+        // and made legal by ResponsesWireIds). Without it a stranded or duplicated tool result 400s
+        // every send until the chat is cleared. See ResponsesToolPairing.
+        logWireToolIds("responses", wireIds.calls)
+        val paired = ResponsesToolPairing.sanitize(input)
+        if (paired.changed) {
+            android.util.Log.w(
+                "OpenAIProvider",
+                "[sanitize-responses] repaired outgoing tool pairing: " +
+                    "droppedOrphanOutputs=${paired.droppedOrphanOutputs} " +
+                    "droppedDuplicateOutputs=${paired.droppedDuplicateOutputs} " +
+                    "droppedDuplicateCalls=${paired.droppedDuplicateCalls} " +
+                    "placeholderCalls=${paired.placeholderCalls} items=${input.length()}",
+            )
+        }
+        body.put("input", paired.items)
+
+        // [FIX-261119-30] GPT-6.2 and newer: the system prompt goes first in
+        // `input` as a developer message, where it is part of the cached
+        // prefix; `instructions` stays as "". Not when this endpoint already
+        // refused that for this model. Before the user's own body overrides
+        // below, so those still have the last word.
+        if (DeveloperInstructions.appliesTo(model.id) &&
+            !DeveloperInstructions.Memory.isRefused(DeveloperInstructions.Memory.key(basePath, model.id))
+        ) {
+            DeveloperInstructions.moveToInput(body)
+        }
+
+        // [T-android-model-custom-params] buildResponsesAPIBody takes no
+        // temperature parameter (no caller supplies one on this path), so there
+        // is no "caller forced a value" case to defer to — pass null.
+        mergeModelOverridesBody(body, explicitTemperature = null)
 
         // [T-android-model-use-passthrough-mode GH#72] Same verbatim merge as the
         // chat-completions builder. Skipped for Codex OAuth inside mergeChatExtraBody.
@@ -3081,41 +4619,6 @@ class OpenAIProvider private constructor(
     private fun combineResponsesAPIIds(callId: String, fcId: String): String =
         if (fcId.isEmpty()) callId else "$callId|$fcId"
 
-    private fun splitResponsesAPIIds(combined: String): Pair<String, String?> {
-        val sep = combined.indexOf('|')
-        return if (sep < 0) combined to null
-        else combined.substring(0, sep) to combined.substring(sep + 1)
-    }
-
-    /** Responses-API ids must be ≤64 chars; truncate defensively to avoid 400s. */
-    private fun capResponsesId(id: String): String =
-        if (id.length <= 64) id else id.substring(0, 64)
-
-    /**
-     * [T-android-tool-call-id-too-long] Chat-Completions `tool_calls[].id` /
-     * `tool_call_id` must be ≤64 chars — OpenAI-compatible endpoints reject longer
-     * ids with a 400 ("string too long. Expected a string with maximum length 64").
-     * Two ways an id gets over 64 here:
-     *   - a Responses-origin history turn stores the combined "call_…|fc_…" id
-     *     (splitResponsesAPIIds' form) which is replayed verbatim on a Chat
-     *     Completions request;
-     *   - memory-tool / synthetic ids that are long by construction.
-     * We keep only the call_-id half (before any '|') and, if still >64, replace
-     * it with a deterministic SHA-256-derived id. Determinism matters: the SAME
-     * raw id must map to the SAME capped id so the assistant tool_call and its
-     * matching tool result still pair up (a mismatch is its own 400). The
-     * downstream dedupe pass then guarantees uniqueness within the request.
-     */
-    private fun capChatToolCallId(id: String): String {
-        val callHalf = id.substringBefore('|')
-        if (callHalf.length <= 64) return callHalf
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-            .digest(callHalf.toByteArray(Charsets.UTF_8))
-        val hex = digest.joinToString("") { "%02x".format(it) }
-        // "call_" + 56 hex chars = 61 chars, safely under 64 and clearly a call id.
-        return "call_${hex.take(56)}"
-    }
-
     /**
      * Derives a stable per-conversation `prompt_cache_key` for the Responses
      * API. Mirrors iOS derivePromptCacheKey (OpenAIAgentProvider.swift:515).
@@ -3124,6 +4627,23 @@ class OpenAIProvider private constructor(
      * Falls back to a random UUID when there is no user text yet (first
      * turn with attachments-only input, etc.).
      */
+    /** [FIX-261029-10] See [PromptCacheKeys.allowed] / [PromptCacheKeys.azureShares]. */
+    private fun sendsPromptCacheKey(): Boolean =
+        PromptCacheKeys.allowed(
+            officialBase = basePath.trimEnd('/') == "https://api.openai.com/v1",
+            isAzure = isAzure,
+            codexOAuth = isCodexOAuth,
+            // [FIX-261114-46] The per-instance switch only: a model routed to
+            // /responses by its own endpoint list (Copilot) is not on the
+            // allowlist, so it sends no key.
+            responsesOptIn = responsesOptIn,
+        ) || PromptCacheKeys.azureShares(isAzure, model.id)
+
+    /** [FIX-261029-10] Model + system prompt on Azure GPT-5.6+ / GPT-6, else per conversation. */
+    private fun promptCacheKey(messages: List<LLMMessage>, systemPrompt: String?): String =
+        if (PromptCacheKeys.azureShares(isAzure, model.id)) PromptCacheKeys.azureSharedKey(model.id, systemPrompt)
+        else derivePromptCacheKey(messages)
+
     private fun derivePromptCacheKey(messages: List<LLMMessage>): String {
         for (msg in messages) {
             if (msg.role != LLMMessage.Role.USER) continue
@@ -3183,32 +4703,93 @@ class OpenAIProvider private constructor(
     }
 
     /** Parse usage from Responses API format. */
-    private fun parseResponsesAPIUsage(usage: JSONObject): LLMUsage {
-        val inputTokens = usage.optInt("input_tokens", 0)
-        // Responses API reports cache hits at `input_tokens_details.cached_tokens`
-        // (distinct from Chat Completions' `prompt_tokens_details.cached_tokens`).
-        // Mirrors iOS OpenAIProvider.swift:640. Without this, even a perfectly
-        // cached Responses-API request showed cacheRead=0 in usage stats —
-        // making T126's prompt_cache_key wiring look like it had no effect.
-        val cacheRead = usage.optJSONObject("input_tokens_details")
-            ?.optInt("cached_tokens")?.takeIf { it > 0 }
-        // `input_tokens` is the FULL input (cached subset included); subtract the
-        // cached portion so `inputTokens` is fresh-only, matching Anthropic — else
-        // the cache is counted twice in `input + cacheRead` (deflates hit rate).
-        // Guard: only subtract when non-negative; no cache field → unchanged.
-        // latestContextTokens stays the full input (that IS the context size).
-        val freshInput = cacheRead?.let { (inputTokens - it).takeIf { d -> d >= 0 } } ?: inputTokens
-        return LLMUsage(
-            inputTokens = freshInput,
-            outputTokens = usage.optInt("output_tokens", 0),
-            cacheReadInputTokens = cacheRead,
-            latestContextTokens = inputTokens,
-        )
-    }
+    private fun parseResponsesAPIUsage(usage: JSONObject): LLMUsage =
+        // [T-usage-step1] Shared parser. input_tokens is the FULL input, so the
+        // cached part (input_tokens_details.cached_tokens) is subtracted unless
+        // that would go negative; output_tokens_details.reasoning_tokens is now
+        // kept as reasoningTokens. latestContextTokens stays the full input.
+        com.openminis.app.usage.ProviderUsageParser.openAIResponses(usage).toLLMUsage()
 
-    private fun mapHttpError(statusCode: Int, body: String): LLMError {
+    /** [retryAfter]: the response's Retry-After header, for a 429 (FIX-261029-08). */
+    /**
+     * [FIX-261112-01] Runs [attempt] again (at most [EffortRejectionMemory.MAX_RETRIES]
+     * times) when it fails with [EffortRejectedRetry]: the refused tier is now
+     * remembered, so the next attempt's body carries a lower one. Thrown only
+     * before the response streams, so nothing has been emitted yet. Out of
+     * retries, the endpoint's own error surfaces unchanged.
+     */
+    private fun retryOnEffortRejection(attempt: () -> Flow<LLMStreamChunk>): Flow<LLMStreamChunk> =
+        kotlinx.coroutines.flow.flow {
+            var retries = 0
+            while (true) {
+                try {
+                    attempt().collect { emit(it) }
+                    return@flow
+                } catch (e: EffortRejectedRetry) {
+                    if (retries >= EffortRejectionMemory.MAX_RETRIES) throw e.original
+                    retries += 1
+                }
+            }
+        }
+
+    /**
+     * [FIX-261118-02] Runs [attempt] again ONCE when it fails with
+     * [ServiceTierRejectedRetry]: the refusal is remembered by then, so the
+     * second attempt's body carries "priority". Thrown only before the
+     * response streams, so nothing has been emitted. A second failure of any
+     * kind surfaces unchanged.
+     */
+    private fun retryOnTierRejection(attempt: () -> Flow<LLMStreamChunk>): Flow<LLMStreamChunk> =
+        kotlinx.coroutines.flow.flow {
+            try {
+                attempt().collect { emit(it) }
+            } catch (e: ServiceTierRejectedRetry) {
+                attempt().collect { emit(it) }
+            }
+        }
+
+    /**
+     * [FIX-261114-46] Runs [attempt] and re-runs it ONCE when the endpoint
+     * refused the model for the API the request used ([EndpointMismatchRetry]):
+     * by then [EndpointRouting.Memory] holds the other API for this model, so
+     * the second attempt builds its body and URL for that one. A refusal comes
+     * before the response streams, so nothing has been emitted. If the other
+     * API refuses the model too, the lesson is dropped and the FIRST error
+     * surfaces - the one for the request the user actually made.
+     */
+    private fun retryOnEndpointMismatch(attempt: () -> Flow<LLMStreamChunk>): Flow<LLMStreamChunk> =
+        kotlinx.coroutines.flow.flow {
+            try {
+                attempt().collect { emit(it) }
+            } catch (first: EndpointMismatchRetry) {
+                try {
+                    attempt().collect { emit(it) }
+                } catch (second: EndpointMismatchRetry) {
+                    EndpointRouting.Memory.forget(endpointMemoryKey)
+                    throw first.original
+                }
+            }
+        }
+
+    /**
+     * [FIX-261119-30] Runs [attempt] again ONCE when the endpoint refused the
+     * developer message ([DeveloperInstructionsRejectedRetry]): the refusal
+     * is remembered by then, so the second attempt's body carries the system
+     * prompt in `instructions`. Thrown only before the response streams. A
+     * second failure of any kind surfaces unchanged.
+     */
+    private fun retryOnDeveloperRejection(attempt: () -> Flow<LLMStreamChunk>): Flow<LLMStreamChunk> =
+        kotlinx.coroutines.flow.flow {
+            try {
+                attempt().collect { emit(it) }
+            } catch (e: DeveloperInstructionsRejectedRetry) {
+                attempt().collect { emit(it) }
+            }
+        }
+
+    private fun mapHttpError(statusCode: Int, body: String, retryAfter: String? = null): LLMError {
         if (statusCode == 401 || statusCode == 403) return LLMError.InvalidApiKey()
-        if (statusCode == 429) return LLMError.RateLimited()
+        if (statusCode == 429) return LLMError.RateLimited.fromResponse(retryAfter, body)
 
         val message = try {
             val json = JSONObject(body)
@@ -3223,15 +4804,25 @@ class OpenAIProvider private constructor(
         if (statusCode in transientCodes) {
             // 503 with permanent failure indicators → ProviderError (trigger group fallback)
             if (statusCode == 503 && (body.contains("no_available_providers") || body.contains("model_not_found"))) {
-                return LLMError.ProviderError(message)
+                return LLMError.ProviderError(message, httpStatus = statusCode)
             }
-            return LLMError.TransientError(message)
+            // [T-android-503-fallback] Carry the real status so group fallback
+            // can tell a provider-side 5xx apart from a local failure that also
+            // maps to TransientError (TTFB timeout, empty stream).
+            return LLMError.TransientError(message, httpStatus = statusCode)
         }
-        return LLMError.ProviderError(message)
+        // [T-fallback-5xx-status] Every other status (4xx, and 5xx outside the
+        // transient set such as Cloudflare 520-528) keeps its code so group
+        // fallback can see a server error regardless of how the body was
+        // formatted above.
+        return LLMError.ProviderError(message, httpStatus = statusCode)
     }
 
     private fun mapError(error: Throwable): LLMError {
         if (error is LLMError) return error
+        // [T-android-tls-trust-error] A rejected certificate is not a network
+        // blip: named, not retried on the same model, explained to the user.
+        com.openminis.app.provider.TlsFailure.toLLMError(error, basePath)?.let { return it }
         if (error is java.io.IOException) return LLMError.NetworkError(error)
         return LLMError.Unknown(error)
     }
@@ -3253,6 +4844,12 @@ class OpenAIProvider private constructor(
  * timeout (never the whole pool — a sibling session's healthy connection
  * must survive).
  */
+/** [FIX-261112-01] The endpoint refused the effort tier; [original] is its error. */
+internal class EffortRejectedRetry(val original: LLMError) : Exception(original.message, original)
+
+/** [FIX-261118-02] The server refused Ultrafast; the caller re-sends as "priority". */
+internal class ServiceTierRejectedRetry(val original: LLMError) : Exception(original.message, original)
+
 private class CallWatchState {
     /** Set by requestBodyEnd — the moment upload finished (monotonic nanos). */
     val uploadDoneAtNanos = java.util.concurrent.atomic.AtomicLong(0L)
@@ -3289,7 +4886,7 @@ private class CallWatchState {
  * monotonic start timestamp so all log lines carry a relative offset
  * from callStart.
  */
-private class OkHttpNetTraceListener : EventListener() {
+private class OkHttpNetTraceListener : com.openminis.app.network.LlmCallSummaryListener() {
     private val tag = "OkHttpNetTrace"
     private val t0 = System.nanoTime()
     private fun ms(): Long = (System.nanoTime() - t0) / 1_000_000L
@@ -3299,6 +4896,7 @@ private class OkHttpNetTraceListener : EventListener() {
     }
 
     override fun callStart(call: Call) {
+        super.callStart(call)
         com.openminis.app.logging.AppLogger.info(
             tag,
             "[${callTag(call)}] +${ms()}ms callStart url=${call.request().url}"
@@ -3334,6 +4932,7 @@ private class OkHttpNetTraceListener : EventListener() {
     }
 
     override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+        super.connectStart(call, inetSocketAddress, proxy)
         com.openminis.app.logging.AppLogger.info(
             tag,
             "[${callTag(call)}] +${ms()}ms connectStart target=$inetSocketAddress proxy=$proxy"
@@ -3380,6 +4979,7 @@ private class OkHttpNetTraceListener : EventListener() {
     }
 
     override fun connectionAcquired(call: Call, connection: Connection) {
+        super.connectionAcquired(call, connection)
         val conn = System.identityHashCode(connection).toString(16)
         // [T-android-ttfb-upload-split / #188] Capture the physical connection so
         // the TTFB watchdog can evict THIS ONE on timeout (targeted, never the pool).
@@ -3406,6 +5006,7 @@ private class OkHttpNetTraceListener : EventListener() {
     }
 
     override fun requestHeadersEnd(call: Call, request: Request) {
+        super.requestHeadersEnd(call, request)
         com.openminis.app.logging.AppLogger.info(
             tag,
             "[${callTag(call)}] +${ms()}ms requestHeadersEnd"
@@ -3420,6 +5021,7 @@ private class OkHttpNetTraceListener : EventListener() {
     }
 
     override fun requestBodyEnd(call: Call, byteCount: Long) {
+        super.requestBodyEnd(call, byteCount)
         // [T-android-ttfb-upload-split / #188] Upload finished — from here the
         // real time-to-first-byte clock starts (the watchdog polls this).
         call.request().tag(CallWatchState::class.java)?.uploadDoneAtNanos?.set(System.nanoTime())
@@ -3437,6 +5039,7 @@ private class OkHttpNetTraceListener : EventListener() {
     }
 
     override fun responseHeadersEnd(call: Call, response: Response) {
+        super.responseHeadersEnd(call, response)
         com.openminis.app.logging.AppLogger.info(
             tag,
             "[${callTag(call)}] +${ms()}ms responseHeadersEnd status=${response.code} proto=${response.protocol}"
@@ -3444,6 +5047,7 @@ private class OkHttpNetTraceListener : EventListener() {
     }
 
     override fun responseBodyStart(call: Call) {
+        super.responseBodyStart(call)
         com.openminis.app.logging.AppLogger.info(
             tag,
             "[${callTag(call)}] +${ms()}ms responseBodyStart"
@@ -3451,6 +5055,7 @@ private class OkHttpNetTraceListener : EventListener() {
     }
 
     override fun responseBodyEnd(call: Call, byteCount: Long) {
+        super.responseBodyEnd(call, byteCount)
         com.openminis.app.logging.AppLogger.info(
             tag,
             "[${callTag(call)}] +${ms()}ms responseBodyEnd bytes=$byteCount"
@@ -3458,6 +5063,7 @@ private class OkHttpNetTraceListener : EventListener() {
     }
 
     override fun callEnd(call: Call) {
+        super.callEnd(call)
         com.openminis.app.logging.AppLogger.info(
             tag,
             "[${callTag(call)}] +${ms()}ms callEnd"
@@ -3465,6 +5071,7 @@ private class OkHttpNetTraceListener : EventListener() {
     }
 
     override fun callFailed(call: Call, ioe: IOException) {
+        super.callFailed(call, ioe)
         // The most diagnostic of all: pairs the failure with whatever
         // milestone WAS reached before it. Read alongside the listener's
         // earlier lines to localize the stall.
@@ -3475,6 +5082,7 @@ private class OkHttpNetTraceListener : EventListener() {
     }
 
     override fun canceled(call: Call) {
+        super.canceled(call)
         com.openminis.app.logging.AppLogger.info(
             tag,
             "[${callTag(call)}] +${ms()}ms canceled"

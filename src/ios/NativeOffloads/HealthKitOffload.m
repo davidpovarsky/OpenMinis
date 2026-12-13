@@ -15,6 +15,8 @@
 #include "kernel/native_offload.h"
 #include <unistd.h>
 #include <pthread.h>
+#include <dlfcn.h>
+#include <math.h>
 
 static NSString *const TOOL_NAME = @"apple-healthkit";
 static const NSUInteger DEFAULT_LIMIT = 100;
@@ -80,6 +82,11 @@ static NSString *const HELP_TEXT =
      "                a correlation; isolated systolic/diastolic writes via `log`\n"
      "                save successfully but never appear in the Blood Pressure card.\n"
      "  delete        Delete samples written by this app (by UUID or date range)\n"
+     "  audit-category-samples  READ ONLY. List category samples Minis wrote (last\n"
+     "                --days, default 180; --type <name> for one type) that may hold\n"
+     "                an old list-position value instead of the HealthKit value\n"
+     "                (builds before FIX-261030-13). Marks suspects with a reason;\n"
+     "                never changes data. Text by default, JSON with --compact/--json.\n"
      "\n"
      "COMMON OPTIONS:\n"
      "  --help, -h           Show this help message\n"
@@ -107,6 +114,24 @@ static NSString *const HELP_TEXT =
      "  --date <datetime>    Date for point-in-time samples (default: now)\n"
      "  --start <datetime>   Start time (for duration-based category types)\n"
      "  --end <datetime>     End time (for duration-based category types)\n"
+     "  --meta KEY=VALUE     Attach HealthKit metadata; repeat for more keys. KEY is\n"
+     "                       Apple's constant name (HKMetadataKeyBloodGlucoseMealTime)\n"
+     "                       or your own key (letters, digits, _ . -). VALUE: true /\n"
+     "                       false -> boolean, 42 or -1.5 -> number, anything else ->\n"
+     "                       text. JSON objects and arrays are rejected.\n"
+     "  --cycle-start true|false\n"
+     "                       menstrual-flow only: is this the first day of a period?\n"
+     "                       Same as --meta HKMetadataKeyMenstrualCycleStart=...; if\n"
+     "                       both are given they must agree.\n"
+     "  Unknown options are an error (they used to be ignored).\n"
+     "  REQUIRED METADATA (HealthKit refuses the sample without it):\n"
+     "    menstrual-flow    HKMetadataKeyMenstrualCycleStart (use --cycle-start)\n"
+     "    insulin-delivery  HKMetadataKeyInsulinDeliveryReason (1 = basal, 2 = bolus)\n"
+     "  OPTIONAL METADATA, for example:\n"
+     "    blood-glucose     HKMetadataKeyBloodGlucoseMealTime (1 = before a meal, 2 = after)\n"
+     "    sexual-activity   HKMetadataKeySexualActivityProtectionUsed=true|false\n"
+     "  The reply's \"metadata\" shows the keys as HealthKit stores them\n"
+     "  (HKMenstrualCycleStart for HKMetadataKeyMenstrualCycleStart).\n"
      "  NOTE: blood-pressure-systolic / blood-pressure-diastolic are rejected\n"
      "        here; use `log-blood-pressure` instead so the entry shows up in\n"
      "        the Health app.\n"
@@ -124,6 +149,16 @@ static NSString *const HELP_TEXT =
      "  --days <N>           Delete matching samples from the last N days\n"
      "  --start/--end        Explicit date range\n"
      "  Note: only samples written by this app can be deleted.\n"
+     "\n"
+     "PERMISSIONS:\n"
+     "  Each type needs its own permission: iPhone Settings > Health > Data Access &\n"
+     "  Devices > Minis (or Health app > profile > Apps > Minis), turn the type on.\n"
+     "  Writes without permission fail with authorization_denied. Reads without it\n"
+     "  return no samples rather than an error (HealthKit hides read permission).\n"
+     "  \"Protected health data is inaccessible\" (HKError code 6) means the Health\n"
+     "  database is locked: the iPhone was locked, including runs started in the\n"
+     "  background (Shortcuts). Unlock the iPhone and retry; if it persists, check\n"
+     "  the permission above.\n"
      "\n"
      "DISCOVERING TYPES (recommended for LLMs):\n"
      "  Run `apple-healthkit types` to list every supported quantity / category /\n"
@@ -210,6 +245,8 @@ static NSString *const HELP_TEXT =
      "  apple-healthkit log --type heart-rate --value 72\n"
      "  apple-healthkit log --type headache --value moderate\n"
      "  apple-healthkit log --type sleep --value deep --start 2024-01-01T23:00 --end 2024-01-02T07:00\n"
+     "  apple-healthkit log --type menstrual-flow --value medium --date 2026-10-28 --cycle-start true\n"
+     "  apple-healthkit log --type blood-glucose --value 105 --meta HKMetadataKeyBloodGlucoseMealTime=1\n"
      "  apple-healthkit delete --type folate --today\n"
      "  apple-healthkit delete --type water --days 1\n"
      "  apple-healthkit delete --type headache --id 12345678-1234-1234-1234-123456789abc\n";
@@ -262,23 +299,39 @@ static NSOperationQueue *authQueue(void) {
     return q;
 }
 
+// BEGIN HKTypeSanitizers
 // [T-ios-healthkit-share-types-auth-crash] Drop types that HealthKit never
 // permits as *share* (write) types, so they don't reach
 // requestAuthorizationToShareTypes: and trip
-// -_throwIfAuthorizationDisallowedForSharing: (which raises an uncaught ObjC
-// exception → SIGABRT on iOS 26.5). The structurally read-only classes are
-// HKCharacteristicType (biological sex, blood type, DOB, …) and
-// HKActivitySummaryType (the activity rings) — these can only ever be read.
-// Any further per-version restriction is still backstopped by the @try/@catch
-// around the request call. Returns nil if nothing remains shareable.
+// -_throwIfAuthorizationDisallowedForSharing: (which raises an ObjC
+// NSInvalidArgumentException synchronously, before any prompt). Structurally
+// never shareable, whatever the identifier:
+//   HKCharacteristicType   biological sex, blood type, date of birth, …
+//   HKActivitySummaryType  the activity rings
+//   HKCorrelationType      blood pressure, food — [GH#393] HealthKit only
+//                          accepts the constituent quantity types; the
+//                          correlation itself may never be requested
+//   HKClinicalType         health records (read-only by design)
+//   HKElectrocardiogramType ECG recordings (only Apple Watch writes them)
+// Per-identifier restrictions (e.g. Apple Exercise Time, only Apple devices
+// write it) are not listed here: they change between iOS releases, so they
+// are reported through the NoffHKAuthRejected path below instead of guessed.
+// Returns nil if nothing remains shareable.
+static BOOL hkTypeNeverShareable(HKObjectType *t) {
+    return [t isKindOfClass:[HKCharacteristicType class]]
+        || [t isKindOfClass:[HKActivitySummaryType class]]
+        || [t isKindOfClass:[HKCorrelationType class]]
+        || [t isKindOfClass:[HKClinicalType class]]
+        || [t isKindOfClass:[HKElectrocardiogramType class]];
+}
+
 static NSSet<HKSampleType *> *sanitizeShareTypes(NSSet<HKSampleType *> *shareTypes) {
     if (shareTypes.count == 0) return shareTypes;
     NSMutableSet<HKSampleType *> *filtered = [NSMutableSet setWithCapacity:shareTypes.count];
     for (HKSampleType *t in shareTypes) {
-        if ([t isKindOfClass:[HKCharacteristicType class]] ||
-            [t isKindOfClass:[HKActivitySummaryType class]]) {
-            NSLog(@"[healthkit/auth] dropping non-shareable (read-only) type from shareTypes: %@",
-                  t.identifier);
+        if (hkTypeNeverShareable(t)) {
+            NSLog(@"[healthkit/auth] dropping non-shareable type from shareTypes: %@ (%@)",
+                  t.identifier, NSStringFromClass([t class]));
             continue;
         }
         [filtered addObject:t];
@@ -286,17 +339,45 @@ static NSSet<HKSampleType *> *sanitizeShareTypes(NSSet<HKSampleType *> *shareTyp
     return filtered.count > 0 ? [filtered copy] : nil;
 }
 
-static BOOL requestHealthKitAccess(NSSet<HKObjectType *> *readTypes,
-                                    NSSet<HKSampleType *> *shareTypes,
-                                    NSString **outError) {
+// [GH#393] A correlation type is refused in the READ set too ("Authorization to
+// read the following types is disallowed"); reading a correlation is authorized
+// through its constituent quantity types, which callers must list themselves.
+static NSSet<HKObjectType *> *sanitizeReadTypes(NSSet<HKObjectType *> *readTypes) {
+    if (readTypes.count == 0) return readTypes;
+    NSMutableSet<HKObjectType *> *filtered = [NSMutableSet setWithCapacity:readTypes.count];
+    for (HKObjectType *t in readTypes) {
+        if ([t isKindOfClass:[HKCorrelationType class]]) {
+            NSLog(@"[healthkit/auth] dropping correlation type from readTypes: %@ — request its constituent types",
+                  t.identifier);
+            continue;
+        }
+        [filtered addObject:t];
+    }
+    return filtered.count > 0 ? [filtered copy] : nil;
+}
+// END HKTypeSanitizers
+
+/// Outcome of an authorization request. `Rejected` is NOT a permission answer:
+/// HealthKit refused the request itself (it raised while validating the type
+/// sets, before any prompt), so no Settings change can fix it.
+typedef NS_ENUM(NSInteger, NoffHKAuthResult) {
+    NoffHKAuthGranted = 0,
+    NoffHKAuthDenied,
+    NoffHKAuthRejected,
+};
+
+static NoffHKAuthResult requestHealthKitAccessResult(NSSet<HKObjectType *> *readTypes,
+                                                 NSSet<HKSampleType *> *shareTypes,
+                                                 NSString **outError) {
     if (![HKHealthStore isHealthDataAvailable]) {
         if (outError) *outError = @"HealthKit is not available on this device";
-        return NO;
+        return NoffHKAuthDenied;
     }
 
-    // Strip structurally read-only types before they can reach
-    // requestAuthorizationToShareTypes: and raise an uncaught exception.
+    // Strip types HealthKit refuses structurally before they can reach
+    // requestAuthorizationToShareTypes: and raise.
     shareTypes = sanitizeShareTypes(shareTypes);
+    readTypes = sanitizeReadTypes(readTypes);
 
     uint64_t tid = 0;
     pthread_threadid_np(NULL, &tid);
@@ -308,6 +389,7 @@ static BOOL requestHealthKitAccess(NSSet<HKObjectType *> *readTypes,
 
     __block BOOL granted = NO;
     __block NSError *authError = nil;
+    __block NSException *rejection = nil;
 
     // Create a blocking operation that runs on the serial auth queue.
     // The operation itself dispatches to main for the actual HK call,
@@ -347,15 +429,18 @@ static BOOL requestHealthKitAccess(NSSet<HKObjectType *> *readTypes,
                     dispatch_semaphore_signal(sem);
                 }];
             } @catch (NSException *ex) {
-                NSLog(@"[healthkit/auth] [tid=%llu] EXCEPTION from requestAuthorizationToShareTypes "
-                       "(likely a share type disallowed for writing on this iOS version): %@ — %@",
+                // [GH#393] This is HealthKit refusing the REQUEST (a type it never
+                // lets apps ask for), not the user denying access. It used to be
+                // dressed up as HKErrorAuthorizationDenied, so the caller printed
+                // authorization_denied + "enable it in Settings" — advice that can
+                // never work, which is how a correlation type in shareTypes went
+                // unnoticed. Keep the exception so the caller reports it as what
+                // it is.
+                NSLog(@"[healthkit/auth] [tid=%llu] REQUEST REJECTED by HealthKit validation "
+                       "(a type in the read/share sets can never be requested): %@ — %@",
                       tid, ex.name, ex.reason ?: @"(no reason)");
                 granted = NO;
-                authError = [NSError errorWithDomain:HKErrorDomain
-                                                code:HKErrorAuthorizationDenied
-                                            userInfo:@{NSLocalizedDescriptionKey:
-                    [NSString stringWithFormat:@"HealthKit rejected the authorization request: %@",
-                        ex.reason ?: ex.name]}];
+                rejection = ex;
                 dispatch_semaphore_signal(sem);
             }
         });
@@ -382,15 +467,49 @@ static BOOL requestHealthKitAccess(NSSet<HKObjectType *> *readTypes,
     // until all prior auth operations complete and this one finishes.
     [authQueue() addOperations:@[op] waitUntilFinished:YES];
 
-    NSLog(@"[healthkit/auth] [tid=%llu] auth queue returned (granted=%d)", tid, granted);
+    NSLog(@"[healthkit/auth] [tid=%llu] auth queue returned (granted=%d rejected=%d)",
+          tid, granted, rejection != nil);
 
+    if (rejection) {
+        if (outError) {
+            *outError = [NSString stringWithFormat:
+                @"HealthKit refused this request: %@. This is not a permission setting — "
+                 "HealthKit does not let apps request this access (for example, writing a type "
+                 "that only Apple devices record), so changing Settings will not help.",
+                rejection.reason ?: rejection.name];
+        }
+        return NoffHKAuthRejected;
+    }
     if (!granted && outError) {
         NSString *reason = authError.localizedDescription ?: @"HealthKit access not granted";
         *outError = [NSString stringWithFormat:
             @"%@. To grant access, open Settings > Health > Data Access & Devices > Minis "
              "and enable the required categories.", reason];
     }
-    return granted;
+    return granted ? NoffHKAuthGranted : NoffHKAuthDenied;
+}
+
+/// Boolean form for the retry paths, which re-request types that were already
+/// accepted once (so a rejection cannot newly appear there).
+static BOOL requestHealthKitAccess(NSSet<HKObjectType *> *readTypes,
+                                    NSSet<HKSampleType *> *shareTypes,
+                                    NSString **outError) {
+    return requestHealthKitAccessResult(readTypes, shareTypes, outError) == NoffHKAuthGranted;
+}
+
+/// Emit the JSON error for a failed authorization and return the exit code:
+/// a real denial stays authorization_denied; a request HealthKit refused
+/// outright is invalid_args, with HealthKit's own reason.
+static int hkEmitAuthFailure(int stdout_fd, NSString *command, NoffHKAuthResult result,
+                             NSString *authErr, BOOL compact, BOOL quiet) {
+    if (result == NoffHKAuthRejected) {
+        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, command,
+                       NOFF_ERR_INVALID_ARGS, authErr), compact, quiet);
+        return NOFF_EXIT_INVALID_ARGS;
+    }
+    noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, command,
+                   NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
+    return NOFF_EXIT_AUTH_DENIED;
 }
 
 // Detect HealthKit authorization errors returned by saveObject. HealthKit
@@ -409,7 +528,7 @@ static BOOL isHealthKitAuthError(NSError *err) {
 // old instance), re-run requestAuthorization, and try saving again. This
 // matches what users expect after toggling a permission on in Settings.
 static BOOL saveWithAuthRetry(HKObject *sample,
-                               HKSampleType *type,
+                               NSSet<HKSampleType *> *shareTypes,
                                NSError **outError) {
     __block BOOL success = NO;
     __block NSError *saveErr = nil;
@@ -431,8 +550,7 @@ static BOOL saveWithAuthRetry(HKObject *sample,
     NSLog(@"[healthkit/auth] save failed with auth error — rebuilding HKHealthStore and retrying");
     resetHealthStore();
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:type],
-                                 [NSSet setWithObject:type], &authErr)) {
+    if (!requestHealthKitAccess(shareTypes, shareTypes, &authErr)) {
         if (outError) {
             *outError = [NSError errorWithDomain:HKErrorDomain
                                             code:HKErrorAuthorizationDenied
@@ -481,6 +599,9 @@ static BOOL saveWithAuthRetry(HKObject *sample,
 static NSString *const kHKOffloadErrorDomain = @"MinisHealthKitOffload";
 typedef NS_ENUM(NSInteger, HKOffloadErrorCode) {
     HKOffloadErrorQueryTimeout = 1,
+    // The query itself was not acceptable (bad date range, or HealthKit
+    // raised on it). Not a timeout: retrying the same command cannot help.
+    HKOffloadErrorInvalidQuery = 2,
 };
 
 static NSError *hkTimeoutError(NSString *what) {
@@ -613,6 +734,24 @@ static NSArray<HKStatistics *> *statisticsCollectionWithError(HKQuantityType *qu
                                                                NSError **outError) {
     __block NSArray<HKStatistics *> *dailyStats = nil;
     __block NSError *queryErr = nil;
+
+    // [T-ios-healthkit-stats-range-crash] HealthKit raises an NSException for
+    // a range it rejects, and it did so on its own queue inside the results
+    // handler below - nothing could catch it and the app went down (crash
+    // report 2026-10-13: enumerateStatisticsFromDate:toDate: under
+    // __statisticsCollectionWithError_block_invoke). The dates come from the
+    // command line (--start / --end / --days), so an inverted or missing
+    // range is ordinary bad input: answer it as an error.
+    if (!start || !end || !anchorDate || !interval || [start compare:end] == NSOrderedDescending) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:kHKOffloadErrorDomain
+                                            code:HKOffloadErrorInvalidQuery
+                                        userInfo:@{NSLocalizedDescriptionKey:
+                @"Invalid date range: the start date must not be after the end date."}];
+        }
+        return nil;
+    }
+
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
     HKStatisticsCollectionQuery *query = [[HKStatisticsCollectionQuery alloc]
@@ -642,11 +781,21 @@ static NSArray<HKStatistics *> *statisticsCollectionWithError(HKQuantityType *qu
             return;
         }
         NSMutableArray *stats = [NSMutableArray array];
-        [result enumerateStatisticsFromDate:start toDate:end
-            withBlock:^(HKStatistics *s, BOOL *stop) {
-                [stats addObject:s];
-            }];
-        dailyStats = stats;
+        // Whatever else HealthKit objects to: an error for this command, not
+        // an uncaught exception on HealthKit's queue.
+        @try {
+            [result enumerateStatisticsFromDate:start toDate:end
+                withBlock:^(HKStatistics *s, BOOL *stop) {
+                    if (s) [stats addObject:s];
+                }];
+            dailyStats = stats;
+        } @catch (NSException *ex) {
+            NSLog(@"HealthKitOffload: enumerateStatistics raised %@: %@", ex.name, ex.reason);
+            queryErr = [NSError errorWithDomain:kHKOffloadErrorDomain
+                                           code:HKOffloadErrorInvalidQuery
+                                       userInfo:@{NSLocalizedDescriptionKey:
+                [NSString stringWithFormat:@"HealthKit rejected the query: %@", ex.reason ?: ex.name]}];
+        }
         dispatch_semaphore_signal(sem);
     };
 
@@ -825,10 +974,9 @@ static NSString *workoutActivityTypeName(HKWorkoutActivityType type) {
 static int cmd_steps(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     HKQuantityType *stepType = [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierStepCount];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:stepType], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"steps",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:stepType], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"steps", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -884,10 +1032,9 @@ static int cmd_steps(int argc, char **argv, int stdout_fd, BOOL compact, BOOL qu
 static int cmd_heart_rate(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     HKQuantityType *hrType = [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierHeartRate];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:hrType], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"heart-rate",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:hrType], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"heart-rate", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -941,10 +1088,9 @@ static int cmd_heart_rate(int argc, char **argv, int stdout_fd, BOOL compact, BO
 static int cmd_sleep(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     HKCategoryType *sleepType = [HKCategoryType categoryTypeForIdentifier:HKCategoryTypeIdentifierSleepAnalysis];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:sleepType], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"sleep",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:sleepType], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"sleep", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -1014,10 +1160,9 @@ static int cmd_sleep(int argc, char **argv, int stdout_fd, BOOL compact, BOOL qu
 static int cmd_workouts(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     HKWorkoutType *workoutType = [HKWorkoutType workoutType];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:workoutType], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"workouts",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:workoutType], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"workouts", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -1174,10 +1319,9 @@ static int cmd_cadence(int argc, char **argv, int stdout_fd, BOOL compact, BOOL 
 
     NSSet *readTypes = [NSSet setWithObjects:cadenceType, strideLenType, runCadenceType, stepCountType, nil];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess(readTypes, nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"cadence",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult(readTypes, nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"cadence", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -1252,10 +1396,9 @@ static int cmd_cadence(int argc, char **argv, int stdout_fd, BOOL compact, BOOL 
 static int cmd_elevation(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     HKQuantityType *flightsType = [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierFlightsClimbed];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:flightsType], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"elevation",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:flightsType], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"elevation", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -1316,10 +1459,9 @@ static int cmd_elevation(int argc, char **argv, int stdout_fd, BOOL compact, BOO
 static int cmd_weight(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     HKQuantityType *weightType = [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierBodyMass];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:weightType], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"weight",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:weightType], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"weight", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -1377,10 +1519,9 @@ static int cmd_weight(int argc, char **argv, int stdout_fd, BOOL compact, BOOL q
 static int cmd_blood_oxygen(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     HKQuantityType *spo2Type = [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierOxygenSaturation];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:spo2Type], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"blood-oxygen",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:spo2Type], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"blood-oxygen", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -1433,10 +1574,9 @@ static int cmd_blood_oxygen(int argc, char **argv, int stdout_fd, BOOL compact, 
 static int cmd_blood_glucose(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     HKQuantityType *bgType = [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierBloodGlucose];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:bgType], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"blood-glucose",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:bgType], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"blood-glucose", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -1504,10 +1644,9 @@ static int cmd_blood_glucose(int argc, char **argv, int stdout_fd, BOOL compact,
 static int cmd_hrv(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     HKQuantityType *hrvType = [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierHeartRateVariabilitySDNN];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:hrvType], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"hrv",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:hrvType], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"hrv", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -1560,10 +1699,9 @@ static int cmd_hrv(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quie
 static int cmd_resting_heart_rate(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     HKQuantityType *rhrType = [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierRestingHeartRate];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:rhrType], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"resting-heart-rate",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:rhrType], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"resting-heart-rate", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -1617,10 +1755,9 @@ static int cmd_resting_heart_rate(int argc, char **argv, int stdout_fd, BOOL com
 static int cmd_vo2_max(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     HKQuantityType *vo2Type = [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierVO2Max];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:vo2Type], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"vo2-max",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:vo2Type], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"vo2-max", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -1691,10 +1828,9 @@ static int cmd_nutrition(int argc, char **argv, int stdout_fd, int stderr_fd, BO
 
     HKQuantityType *qType = [HKQuantityType quantityTypeForIdentifier:typeId];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:qType], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"nutrition",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:qType], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"nutrition", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -1757,10 +1893,9 @@ static int cmd_nutrition(int argc, char **argv, int stdout_fd, int stderr_fd, BO
 static int cmd_summary(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     HKActivitySummaryType *summaryType = [HKActivitySummaryType activitySummaryType];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:summaryType], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"summary",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:summaryType], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"summary", auth, authErr, compact, quiet);
     }
 
     // Default to 7 days for summary
@@ -1933,8 +2068,8 @@ static int cmd_types(int argc, char **argv, int stdout_fd, BOOL compact, BOOL qu
         ],
         @"usage": @{
             @"read_quantity": @"apple-healthkit log <quantity-name> ... or use a dedicated read subcommand. List names: see quantity_types[*].name.",
-            @"write_quantity": @"apple-healthkit log --type <quantity-name> --value <number>",
-            @"write_category": @"apple-healthkit log --type <category-name> --value <enum-or-severity> [--date|--start/--end]",
+            @"write_quantity": @"apple-healthkit log --type <quantity-name> --value <number> [--meta KEY=VALUE]",
+            @"write_category": @"apple-healthkit log --type <category-name> --value <enum-or-severity> [--date|--start/--end] [--meta KEY=VALUE] (menstrual-flow also needs --cycle-start true|false)",
             @"hint": @"Pick the type whose 'desc' best matches the user's request.",
         },
     };
@@ -2553,38 +2688,21 @@ static NSArray<NSString *> *allCategoryTypeNames(void) {
     return names;
 }
 
-// Resolve category value string to integer
-static BOOL resolveCategoryValue(NSDictionary *info, NSString *valueStr, NSInteger *outValue, NSString **outError) {
-    NSArray *validValues = info[@"values"];
-
-    // If no valid values defined, accept raw integer (e.g. mindful-session uses 0)
-    if (!validValues) {
-        *outValue = [valueStr integerValue];
-        return YES;
-    }
-
-    // Try exact string match first
-    NSString *lower = [valueStr lowercaseString];
-    for (NSUInteger i = 0; i < validValues.count; i++) {
-        if ([[validValues[i] lowercaseString] isEqualToString:lower]) {
-            *outValue = (NSInteger)i;
-            return YES;
-        }
-    }
-
-    // Try integer value
-    NSInteger intVal = [valueStr integerValue];
-    if ([valueStr length] > 0 && (intVal > 0 || [valueStr isEqualToString:@"0"])) {
-        if (intVal >= 0 && intVal < (NSInteger)validValues.count) {
-            *outValue = intVal;
-            return YES;
-        }
-    }
-
-    // Map special sleep values to HK enum values
-    NSString *catId = info[@"id"];
+// BEGIN HKCategoryValues
+// Resolve a `log --value` for a category type to the HealthKit enum value.
+//
+// `values` in the type table is the user-facing vocabulary; its ORDER is what
+// `types` prints and what a numeric --value indexes (help: "severity 0-3"). It
+// is NOT the HealthKit raw value: HKCategoryValueSeverityMild is 2, menstrual
+// "medium" is 3, presence "present" is 0, stand hour "stood" is 0, sleep "rem"
+// is 5. This used to return the array index, with the per-type enum maps below
+// it unreachable for every listed name, so every enum category since 2026-03
+// was saved shifted or inverted (FIX-261030-13): "moderate" headache as mild,
+// menstrual "medium" as light, sleep "deep" as REM, "present" as not present.
+// Now a name - or a numeric index into `values` - goes through the type's map.
+static NSDictionary<NSString *, NSNumber *> *categoryValueMap(NSString *catId, NSArray<NSString *> *validValues) {
     if ([catId isEqualToString:HKCategoryTypeIdentifierSleepAnalysis]) {
-        NSDictionary *sleepMap = @{
+        return @{
             @"inbed": @(HKCategoryValueSleepAnalysisInBed),
             @"asleep": @(HKCategoryValueSleepAnalysisAsleepUnspecified),
             @"awake": @(HKCategoryValueSleepAnalysisAwake),
@@ -2592,62 +2710,34 @@ static BOOL resolveCategoryValue(NSDictionary *info, NSString *valueStr, NSInteg
             @"core": @(HKCategoryValueSleepAnalysisAsleepCore),
             @"deep": @(HKCategoryValueSleepAnalysisAsleepDeep),
         };
-        NSNumber *mapped = sleepMap[lower];
-        if (mapped) {
-            *outValue = [mapped integerValue];
-            return YES;
-        }
     }
-
-    // Map menstrual flow values
     if ([catId isEqualToString:HKCategoryTypeIdentifierMenstrualFlow]) {
-        NSDictionary *flowMap = @{
+        return @{
             @"unspecified": @(HKCategoryValueMenstrualFlowUnspecified),
             @"light": @(HKCategoryValueMenstrualFlowLight),
             @"medium": @(HKCategoryValueMenstrualFlowMedium),
             @"heavy": @(HKCategoryValueMenstrualFlowHeavy),
         };
-        NSNumber *mapped = flowMap[lower];
-        if (mapped) {
-            *outValue = [mapped integerValue];
-            return YES;
-        }
     }
-
-    // Map ovulation test values
     if ([catId isEqualToString:HKCategoryTypeIdentifierOvulationTestResult]) {
-        NSDictionary *ovMap = @{
+        return @{
             @"negative": @(HKCategoryValueOvulationTestResultNegative),
             @"luteinizing-hormone-surge": @(HKCategoryValueOvulationTestResultLuteinizingHormoneSurge),
             @"indeterminate": @(HKCategoryValueOvulationTestResultIndeterminate),
             @"estrogen-surge": @(HKCategoryValueOvulationTestResultEstrogenSurge),
         };
-        NSNumber *mapped = ovMap[lower];
-        if (mapped) {
-            *outValue = [mapped integerValue];
-            return YES;
-        }
     }
-
-    // Map cervical mucus values
     if ([catId isEqualToString:HKCategoryTypeIdentifierCervicalMucusQuality]) {
-        NSDictionary *cmMap = @{
+        return @{
             @"dry": @(HKCategoryValueCervicalMucusQualityDry),
             @"sticky": @(HKCategoryValueCervicalMucusQualitySticky),
             @"creamy": @(HKCategoryValueCervicalMucusQualityCreamy),
             @"watery": @(HKCategoryValueCervicalMucusQualityWatery),
             @"egg-white": @(HKCategoryValueCervicalMucusQualityEggWhite),
         };
-        NSNumber *mapped = cmMap[lower];
-        if (mapped) {
-            *outValue = [mapped integerValue];
-            return YES;
-        }
     }
-
-    // Map contraceptive values
     if ([catId isEqualToString:HKCategoryTypeIdentifierContraceptive]) {
-        NSDictionary *cMap = @{
+        return @{
             @"unspecified": @(HKCategoryValueContraceptiveUnspecified),
             @"implant": @(HKCategoryValueContraceptiveImplant),
             @"injection": @(HKCategoryValueContraceptiveInjection),
@@ -2656,99 +2746,217 @@ static BOOL resolveCategoryValue(NSDictionary *info, NSString *valueStr, NSInteg
             @"oral": @(HKCategoryValueContraceptiveOral),
             @"patch": @(HKCategoryValueContraceptivePatch),
         };
-        NSNumber *mapped = cMap[lower];
-        if (mapped) {
-            *outValue = [mapped integerValue];
-            return YES;
-        }
     }
-
-    // Map pregnancy test values
     if ([catId isEqualToString:HKCategoryTypeIdentifierPregnancyTestResult]) {
-        NSDictionary *pMap = @{
+        return @{
             @"negative": @(HKCategoryValuePregnancyTestResultNegative),
             @"positive": @(HKCategoryValuePregnancyTestResultPositive),
             @"indeterminate": @(HKCategoryValuePregnancyTestResultIndeterminate),
         };
-        NSNumber *mapped = pMap[lower];
-        if (mapped) {
-            *outValue = [mapped integerValue];
-            return YES;
-        }
     }
-
-    // Progesterone test shares the same enum shape as pregnancy test.
     if ([catId isEqualToString:HKCategoryTypeIdentifierProgesteroneTestResult]) {
-        NSDictionary *prMap = @{
+        return @{
             @"negative": @(HKCategoryValueProgesteroneTestResultNegative),
             @"positive": @(HKCategoryValueProgesteroneTestResultPositive),
             @"indeterminate": @(HKCategoryValueProgesteroneTestResultIndeterminate),
         };
-        NSNumber *mapped = prMap[lower];
-        if (mapped) {
-            *outValue = [mapped integerValue];
-            return YES;
-        }
     }
-
-    // Apple Stand Hour: idle (0) | stood (1)
     if ([catId isEqualToString:HKCategoryTypeIdentifierAppleStandHour]) {
-        NSDictionary *shMap = @{
-            @"idle":  @(HKCategoryValueAppleStandHourIdle),
+        return @{
+            @"idle": @(HKCategoryValueAppleStandHourIdle),
             @"stood": @(HKCategoryValueAppleStandHourStood),
         };
-        NSNumber *mapped = shMap[lower];
-        if (mapped) {
-            *outValue = [mapped integerValue];
-            return YES;
-        }
     }
-
-    // Walking Steadiness event severity tier.
     if ([catId isEqualToString:HKCategoryTypeIdentifierAppleWalkingSteadinessEvent]) {
         if (@available(iOS 15.0, *)) {
-            NSDictionary *wsMap = @{
-                @"initial-low":      @(HKCategoryValueAppleWalkingSteadinessEventInitialLow),
+            return @{
+                @"initial-low": @(HKCategoryValueAppleWalkingSteadinessEventInitialLow),
                 @"initial-very-low": @(HKCategoryValueAppleWalkingSteadinessEventInitialVeryLow),
-                @"repeat-low":       @(HKCategoryValueAppleWalkingSteadinessEventRepeatLow),
-                @"repeat-very-low":  @(HKCategoryValueAppleWalkingSteadinessEventRepeatVeryLow),
+                @"repeat-low": @(HKCategoryValueAppleWalkingSteadinessEventRepeatLow),
+                @"repeat-very-low": @(HKCategoryValueAppleWalkingSteadinessEventRepeatVeryLow),
             };
-            NSNumber *mapped = wsMap[lower];
-            if (mapped) {
-                *outValue = [mapped integerValue];
-                return YES;
-            }
+        }
+        return nil;
+    }
+    // Symptoms share one vocabulary (HKCategoryValueSeverity); the presence
+    // categories (intermenstrual bleeding, pregnancy, lactation, ...) share
+    // another (HKCategoryValuePresence, where present is 0).
+    if ([validValues isEqualToArray:@[@"not-present", @"mild", @"moderate", @"severe"]]) {
+        return @{
+            @"not-present": @(HKCategoryValueSeverityNotPresent),
+            @"mild": @(HKCategoryValueSeverityMild),
+            @"moderate": @(HKCategoryValueSeverityModerate),
+            @"severe": @(HKCategoryValueSeveritySevere),
+        };
+    }
+    if ([validValues isEqualToArray:@[@"not-present", @"present"]]) {
+        return @{
+            @"not-present": @(HKCategoryValuePresenceNotPresent),
+            @"present": @(HKCategoryValuePresencePresent),
+        };
+    }
+    return nil;
+}
+
+static BOOL resolveCategoryValue(NSDictionary *info, NSString *valueStr, NSInteger *outValue, NSString **outError) {
+    NSArray<NSString *> *validValues = info[@"values"];
+
+    // If no valid values defined, accept raw integer (e.g. mindful-session uses 0)
+    if (!validValues) {
+        *outValue = [valueStr integerValue];
+        return YES;
+    }
+
+    // A listed name, case-insensitively; otherwise a numeric index into the list.
+    NSString *lower = [valueStr lowercaseString];
+    NSInteger index = NSNotFound;
+    for (NSUInteger i = 0; i < validValues.count; i++) {
+        if ([[validValues[i] lowercaseString] isEqualToString:lower]) {
+            index = (NSInteger)i;
+            break;
         }
     }
-
-    // Symptom severity (generic for all symptom types)
-    NSDictionary *symptomMap = @{
-        @"not-present": @(HKCategoryValueSeverityUnspecified),
-        @"mild": @(HKCategoryValueSeverityMild),
-        @"moderate": @(HKCategoryValueSeverityModerate),
-        @"severe": @(HKCategoryValueSeveritySevere),
-    };
-    NSNumber *mapped = symptomMap[lower];
-    if (mapped) {
-        *outValue = [mapped integerValue];
-        return YES;
+    if (index == NSNotFound) {
+        NSString *trimmed = [valueStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+        if (trimmed.length > 0 && trimmed.length < 4
+            && [trimmed rangeOfCharacterFromSet:nonDigits].location == NSNotFound
+            && trimmed.integerValue < (NSInteger)validValues.count) {
+            index = trimmed.integerValue;
+        }
+    }
+    if (index == NSNotFound) {
+        *outError = [NSString stringWithFormat:@"Invalid --value '%@'. Valid values: %@",
+                     valueStr, [validValues componentsJoinedByString:@", "]];
+        return NO;
     }
 
-    // Presence values
-    NSDictionary *presenceMap = @{
-        @"not-present": @(HKCategoryValueNotApplicable),
-        @"present": @(HKCategoryValueNotApplicable),  // presence categories use 0 for present
-    };
-    mapped = presenceMap[lower];
-    if (mapped) {
-        *outValue = [mapped integerValue];
-        return YES;
+    NSNumber *raw = categoryValueMap(info[@"id"], validValues)[[validValues[index] lowercaseString]];
+    if (!raw) {
+        *outError = [NSString stringWithFormat:@"--value '%@' has no HealthKit value on this iOS version.", valueStr];
+        return NO;
     }
-
-    *outError = [NSString stringWithFormat:@"Invalid --value '%@'. Valid values: %@",
-                 valueStr, [validValues componentsJoinedByString:@", "]];
-    return NO;
+    *outValue = raw.integerValue;
+    return YES;
 }
+// END HKCategoryValues
+
+// BEGIN HKCategoryAudit
+// [FEAT-261030-06] `audit-category-samples`: which category samples Minis
+// wrote may carry the list-position value of FIX-261030-13. Until that fix
+// `log` stored a named value as its POSITION in the type's `values` list
+// (index 0, 1, 2...), not the HealthKit enum. So a stored value N, if an older
+// build wrote it, meant `values[N]`; today Health shows it as the name whose
+// enum value is N. When those differ the sample is a suspect - never a
+// certainty: the current build writes the same N for that name correctly.
+static NSString *const kHKCategoryIndexBugSince = @"2026-03-04";  // c268f7daf, the HealthKit expansion
+
+// The `values` name whose HealthKit value is `stored`, or nil.
+static NSString *_Nullable hk_category_name_for_value(NSDictionary<NSString *, NSNumber *> *map,
+                                                      NSArray<NSString *> *validValues, NSInteger stored) {
+    for (NSString *name in validValues) {
+        NSNumber *raw = map[name.lowercaseString];
+        if (raw && raw.integerValue == stored) return name;
+    }
+    return nil;
+}
+
+// The verdict for one stored value: verdict (suspect / consistent /
+// cannot_verify), shows_as (what Health shows now), legacy_meaning (what an
+// older build meant by it), reason, and for a suspect a suggestion. `typeLabel`
+// is the CLI type name, used in the text. `beforeWindow`: the sample is older
+// than kHKCategoryIndexBugSince.
+static NSDictionary *hk_category_audit_verdict(NSString *catId, NSString *typeLabel,
+                                               NSArray<NSString *> *_Nullable validValues,
+                                               NSInteger stored, BOOL beforeWindow) {
+    NSMutableDictionary *r = [@{@"value": @(stored), @"shows_as": [NSNull null],
+                                @"legacy_meaning": [NSNull null], @"suggestion": [NSNull null]} mutableCopy];
+    void (^verdict)(NSString *, NSString *) = ^(NSString *v, NSString *why) { r[@"verdict"] = v; r[@"reason"] = why; };
+    if (validValues.count == 0) {
+        verdict(@"cannot_verify", @"This type takes a raw number, not a named value; there was no list to shift.");
+        return r;
+    }
+    NSDictionary<NSString *, NSNumber *> *map = categoryValueMap(catId, validValues);
+    if (!map) {
+        verdict(@"cannot_verify", @"No HealthKit value table for this type on this iOS version.");
+        return r;
+    }
+    NSString *shows = hk_category_name_for_value(map, validValues, stored);
+    NSString *legacy = (stored >= 0 && stored < (NSInteger)validValues.count) ? validValues[(NSUInteger)stored] : nil;
+    if (shows) r[@"shows_as"] = shows;
+    if (legacy) r[@"legacy_meaning"] = legacy;
+    if (beforeWindow) {
+        verdict(@"cannot_verify", [NSString stringWithFormat:
+            @"Written before %@, when this write path was added; older code is not audited.", kHKCategoryIndexBugSince]);
+        return r;
+    }
+    if (!shows && !legacy) {
+        verdict(@"cannot_verify", [NSString stringWithFormat:
+            @"Value %ld is neither a %@ value nor a position in its list (%lu names).",
+            (long)stored, typeLabel, (unsigned long)validValues.count]);
+        return r;
+    }
+    if (!shows) {
+        verdict(@"suspect", [NSString stringWithFormat:
+            @"Value %ld is not a valid %@ value. Older builds stored list position %ld for '%@', which gives exactly this.",
+            (long)stored, typeLabel, (long)stored, legacy]);
+    } else if (!legacy) {
+        verdict(@"consistent", [NSString stringWithFormat:
+            @"Older builds could not store %ld (the list has %lu names); it is what '%@' is written as now.",
+            (long)stored, (unsigned long)validValues.count, shows]);
+        return r;
+    } else if ([shows isEqualToString:legacy]) {
+        verdict(@"consistent", [NSString stringWithFormat:
+            @"Older and current builds write '%@' the same way (%ld).", shows, (long)stored]);
+        return r;
+    } else {
+        verdict(@"suspect", [NSString stringWithFormat:
+            @"Health shows %ld as '%@'. Builds before FIX-261030-13 stored list position %ld for '%@', "
+            @"so if an older build wrote it, it was probably meant as '%@'. A current build writing '%@' gives the same %ld, "
+            @"so this is only a suspect.",
+            (long)stored, shows, (long)stored, legacy, legacy, shows, (long)stored]);
+    }
+    r[@"suggestion"] = [NSString stringWithFormat:
+        @"If you logged '%@': in the Health app open Browse, find %@, tap Show All Data, check this entry, "
+        @"delete it there and log it again with the current Minis.", legacy, typeLabel];
+    return r;
+}
+// The human-readable report of `audit-category-samples` (its default output;
+// --compact / --json / -q give the JSON). `data` is the command's data dict.
+static NSString *hk_category_audit_render_text(NSDictionary *data) {
+    NSDictionary *sum = data[@"summary"];
+    NSMutableString *t = [NSMutableString string];
+    [t appendFormat:@"apple-healthkit audit-category-samples - last %@ days, category samples written by Minis (read only)\n",
+     data[@"days"]];
+    [t appendFormat:@"Checked %lu types: %@ samples - %@ suspect, %@ consistent, %@ cannot verify\n",
+     (unsigned long)[data[@"types_checked"] count], sum[@"total"], sum[@"suspect"], sum[@"consistent"], sum[@"cannot_verify"]];
+    NSArray *samples = data[@"samples"];
+    for (NSString *verdict in @[@"suspect", @"cannot_verify", @"consistent"]) {
+        NSArray *group = [samples filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"verdict == %@", verdict]];
+        if (group.count == 0) continue;
+        NSString *title = [verdict isEqualToString:@"suspect"] ? @"SUSPECT (may hold the old list-position value)"
+                        : [verdict isEqualToString:@"consistent"] ? @"CONSISTENT" : @"CANNOT VERIFY";
+        [t appendFormat:@"\n%@\n", title];
+        for (NSDictionary *x in group) {
+            id shows = x[@"shows_as"], legacy = x[@"legacy_meaning"];
+            NSString *showsText = shows != [NSNull null] ? shows : @"?";
+            NSMutableString *line = [NSMutableString stringWithFormat:@"  %@  %-24@ value %@ = %@",
+                                     [x[@"start"] substringToIndex:MIN((NSUInteger)16, [x[@"start"] length])],
+                                     x[@"type"], x[@"value"], showsText];
+            if ([verdict isEqualToString:@"suspect"] && legacy != [NSNull null])
+                [line appendFormat:@"   older builds meant: %@", legacy];
+            [t appendFormat:@"%@\n    %@\n", line, x[@"reason"]];
+        }
+    }
+    if ([sum[@"suspect"] integerValue] > 0) {
+        [t appendString:@"\nTo check or fix a suspect: Health app > Browse > the type > Show All Data. "
+                        @"Compare the entry with what you logged; if it is wrong, delete it there and log it again "
+                        @"with the current Minis.\n"];
+    }
+    [t appendString:@"Nothing was changed: this command only reads.\n"];
+    return t;
+}
+// END HKCategoryAudit
 
 // Find closest match for typo correction
 static NSString *findClosestMatch(NSString *input, NSArray<NSString *> *candidates) {
@@ -2805,14 +3013,17 @@ static int cmd_log_blood_pressure(int argc, char **argv, int stdout_fd, BOOL com
     HKQuantityType *diaType = [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierBloodPressureDiastolic];
     HKCorrelationType *bpType = [HKCorrelationType correlationTypeForIdentifier:HKCorrelationTypeIdentifierBloodPressure];
 
-    // Request authorization for all three types in one prompt. Correlation
-    // share-auth piggybacks on the constituent quantity types.
-    NSSet *writeTypes = [NSSet setWithObjects:sysType, diaType, bpType, nil];
+    // [GH#393] Authorize the two constituent quantity types only. HealthKit
+    // refuses a correlation type in either set — passing bpType here raised
+    // NSInvalidArgumentException on every call, which surfaced as
+    // authorization_denied no matter what the user allowed in Settings. Write
+    // access to both halves is what saving the correlation needs; bpType is
+    // only the container the samples are saved in.
+    NSSet *writeTypes = [NSSet setWithObjects:sysType, diaType, nil];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess(writeTypes, writeTypes, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"log-blood-pressure",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult(writeTypes, writeTypes, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"log-blood-pressure", auth, authErr, compact, quiet);
     }
 
     NSString *dateStr = noff_find_arg(argc, argv, "--date");
@@ -2847,11 +3058,10 @@ static int cmd_log_blood_pressure(int argc, char **argv, int stdout_fd, BOOL com
     }
 
     // Save the correlation; HealthKit persists the contained quantity samples
-    // as part of the atomic write. saveWithAuthRetry's second arg is only used
-    // to re-request authorization on -25300; passing sysType is sufficient
-    // because the retry path requests both constituent types via the set.
+    // as part of the atomic write. The retry path re-requests BOTH halves: the
+    // save needs write access to each.
     NSError *saveErr = nil;
-    if (!saveWithAuthRetry(bpCorrelation, sysType, &saveErr)) {
+    if (!saveWithAuthRetry(bpCorrelation, writeTypes, &saveErr)) {
         BOOL authDenied = isHealthKitAuthError(saveErr);
         NSString *msg = saveErr.localizedDescription ?: @"Failed to save blood-pressure correlation";
         if (authDenied) {
@@ -2879,9 +3089,260 @@ static int cmd_log_blood_pressure(int argc, char **argv, int stdout_fd, BOOL com
 
 #pragma mark - log
 
+// The exception HealthKit raises for a sample it will not build, with a pointer
+// to --meta when the complaint is about metadata (a required key we do not
+// pre-check, or a value of the wrong type for a known key).
+static NSString *hkInvalidSampleMessage(NSString *kind, NSException *ex) {
+    NSString *reason = ex.reason ?: ex.name;
+    NSString *msg = [NSString stringWithFormat:@"Invalid %@ sample: %@", kind, reason];
+    if ([reason rangeOfString:@"metadata" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        msg = [msg stringByAppendingString:
+            @" Pass metadata with --meta KEY=VALUE (repeatable); see 'apple-healthkit log --help'."];
+    }
+    return msg;
+}
+
+// Metadata as written to the sample, for the JSON reply. Keys are HealthKit's
+// stored names (HKMenstrualCycleStart for HKMetadataKeyMenstrualCycleStart).
+static NSDictionary *hkMetadataJSON(NSDictionary<NSString *, id> *metadata) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    [metadata enumerateKeysAndObjectsUsingBlock:^(NSString *key, id value, BOOL *stop) {
+        if ([value isKindOfClass:[NSString class]] || [value isKindOfClass:[NSNumber class]]) out[key] = value;
+        else if ([value isKindOfClass:[NSDate class]]) out[key] = noff_format_date(value);
+        else out[key] = [value description];
+    }];
+    return out;
+}
+
+// BEGIN HKLogArgs
+// Argument parsing for `apple-healthkit log`. Foundation + dlsym only, so the
+// standalone test (MinisTests/Standalone/HealthKitLogArgsTests.swift) compiles
+// this exact block.
+//
+// FIX-261030-13: HealthKit requires metadata on some samples (menstrual flow
+// needs HKMetadataKeyMenstrualCycleStart, insulin delivery needs
+// HKMetadataKeyInsulinDeliveryReason) and the CLI had no way to pass any, so
+// those types could not be logged at all. Worse, unrecognised options were
+// silently dropped, so every guess (--metadata, --cycle-start, ...) failed with
+// the same HealthKit error and looked like a usage mistake. `log` now takes
+// --meta KEY=VALUE and --cycle-start, and rejects anything it does not know.
+
+static NSString *const kHKLogCycleStartKey = @"HKMetadataKeyMenstrualCycleStart";
+
+// Options that take a value. The first occurrence wins (as noff_find_arg did),
+// except --meta, which may repeat.
+static NSArray<NSString *> *hk_log_value_options(void) {
+    return @[@"--type", @"--value", @"--date", @"--start", @"--end", @"--meta", @"--cycle-start"];
+}
+
+static NSArray<NSString *> *hk_log_flag_options(void) {
+    return @[@"--compact", @"-q", @"--quiet", @"--help", @"-h"];
+}
+
+static NSString *hk_log_accepted_options_text(void) {
+    return @"log accepts --type, --value, --date, --start, --end, --meta KEY=VALUE (repeatable), "
+            "--cycle-start true|false, --compact, -q";
+}
+
+// Apple documents metadata keys by their constant names, but HealthKit stores
+// them under different strings (HKMetadataKeyMenstrualCycleStart is
+// "HKMenstrualCycleStart"). Resolve a constant name through the symbol
+// HealthKit exports; nil when HealthKit has no such constant (a typo, or a key
+// newer than this iOS). Other keys are custom keys and pass through.
+static NSString *_Nullable hk_resolve_metadata_key(NSString *key) {
+    if (![key hasPrefix:@"HKMetadataKey"]) return key;
+    NSString *__unsafe_unretained const *symbol =
+        (NSString *__unsafe_unretained const *)dlsym(RTLD_DEFAULT, key.UTF8String);
+    if (!symbol || ![*symbol isKindOfClass:[NSString class]]) return nil;
+    return *symbol;
+}
+
+static NSNumber *_Nullable hk_parse_bool(NSString *raw) {
+    NSString *lower = raw.lowercaseString;
+    if ([lower isEqualToString:@"true"] || [lower isEqualToString:@"yes"] || [lower isEqualToString:@"1"]) return @YES;
+    if ([lower isEqualToString:@"false"] || [lower isEqualToString:@"no"] || [lower isEqualToString:@"0"]) return @NO;
+    return nil;
+}
+
+// HealthKit metadata values are NSString, NSNumber, NSDate or HKQuantity. From
+// the command line: true/false -> boolean, an integer or decimal -> number,
+// anything else -> string. JSON objects/arrays are refused rather than stored
+// as a string HealthKit would accept and nobody could use.
+static id _Nullable hk_parse_metadata_value(NSString *key, NSString *raw, NSString **outError) {
+    if (raw.length == 0) {
+        *outError = [NSString stringWithFormat:@"--meta %@ has an empty value", key];
+        return nil;
+    }
+    NSString *lower = raw.lowercaseString;
+    if ([lower isEqualToString:@"true"]) return @YES;
+    if ([lower isEqualToString:@"false"]) return @NO;
+    unichar first = [raw characterAtIndex:0];
+    if (first == '{' || first == '[') {
+        *outError = [NSString stringWithFormat:
+            @"--meta %@: '%@' looks like JSON. HealthKit metadata values must be a string, "
+             "number or boolean; objects and arrays are not supported", key, raw];
+        return nil;
+    }
+    NSRegularExpression *intRe = [NSRegularExpression regularExpressionWithPattern:@"^-?[0-9]{1,18}$" options:0 error:nil];
+    if ([intRe numberOfMatchesInString:raw options:0 range:NSMakeRange(0, raw.length)] == 1) {
+        return @(raw.longLongValue);
+    }
+    NSRegularExpression *numRe = [NSRegularExpression
+        regularExpressionWithPattern:@"^-?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][-+]?[0-9]+)?$" options:0 error:nil];
+    if ([numRe numberOfMatchesInString:raw options:0 range:NSMakeRange(0, raw.length)] == 1) {
+        double d = raw.doubleValue;
+        if (isfinite(d)) return @(d);
+    }
+    return raw;
+}
+
+// Parses argv for `log`. Returns nil and sets *outError for an unknown option,
+// a stray argument, an option missing its value, or a bad --meta / --cycle-start.
+// On success the result maps each given value option ("--type", ...) to its
+// value, plus @"metadata" (resolved key -> value, possibly empty) and
+// @"cycle_start_given" when --cycle-start was passed.
+static NSDictionary *_Nullable hk_parse_log_args(int argc, char *const *argv, NSString **outError) {
+    NSArray<NSString *> *valueOptions = hk_log_value_options();
+    NSArray<NSString *> *flagOptions = hk_log_flag_options();
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *metaPairs = [NSMutableArray array];
+    BOOL seenSubcommand = NO;
+
+    for (int i = 1; i < argc; i++) {
+        NSString *token = [NSString stringWithUTF8String:argv[i]] ?: @"";
+        if ([flagOptions containsObject:token]) continue;
+        if ([valueOptions containsObject:token]) {
+            if (i + 1 >= argc) {
+                *outError = [NSString stringWithFormat:@"option %@ requires a value", token];
+                return nil;
+            }
+            NSString *value = [NSString stringWithUTF8String:argv[++i]] ?: @"";
+            if ([token isEqualToString:@"--meta"]) [metaPairs addObject:value];
+            else if (!result[token]) result[token] = value;
+            continue;
+        }
+        if (!seenSubcommand && [token isEqualToString:@"log"]) {
+            seenSubcommand = YES;
+            continue;
+        }
+        if ([token hasPrefix:@"-"] && token.length > 1) {
+            NSRange eq = [token rangeOfString:@"="];
+            NSString *head = eq.location == NSNotFound ? nil : [token substringToIndex:eq.location];
+            if (head && [valueOptions containsObject:head]) {
+                *outError = [NSString stringWithFormat:@"unknown option: %@ (write it as '%@ %@')",
+                             token, head, [token substringFromIndex:eq.location + 1]];
+            } else {
+                *outError = [NSString stringWithFormat:@"unknown option: %@. %@",
+                             token, hk_log_accepted_options_text()];
+            }
+            return nil;
+        }
+        if ([token containsString:@"="]) {
+            *outError = [NSString stringWithFormat:@"unexpected argument: %@ (metadata goes in --meta %@)", token, token];
+        } else {
+            *outError = [NSString stringWithFormat:@"unexpected argument: %@. %@", token, hk_log_accepted_options_text()];
+        }
+        return nil;
+    }
+
+    NSMutableDictionary *metadata = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *givenKeyFor = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *givenRawFor = [NSMutableDictionary dictionary];
+    NSCharacterSet *badKeyChars = [[NSCharacterSet characterSetWithCharactersInString:
+        @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"] invertedSet];
+    for (NSString *pair in metaPairs) {
+        NSRange eq = [pair rangeOfString:@"="];
+        if (eq.location == NSNotFound) {
+            *outError = [NSString stringWithFormat:@"--meta expects KEY=VALUE, got '%@'", pair];
+            return nil;
+        }
+        NSString *key = [pair substringToIndex:eq.location];
+        NSString *raw = [pair substringFromIndex:eq.location + 1];
+        if (key.length == 0) {
+            *outError = [NSString stringWithFormat:@"--meta '%@' has an empty key", pair];
+            return nil;
+        }
+        if ([key rangeOfCharacterFromSet:badKeyChars].location != NSNotFound) {
+            *outError = [NSString stringWithFormat:
+                @"--meta key '%@' may only contain letters, digits, '_', '.' and '-'", key];
+            return nil;
+        }
+        NSString *storedKey = hk_resolve_metadata_key(key);
+        if (!storedKey) {
+            *outError = [NSString stringWithFormat:
+                @"--meta key '%@' is not a HealthKit metadata key on this iOS version "
+                 "(Apple's constant names start with HKMetadataKey; any other name is stored as a custom key)", key];
+            return nil;
+        }
+        if (givenKeyFor[storedKey]) {
+            *outError = [NSString stringWithFormat:@"--meta %@ is given more than once", key];
+            return nil;
+        }
+        id value = hk_parse_metadata_value(key, raw, outError);
+        if (!value) return nil;
+        metadata[storedKey] = value;
+        givenKeyFor[storedKey] = key;
+        givenRawFor[storedKey] = raw;
+    }
+
+    NSString *cycleStart = result[@"--cycle-start"];
+    if (cycleStart) {
+        NSString *type = [result[@"--type"] lowercaseString];
+        if (![type isEqualToString:@"menstrual-flow"]) {
+            *outError = @"--cycle-start only applies to --type menstrual-flow";
+            return nil;
+        }
+        NSNumber *flag = hk_parse_bool(cycleStart);
+        if (!flag) {
+            *outError = [NSString stringWithFormat:@"--cycle-start expects true or false, got '%@'", cycleStart];
+            return nil;
+        }
+        NSString *storedKey = hk_resolve_metadata_key(kHKLogCycleStartKey) ?: kHKLogCycleStartKey;
+        id explicit = metadata[storedKey];
+        if (explicit && ![explicit isEqual:flag]) {
+            *outError = [NSString stringWithFormat:@"--cycle-start %@ conflicts with --meta %@=%@",
+                         cycleStart, givenKeyFor[storedKey], givenRawFor[storedKey]];
+            return nil;
+        }
+        metadata[storedKey] = flag;
+        result[@"cycle_start_given"] = @YES;
+    }
+    result[@"metadata"] = metadata;
+    return result;
+}
+
+// HealthKit raises when a sample lacks a required metadata key. Check the
+// documented ones before asking for authorization, with a message that says
+// which option supplies the key; nil when nothing required is missing.
+static NSString *_Nullable hk_log_missing_metadata_message(NSString *typeName, NSDictionary *metadata) {
+    NSString *cycleHint = @"add --cycle-start true if this is the first day of a period, otherwise "
+                           "--cycle-start false (same as --meta HKMetadataKeyMenstrualCycleStart=true|false)";
+    NSDictionary<NSString *, NSArray<NSString *> *> *required = @{
+        @"menstrual-flow": @[kHKLogCycleStartKey, cycleHint],
+        @"insulin-delivery": @[@"HKMetadataKeyInsulinDeliveryReason",
+            @"add --meta HKMetadataKeyInsulinDeliveryReason=1 for basal or =2 for bolus"],
+    };
+    NSArray<NSString *> *rule = required[typeName.lowercaseString];
+    if (!rule) return nil;
+    NSString *storedKey = hk_resolve_metadata_key(rule[0]) ?: rule[0];
+    if (metadata[storedKey]) return nil;
+    return [NSString stringWithFormat:@"%@ requires the metadata key %@: %@.",
+            typeName.lowercaseString, rule[0], rule[1]];
+}
+// END HKLogArgs
+
 static int cmd_log(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL compact, BOOL quiet) {
-    NSString *typeName = noff_find_arg(argc, argv, "--type");
-    NSString *valueStr = noff_find_arg(argc, argv, "--value");
+    NSString *argErr = nil;
+    NSDictionary *args = hk_parse_log_args(argc, argv, &argErr);
+    if (!args) {
+        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"log", NOFF_ERR_INVALID_ARGS, argErr),
+                       compact, quiet);
+        return NOFF_EXIT_INVALID_ARGS;
+    }
+    NSString *typeName = args[@"--type"];
+    NSString *valueStr = args[@"--value"];
+    NSDictionary *metadata = args[@"metadata"];
+    NSDictionary *sampleMetadata = metadata.count > 0 ? metadata : nil;
 
     // Blood-pressure must be written via HKCorrelation (see cmd_log_blood_pressure).
     // Saving one half as an isolated quantity sample succeeds at the HealthKit
@@ -2913,6 +3374,13 @@ static int cmd_log(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL com
         return NOFF_EXIT_INVALID_ARGS;
     }
 
+    NSString *missingMeta = hk_log_missing_metadata_message(typeName, metadata);
+    if (missingMeta) {
+        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"log", NOFF_ERR_INVALID_ARGS, missingMeta),
+                       compact, quiet);
+        return NOFF_EXIT_INVALID_ARGS;
+    }
+
     // ── Try quantity type first ──
     NSDictionary *qInfo = logQuantityTypeInfo(typeName);
     if (qInfo) {
@@ -2928,14 +3396,13 @@ static int cmd_log(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL com
 
         HKQuantityType *qType = [HKQuantityType quantityTypeForIdentifier:typeId];
         NSString *authErr = nil;
-        if (!requestHealthKitAccess([NSSet setWithObject:qType],
-                                     [NSSet setWithObject:qType], &authErr)) {
-            noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"log",
-                           NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-            return NOFF_EXIT_AUTH_DENIED;
+        NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:qType],
+                                     [NSSet setWithObject:qType], &authErr);
+        if (auth != NoffHKAuthGranted) {
+            return hkEmitAuthFailure(stdout_fd, @"log", auth, authErr, compact, quiet);
         }
 
-        NSString *dateStr = noff_find_arg(argc, argv, "--date");
+        NSString *dateStr = args[@"--date"];
         NSDate *sampleDate = dateStr ? noff_parse_date(dateStr) : [NSDate date];
         if (!sampleDate) sampleDate = [NSDate date];
 
@@ -2945,16 +3412,17 @@ static int cmd_log(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL com
             sample = [HKQuantitySample quantitySampleWithType:qType
                                                      quantity:quantity
                                                     startDate:sampleDate
-                                                      endDate:sampleDate];
+                                                      endDate:sampleDate
+                                                     metadata:sampleMetadata];
         } @catch (NSException *ex) {
-            NSString *msg = [NSString stringWithFormat:@"Invalid quantity sample: %@", ex.reason ?: ex.name];
+            NSString *msg = hkInvalidSampleMessage(@"quantity", ex);
             noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"log",
                            NOFF_ERR_INVALID_ARGS, msg), compact, quiet);
             return NOFF_EXIT_INVALID_ARGS;
         }
 
         NSError *saveErr = nil;
-        if (!saveWithAuthRetry(sample, qType, &saveErr)) {
+        if (!saveWithAuthRetry(sample, [NSSet setWithObject:qType], &saveErr)) {
             BOOL authDenied = isHealthKitAuthError(saveErr);
             NSString *msg = saveErr.localizedDescription ?: @"Failed to save sample";
             if (authDenied) {
@@ -2968,13 +3436,15 @@ static int cmd_log(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL com
             return authDenied ? NOFF_EXIT_AUTH_DENIED : NOFF_EXIT_ERROR;
         }
 
-        NSDictionary *data = @{
+        NSMutableDictionary *data = [@{
             @"type": typeName,
             @"value": @(noff_round4([valueStr doubleValue])),
             @"unit": unitLabel,
             @"date": noff_format_date(sampleDate),
             @"saved": @YES,
-        };
+            @"uuid": sample.UUID.UUIDString,
+        } mutableCopy];
+        if (sample.metadata.count > 0) data[@"metadata"] = hkMetadataJSON(sample.metadata);
         noff_emit_json(stdout_fd, noff_json_envelope(TOOL_NAME, @"log", data), compact, quiet);
         return NOFF_EXIT_SUCCESS;
     }
@@ -3001,23 +3471,22 @@ static int cmd_log(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL com
 
         HKCategoryType *cType = [HKCategoryType categoryTypeForIdentifier:catId];
         NSString *authErr = nil;
-        if (!requestHealthKitAccess([NSSet setWithObject:cType],
-                                     [NSSet setWithObject:cType], &authErr)) {
-            noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"log",
-                           NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-            return NOFF_EXIT_AUTH_DENIED;
+        NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:cType],
+                                     [NSSet setWithObject:cType], &authErr);
+        if (auth != NoffHKAuthGranted) {
+            return hkEmitAuthFailure(stdout_fd, @"log", auth, authErr, compact, quiet);
         }
 
         NSDate *startDate, *endDate;
         if (durationBased) {
-            NSString *startStr = noff_find_arg(argc, argv, "--start");
-            NSString *endStr = noff_find_arg(argc, argv, "--end");
+            NSString *startStr = args[@"--start"];
+            NSString *endStr = args[@"--end"];
             startDate = startStr ? noff_parse_date(startStr) : [NSDate dateWithTimeIntervalSinceNow:-3600];
             endDate = endStr ? noff_parse_date(endStr) : [NSDate date];
             if (!startDate) startDate = [NSDate dateWithTimeIntervalSinceNow:-3600];
             if (!endDate) endDate = [NSDate date];
         } else {
-            NSString *dateStr = noff_find_arg(argc, argv, "--date");
+            NSString *dateStr = args[@"--date"];
             startDate = dateStr ? noff_parse_date(dateStr) : [NSDate date];
             if (!startDate) startDate = [NSDate date];
             endDate = startDate;
@@ -3028,16 +3497,17 @@ static int cmd_log(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL com
             sample = [HKCategorySample categorySampleWithType:cType
                                                         value:catValue
                                                     startDate:startDate
-                                                      endDate:endDate];
+                                                      endDate:endDate
+                                                     metadata:sampleMetadata];
         } @catch (NSException *ex) {
-            NSString *msg = [NSString stringWithFormat:@"Invalid category sample: %@", ex.reason ?: ex.name];
+            NSString *msg = hkInvalidSampleMessage(@"category", ex);
             noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"log",
                            NOFF_ERR_INVALID_ARGS, msg), compact, quiet);
             return NOFF_EXIT_INVALID_ARGS;
         }
 
         NSError *saveErr = nil;
-        if (!saveWithAuthRetry(sample, cType, &saveErr)) {
+        if (!saveWithAuthRetry(sample, [NSSet setWithObject:cType], &saveErr)) {
             BOOL authDenied = isHealthKitAuthError(saveErr);
             NSString *msg = saveErr.localizedDescription ?: @"Failed to save category sample";
             if (authDenied) {
@@ -3056,7 +3526,9 @@ static int cmd_log(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL com
             @"value": valueStr,
             @"category_value": @(catValue),
             @"saved": @YES,
+            @"uuid": sample.UUID.UUIDString,
         } mutableCopy];
+        if (sample.metadata.count > 0) data[@"metadata"] = hkMetadataJSON(sample.metadata);
         if (durationBased) {
             data[@"start"] = noff_format_date(startDate);
             data[@"end"] = noff_format_date(endDate);
@@ -3134,11 +3606,10 @@ static int cmd_delete(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL 
 
     // Authorization: deleting needs share (write) access, same as log.
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:sampleType],
-                                 [NSSet setWithObject:sampleType], &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"delete",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:sampleType],
+                                 [NSSet setWithObject:sampleType], &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"delete", auth, authErr, compact, quiet);
     }
 
     // Build predicate: --id takes precedence over date range.
@@ -3261,10 +3732,9 @@ static int cmd_delete(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL 
 static int cmd_basal_energy(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     HKQuantityType *basalType = [HKQuantityType quantityTypeForIdentifier:HKQuantityTypeIdentifierBasalEnergyBurned];
     NSString *authErr = nil;
-    if (!requestHealthKitAccess([NSSet setWithObject:basalType], nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"basal-energy",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:basalType], nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"basal-energy", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -3355,10 +3825,9 @@ static int cmd_characteristic(int argc, char **argv, int stdout_fd, BOOL compact
     }
 
     NSString *authErr = nil;
-    if (!requestHealthKitAccess(readSet, nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"characteristic",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult(readSet, nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"characteristic", auth, authErr, compact, quiet);
     }
 
     NSMutableDictionary *data = [NSMutableDictionary dictionary];
@@ -3448,10 +3917,9 @@ static int cmd_ecg(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quie
     if (@available(iOS 14.0, *)) {
         HKElectrocardiogramType *ecgType = [HKObjectType electrocardiogramType];
         NSString *authErr = nil;
-        if (!requestHealthKitAccess([NSSet setWithObject:ecgType], nil, &authErr)) {
-            noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"ecg",
-                           NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-            return NOFF_EXIT_AUTH_DENIED;
+        NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:ecgType], nil, &authErr);
+        if (auth != NoffHKAuthGranted) {
+            return hkEmitAuthFailure(stdout_fd, @"ecg", auth, authErr, compact, quiet);
         }
 
         NSDate *start, *end;
@@ -3523,10 +3991,9 @@ static int cmd_audiogram(int argc, char **argv, int stdout_fd, BOOL compact, BOO
     if (@available(iOS 13.0, *)) {
         HKSampleType *audioType = [HKObjectType audiogramSampleType];
         NSString *authErr = nil;
-        if (!requestHealthKitAccess([NSSet setWithObject:audioType], nil, &authErr)) {
-            noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"audiogram",
-                           NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-            return NOFF_EXIT_AUTH_DENIED;
+        NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:audioType], nil, &authErr);
+        if (auth != NoffHKAuthGranted) {
+            return hkEmitAuthFailure(stdout_fd, @"audiogram", auth, authErr, compact, quiet);
         }
 
         NSDate *start, *end;
@@ -3584,10 +4051,9 @@ static int cmd_vision_rx(int argc, char **argv, int stdout_fd, BOOL compact, BOO
     if (@available(iOS 16.0, *)) {
         HKSampleType *visionType = [HKObjectType visionPrescriptionType];
         NSString *authErr = nil;
-        if (!requestHealthKitAccess([NSSet setWithObject:visionType], nil, &authErr)) {
-            noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"vision-rx",
-                           NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-            return NOFF_EXIT_AUTH_DENIED;
+        NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:visionType], nil, &authErr);
+        if (auth != NoffHKAuthGranted) {
+            return hkEmitAuthFailure(stdout_fd, @"vision-rx", auth, authErr, compact, quiet);
         }
 
         NSDate *start, *end;
@@ -3650,10 +4116,9 @@ static int cmd_assessment(int argc, char **argv, int stdout_fd, BOOL compact, BO
         if (wantPHQ && phqType) [readSet addObject:phqType];
 
         NSString *authErr = nil;
-        if (!requestHealthKitAccess(readSet, nil, &authErr)) {
-            noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"assessment",
-                           NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-            return NOFF_EXIT_AUTH_DENIED;
+        NoffHKAuthResult auth = requestHealthKitAccessResult(readSet, nil, &authErr);
+        if (auth != NoffHKAuthGranted) {
+            return hkEmitAuthFailure(stdout_fd, @"assessment", auth, authErr, compact, quiet);
         }
 
         NSDate *start, *end;
@@ -3738,10 +4203,9 @@ static int cmd_state_of_mind(int argc, char **argv, int stdout_fd, BOOL compact,
     if (@available(iOS 18.0, *)) {
         HKSampleType *somType = [HKObjectType stateOfMindType];
         NSString *authErr = nil;
-        if (!requestHealthKitAccess([NSSet setWithObject:somType], nil, &authErr)) {
-            noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"state-of-mind",
-                           NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-            return NOFF_EXIT_AUTH_DENIED;
+        NoffHKAuthResult auth = requestHealthKitAccessResult([NSSet setWithObject:somType], nil, &authErr);
+        if (auth != NoffHKAuthGranted) {
+            return hkEmitAuthFailure(stdout_fd, @"state-of-mind", auth, authErr, compact, quiet);
         }
 
         NSDate *start, *end;
@@ -3973,10 +4437,9 @@ static int cmd_batch(int argc, char **argv, int stdout_fd, BOOL compact, BOOL qu
 
     // One authorization prompt for all requested metrics.
     NSString *authErr = nil;
-    if (!requestHealthKitAccess(readSet, nil, &authErr)) {
-        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"batch",
-                       NOFF_ERR_AUTHORIZATION_DENIED, authErr), compact, quiet);
-        return NOFF_EXIT_AUTH_DENIED;
+    NoffHKAuthResult auth = requestHealthKitAccessResult(readSet, nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"batch", auth, authErr, compact, quiet);
     }
 
     NSDate *start, *end;
@@ -4209,6 +4672,110 @@ static int cmd_batch(int argc, char **argv, int stdout_fd, BOOL compact, BOOL qu
 
 // ── Main handler ──
 
+#pragma mark - audit-category-samples
+
+// [FEAT-261030-06] Read-only: lists the category samples Minis wrote in the
+// last --days (default 180) with each one's verdict (HKCategoryAudit). Only
+// types with named values (the ones FIX-261030-13 affected); --type narrows to
+// one. Never writes or deletes anything.
+static int cmd_audit_category_samples(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet, BOOL json) {
+    NSString *daysStr = noff_find_arg(argc, argv, "--days");
+    NSInteger days = daysStr ? daysStr.integerValue : 180;
+    if (days <= 0 || days > 3650) {
+        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"audit-category-samples", NOFF_ERR_INVALID_ARGS,
+                       @"--days must be 1-3650."), compact, quiet);
+        return NOFF_EXIT_INVALID_ARGS;
+    }
+    NSString *onlyType = noff_find_arg(argc, argv, "--type");
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSString *n in allCategoryTypeNames()) {
+        if (onlyType && ![n isEqualToString:onlyType.lowercaseString]) continue;
+        if ([logCategoryTypeInfo(n)[@"values"] count] > 0) [names addObject:n];
+    }
+    if (names.count == 0) {
+        noff_emit_json(stdout_fd, noff_json_error(TOOL_NAME, @"audit-category-samples", NOFF_ERR_INVALID_ARGS,
+                       [NSString stringWithFormat:@"'%@' is not a category type with named values. Run `apple-healthkit types`.",
+                        onlyType ?: @""]), compact, quiet);
+        return NOFF_EXIT_INVALID_ARGS;
+    }
+    NSMutableSet<HKObjectType *> *readTypes = [NSMutableSet set];
+    for (NSString *n in names) {
+        HKCategoryType *ct = [HKCategoryType categoryTypeForIdentifier:logCategoryTypeInfo(n)[@"id"]];
+        if (ct) [readTypes addObject:ct];
+    }
+    NSString *authErr = nil;
+    NoffHKAuthResult auth = requestHealthKitAccessResult(readTypes, nil, &authErr);
+    if (auth != NoffHKAuthGranted) {
+        return hkEmitAuthFailure(stdout_fd, @"audit-category-samples", auth, authErr, compact, quiet);
+    }
+
+    NSDate *end = [NSDate date];
+    NSDate *start = [end dateByAddingTimeInterval:-(NSTimeInterval)days * 86400];
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"yyyy-MM-dd";
+    df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    NSDate *windowStart = [df dateFromString:kHKCategoryIndexBugSince];
+    // Only samples this app wrote (the same bundle across builds).
+    NSPredicate *predicate = [NSCompoundPredicate andPredicateWithSubpredicates:@[
+        [HKQuery predicateForSamplesWithStartDate:start endDate:end options:HKQueryOptionNone],
+        [HKQuery predicateForObjectsFromSource:[HKSource defaultSource]],
+    ]];
+    NSSortDescriptor *sort = [NSSortDescriptor sortDescriptorWithKey:HKSampleSortIdentifierStartDate ascending:NO];
+    NSMutableArray *items = [NSMutableArray array];
+    NSInteger suspect = 0, consistent = 0, unverifiable = 0;
+    for (NSString *n in names) {
+        NSDictionary *info = logCategoryTypeInfo(n);
+        HKCategoryType *ct = [HKCategoryType categoryTypeForIdentifier:info[@"id"]];
+        if (!ct) continue;
+        NSError *readErr = nil;
+        NSArray *samples = querySamplesWithError(ct, predicate, 500, @[sort], &readErr);
+        if (readErr) return hkEmitReadError(stdout_fd, @"audit-category-samples", n, readErr, compact, quiet);
+        for (HKCategorySample *smp in samples) {
+            BOOL before = windowStart && [smp.startDate compare:windowStart] == NSOrderedAscending;
+            NSMutableDictionary *v = [hk_category_audit_verdict(info[@"id"], n, info[@"values"], smp.value, before) mutableCopy];
+            v[@"type"] = n;
+            v[@"start"] = noff_format_date(smp.startDate);
+            v[@"end"] = noff_format_date(smp.endDate);
+            v[@"source_version"] = smp.sourceRevision.version ?: [NSNull null];
+            NSString *verdict = v[@"verdict"];
+            if ([verdict isEqualToString:@"suspect"]) suspect++;
+            else if ([verdict isEqualToString:@"consistent"]) consistent++;
+            else unverifiable++;
+            [items addObject:v];
+        }
+    }
+    NSDictionary *data = @{
+        @"days": @(days),
+        @"range": @{@"start": noff_format_date(start), @"end": noff_format_date(end)},
+        @"types_checked": names,
+        @"samples": items,
+        @"summary": @{@"total": @(items.count), @"suspect": @(suspect), @"consistent": @(consistent),
+                      @"cannot_verify": @(unverifiable)},
+        @"read_only": @YES,
+        @"how_to_check": @"Health app > Browse > the type > Show All Data: compare each suspect with what you logged; "
+                         @"delete a wrong one there and log it again with the current Minis.",
+    };
+    if (compact || quiet || json) {
+        noff_emit_json(stdout_fd, noff_json_envelope(TOOL_NAME, @"audit-category-samples", data), compact, quiet);
+    } else {
+        NSData *text = [hk_category_audit_render_text(data) dataUsingEncoding:NSUTF8StringEncoding];
+        if (stdout_fd >= 0) (void)write(stdout_fd, text.bytes, text.length);
+    }
+    return NOFF_EXIT_SUCCESS;
+}
+
+// BEGIN KnownOptions
+/// [FEAT-261030-05] Every option this tool reads, from its noff_find_arg /
+/// noff_has_flag call sites (helper wrappers and option tables included); "="
+/// marks one that takes a value. The handler rejects anything else
+/// (noff_reject_unknown_options): add an option here when the tool starts
+/// reading one.
+static NSArray<NSString *> *known_options(void) {
+    return @[@"--date=", @"--days=", @"--diastolic=", @"--end=", @"--id=", @"--limit=",
+        @"--start=", @"--systolic=", @"--type=", @"--types=", @"--today"];
+}
+// END KnownOptions
+
 static int healthkit_handler(int argc, char **argv,
                               int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
@@ -4218,6 +4785,14 @@ static int healthkit_handler(int argc, char **argv,
 
     BOOL compact = noff_has_flag(argc, argv, "--compact");
     BOOL quiet = noff_has_flag(argc, argv, "-q") || noff_has_flag(argc, argv, "--quiet");
+    // [FEAT-261030-05] An option this tool does not read is an error, not ignored.
+    // Not for `log`: hk_parse_log_args checks its own options (repeatable
+    // --meta, the --key=value hint) and must keep doing so.
+    if (![noff_get_subcommand(argc, argv) isEqualToString:@"log"]) {
+        int bad = noff_reject_unknown_options(argc, argv, TOOL_NAME, noff_get_subcommand(argc, argv) ?: @"unknown",
+                                              known_options(), stdout_fd, compact, quiet);
+        if (bad >= 0) return bad;
+    }
 
     NSString *subcmd = noff_get_subcommand(argc, argv);
     if (!subcmd) {
@@ -4245,6 +4820,8 @@ static int healthkit_handler(int argc, char **argv,
     if ([subcmd isEqualToString:@"nutrition"])     return cmd_nutrition(argc, argv, stdout_fd, stderr_fd, compact, quiet);
     if ([subcmd isEqualToString:@"summary"])       return cmd_summary(argc, argv, stdout_fd, compact, quiet);
     if ([subcmd isEqualToString:@"types"])         return cmd_types(argc, argv, stdout_fd, compact, quiet);
+    if ([subcmd isEqualToString:@"audit-category-samples"])  // [FEAT-261030-06] read only
+        return cmd_audit_category_samples(argc, argv, stdout_fd, compact, quiet, noff_has_flag(argc, argv, "--json"));
     if ([subcmd isEqualToString:@"log"])           return cmd_log(argc, argv, stdout_fd, stderr_fd, compact, quiet);
     if ([subcmd isEqualToString:@"log-blood-pressure"]) return cmd_log_blood_pressure(argc, argv, stdout_fd, compact, quiet);
     if ([subcmd isEqualToString:@"delete"])        return cmd_delete(argc, argv, stdout_fd, stderr_fd, compact, quiet);

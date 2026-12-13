@@ -10,8 +10,8 @@ import Foundation
 ///
 /// ⚠️ Client ID: this uses the OFFICIAL Kimi Code OAuth client, made configurable
 /// (not hardcoded in logic) so it can be swapped for a publicly-registrable
-/// third-party client when one exists. See the Kimi Code OAuth design notes §7 for the
-/// accepted risk. We do NOT copy CLIProxyAPI's registration and do NOT implement
+/// third-party client when one exists. The official id is not issued to Minis and may
+/// be rotated or revoked upstream. We do NOT copy CLIProxyAPI's registration and do NOT implement
 /// anything to circumvent official limits.
 @MainActor
 final class KimiOAuthManager: ObservableObject {
@@ -24,9 +24,9 @@ final class KimiOAuthManager: ObservableObject {
     private let refreshBuffer: TimeInterval = 5 * 60
 
     /// The official Kimi Code OAuth client id (the one the first-party Kimi Code
-    /// CLI uses, observed via CLIProxyAPI's public source). Per the recorded
-    /// product decision (Kimi Code OAuth design notes §7): use the official client
-    /// with the risk documented — NOT a copied CLIProxyAPI registration, and
+    /// CLI uses, observed via CLIProxyAPI's public source). It is not issued to
+    /// Minis and may be rotated or revoked upstream. It is NOT a copied
+    /// CLIProxyAPI registration, and
     /// nothing here circumvents official rate/usage limits. Kept overridable via
     /// the `KimiOAuthClientID` Info.plist key so it can be swapped for a
     /// publicly-registrable third-party client if/when one exists; an explicit
@@ -116,7 +116,7 @@ final class KimiOAuthManager: ObservableObject {
         // live endpoint 2026-07-23.)
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = Self.formEncode(["client_id": clientID])
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await NetworkSessionFactory.plain().data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             let bodyErr = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error_description"] as? String
@@ -167,7 +167,16 @@ final class KimiOAuthManager: ObservableObject {
 
     // MARK: - On-demand access token (with single-flight refresh)
 
+    /// [FEAT-261021-14] A refresh here serves this instance's requests, so it
+    /// follows the instance's route in Settings > Network. Sign-in does not
+    /// (it runs before the user picks a route): it stays on the default route.
     func validAccessToken(instanceId: String) async throws -> String {
+        try await NetworkSessionFactory.withProvider(instanceId) {
+            try await validAccessTokenUnrouted(instanceId: instanceId)
+        }
+    }
+
+    private func validAccessTokenUnrouted(instanceId: String) async throws -> String {
         guard let storage = ProviderKeychainHelper.loadOAuthToken(instanceId: instanceId, as: KimiTokenStorage.self) else {
             throw LLMError.invalidAPIKey(detail: "Kimi: no OAuth token found for instance \(instanceId)")
         }
@@ -211,7 +220,7 @@ final class KimiOAuthManager: ObservableObject {
                 error: error,
                 isFatal: KimiOAuthRefreshCoordinator.isRefreshTokenInvalid,
                 loadCurrent: { ProviderKeychainHelper.loadOAuthToken(instanceId: instanceId, as: KimiTokenStorage.self) },
-                deleteCredentials: { ProviderKeychainHelper.deleteOAuthToken(instanceId: instanceId) },
+                markNeedsReauth: { ProviderKeychainHelper.markOAuthNeedsReauth(instanceId: instanceId) },
                 log: { [weak self] in self?.logger.info($0) }
             )
         }
@@ -246,7 +255,7 @@ final class KimiOAuthManager: ObservableObject {
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = Self.formEncode(params)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await NetworkSessionFactory.plain().data(for: request)
         let httpOK = (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? -1)
         let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         return (json, httpOK)

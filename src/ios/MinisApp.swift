@@ -6,70 +6,23 @@ import UserNotifications
 private let shareLog = AppLogger(category: "Share")
 private let lifecycleLog = AppLogger(category: "Lifecycle")
 
-// MARK: - Bundle Language Override
-
-/// Overrides `Bundle.main.localizedString(forKey:value:table:)` so that
-/// `String(localized:)` and UIKit strings respect the in-app language setting
-/// without requiring an app restart.
-extension Bundle {
-    private static var overrideBundleKey: UInt8 = 0
-
-    /// The language-specific `.lproj` bundle currently in use, or `nil` for system default.
-    var languageBundle: Bundle? {
-        get { objc_getAssociatedObject(self, &Self.overrideBundleKey) as? Bundle }
-        set { objc_setAssociatedObject(self, &Self.overrideBundleKey, newValue, .OBJC_ASSOCIATION_RETAIN_NONATOMIC) }
+extension NSParagraphStyle {
+    /// [T-fa-locale] `defaultWritingDirection(forLanguage: nil)` is the app
+    /// localization's direction, which TextKit uses to resolve `.natural`
+    /// alignment. Answer left-to-right for it; explicit languages unchanged.
+    static func forceLeftToRightDefaultWritingDirection() {
+        let sel = #selector(NSParagraphStyle.defaultWritingDirection(forLanguage:))
+        guard let original = class_getClassMethod(NSParagraphStyle.self, sel),
+              let forced = class_getClassMethod(NSParagraphStyle.self,
+                                                #selector(NSParagraphStyle.minisLTRDefaultWritingDirection(forLanguage:)))
+        else { return }
+        method_exchangeImplementations(original, forced)
     }
 
-    /// Call once at launch to swizzle `localizedString(forKey:value:table:)`.
-    static func enableLanguageOverride() {
-        let original = class_getInstanceMethod(Bundle.self, #selector(localizedString(forKey:value:table:)))!
-        let swizzled = class_getInstanceMethod(Bundle.self, #selector(overrideLocalizedString(forKey:value:table:)))!
-        method_exchangeImplementations(original, swizzled)
+    @objc private class func minisLTRDefaultWritingDirection(forLanguage lang: String?) -> NSWritingDirection {
+        // After the exchange this name calls the original implementation.
+        lang == nil ? .leftToRight : minisLTRDefaultWritingDirection(forLanguage: lang)
     }
-
-    @objc private func overrideLocalizedString(forKey key: String, value: String?, table tableName: String?) -> String {
-        if self == Bundle.main, let bundle = languageBundle {
-            return bundle.overrideLocalizedString(forKey: key, value: value, table: tableName)
-        }
-        return overrideLocalizedString(forKey: key, value: value, table: tableName) // calls original (swizzled)
-    }
-
-    /// Sets the override language. Pass `nil` or `""` to revert to system language.
-    static func setLanguage(_ code: String?) {
-        guard let code, !code.isEmpty,
-              let path = Bundle.main.path(forResource: code, ofType: "lproj"),
-              let bundle = Bundle(path: path) else {
-            Bundle.main.languageBundle = nil
-            UserDefaults.standard.removeObject(forKey: "AppleLanguages")
-            return
-        }
-        Bundle.main.languageBundle = bundle
-        UserDefaults.standard.set([code], forKey: "AppleLanguages")
-    }
-}
-
-extension Notification.Name {
-    static let newChatRequested = Notification.Name("newChatRequested")
-    /// Posted when a new session is persisted to the database. `object` is the session ID (`String`).
-    static let sessionDidCreate = Notification.Name("sessionDidCreate")
-    /// Posted when a session's title or messages are updated.
-    static let sessionDidUpdate = Notification.Name("sessionDidUpdate")
-    /// Posted when an agent loop ends on a VM that is not the currently-displayed one.
-    /// `object` is the session ID (`String`). Allows the active VM to reload from DB.
-    static let sessionAgentLoopDidEnd = Notification.Name("sessionAgentLoopDidEnd")
-    /// Posted when the user wants to move input (text + attachments) to another session.
-    /// userInfo: ["targetId": String]
-    static let moveInputToSession = Notification.Name("moveInputToSession")
-    /// Posted when a session's model binding changes (group or direct entry).
-    /// userInfo: ["sessionId": String] and optionally ["groupId": String] when bound to a group.
-    static let sessionModelBindingChanged = Notification.Name("sessionModelBindingChanged")
-
-    /// Posted by any path that's about to take over the screen (incoming
-    /// share, WebApp deep-link launch). Every fullScreenCover host —
-    /// AIChatView, the WindowGroup root — listens and dismisses its
-    /// covers so the new content actually surfaces instead of getting
-    /// stuck behind a leftover WebView / camera / gallery sheet.
-    static let dismissAllImmersivePresentations = Notification.Name("dismissAllImmersivePresentations")
 }
 
 @main
@@ -89,12 +42,16 @@ struct MinisApp: App {
     @StateObject private var shareCoordinator = ShareCoordinator.shared
     @ObservedObject private var fontSettings = FontSettings.shared
     @ObservedObject private var configConfirmGate = ConfigConfirmationGate.shared
+    /// [review S14] Drives the root-level restore sheet for a `.minisbak`
+    /// opened from outside the app.
+    @ObservedObject private var openRouter = BackupOpenRouter.shared
+    /// Observed so the restore sheet re-evaluates when the app locks/unlocks.
+    @ObservedObject private var sessionLockStore = SessionLockStore.shared
     @Environment(\.scenePhase) private var scenePhase
     /// Set by the OpenWebAppIntent notification observer; drives a fullScreenCover
     /// presenting `WebAppWebViewScreen`. Cleared when the user dismisses the
     /// immersive WebView (back-edge swipe / programmatic dismiss).
     @State private var pendingWebAppPresentation: WebAppPresentation?
-    @State private var pendingURLWhileLocked: URL?
 
     #if DEBUG
     let debugServer = DebugServer()
@@ -104,32 +61,106 @@ struct MinisApp: App {
     @State private var backgroundEntryDate: Date?
 
     init() {
+        // [T-ios-mac-uncaught-nsexception] FIRST statement in the process's own
+        // code — before any subsystem gets a chance to throw.
+        //
+        // This used to run only from CrashReporter.onAppLaunch(), which is
+        // dispatched from the scenePhase→.active handler AFTER an `await
+        // Task.yield()`. Everything before that point — the rest of this init,
+        // the entire first view-graph build, and any main-queue block enqueued
+        // during it — ran with NO uncaught-exception handler installed, so an
+        // NSException there was reported by AppKit with the reason field that
+        // the App Store crash report then strips.
+        //
+        // That window is where the two 1.13(4) macOS crashes landed: the stack
+        // bottoms out in NSApplicationMain → -[NSApplication run] with no frame
+        // of ours below `MinisApp.$main()`, i.e. a main-runloop turn during
+        // startup, not a user gesture. Installing here does not fix a throw, it
+        // makes the next one say what it was.
+        //
+        // `install` is idempotent, so the later onAppLaunch() call is a no-op.
+        CrashSignalHandler.install()
+        // [T-crash-breadcrumbs] Rotate the previous run's breadcrumbs and start
+        // this run's ring + 15 s resource sampling, before anything else runs.
+        CrashBreadcrumbs.start()
+        ResourceSampler.shared.start()
+        // [INV-261110-02] The main thread's real stack size, to tell whether iOS
+        // honoured the 16 MB -stack_size in LC_MAIN.
+        MainStackHeadroom.recordLaunchSize()
+        // [FIX-261024-06] Network path changes as crash breadcrumbs (the
+        // request side is recorded by NetworkSessionFactory's sessions).
+        NetTrail.start()
+        // [FIX-261107-01] App state for the cancel-path diagnostics, readable off main.
+        NetCancelLog.start()
+        // [FIX-261019-19] Before any store reads its data: whether this launch
+        // can read protected data at all (a background launch after a reboot,
+        // before the first unlock, cannot), and the launch diagnostics line
+        // that records it whatever the logging switch says.
+        ProtectedDataGate.start()
+        LaunchDiagnostics.note("App.init protectedData=\(ProtectedDataGate.isAvailable ? "yes" : "NO")")
+        // [FIX-261108-01] Auto-grouping ships OFF again: the global switch
+        // now sits in the Move-to-Group sheet as well as Settings, and
+        // filing chats moves user data, so the user opts in. Registered
+        // (rather than relying on bool(forKey:) reading false) so the default
+        // lives in one place; an explicit user choice is left untouched.
+        // Supersedes [T-auto-grouping-default-on].
+        UserDefaults.standard.register(defaults: [AutoGroupingSetting.key: AutoGroupingSetting.defaultValue])
+        // [FEAT-261108-03] The floating window store installs the broker's
+        // background `minis-open --float` handler in its init. Created here,
+        // not on the first chat page, so a float request from a background
+        // chat before any chat page appeared is registered (list badge)
+        // instead of being dropped by the broker's deferred queue.
+        FloatingWindowStore.installAtLaunch()
+        // [PAR-261022-04] Folding consecutive tool calls ships ON on all three
+        // platforms. Registered for the same reason as auto-grouping: an
+        // unset key reads as the default, an explicit OFF is kept.
+        UserDefaults.standard.register(defaults: [ToolFoldPlanner.settingsKey: ToolFoldPlanner.defaultValue])
         // [T-voice-input-mode-preference-ios] Pin the lazy static to the real
         // launch instant.
         _ = Self.processLaunchedAt
         #if DEBUG
-        try? debugServer.start(port: 8321)
+        try? debugServer.start(port: DebugServer.configuredPort)
         #endif
         // Install the NSTextContainer setSize: reentrancy guard before any
         // UITextView gets created. Breaks the iOS 26 TextKit1 fillLayoutHole
         // storm that has caused 0x8BADF00D scene-update watchdog kills on
         // markdown tables during streaming.
         NSTextContainerSetSizeGuard.install()
-        // Install the attribute:atIndex:effectiveRange: recorder so the
-        // last 10 typesetter attribute queries land in a ring buffer; the
-        // HangDetector dump path will print them when a stall fires.
-        AttributeQueryRecorder.install()
         // Enable in-app language override for String(localized:) and UIKit strings
         Bundle.enableLanguageOverride()
-        let lang = UserDefaults.standard.string(forKey: "appLanguage") ?? ""
-        Bundle.setLanguage(lang.isEmpty ? nil : lang)
+        // [FIX-261019-19] Before the first unlock after a reboot UserDefaults
+        // reads as empty: "" looked like "follow the system" for the whole
+        // process, and setLanguage(nil) also deleted AppleLanguages. Wait
+        // instead, then apply the stored language and re-key the root view
+        // (nudging the @AppStorage that `.id(appLanguage)` follows).
+        if ProtectedDataGate.isAvailable {
+            let lang = UserDefaults.standard.string(forKey: "appLanguage") ?? ""
+            Bundle.setLanguage(lang.isEmpty ? nil : lang)
+        } else {
+            ProtectedDataGate.whenAvailable("app language") {
+                let lang = UserDefaults.standard.string(forKey: "appLanguage") ?? ""
+                guard !lang.isEmpty else { return }
+                ViewModelCache.shared.suspendAllForTreeRemount()
+                Bundle.setLanguage(lang)
+                UserDefaults.standard.set(lang, forKey: "appLanguage")
+            }
+        }
+        // [T-fa-locale] Keep the layout left-to-right in an RTL language:
+        // UIKit views via the appearance proxy, SwiftUI via the root view
+        // below, and TextKit text (chat messages) via the default writing
+        // direction - `.natural` alignment follows the app's localization,
+        // not the view, so without it every message was right-aligned.
+        if Bundle.forcesLeftToRightLayout {
+            UIView.appearance().semanticContentAttribute = .forceLeftToRight
+            NSParagraphStyle.forceLeftToRightDefaultWritingDirection()
+        }
         // [T-ios-soul-name-sidebar-stale] Pre-load cachedMetadata synchronously so
         // ContentView's `@State soulName` gets the real SOUL.md name on its very
         // first render instead of the `.default` stub ("Minis"). Without this the
         // @State initializer (evaluated at ContentView instantiation, before any
         // .onAppear refresh) locks the sidebar title to the default even when the
         // user set a custom name. refreshCache() only reads the tiny SOUL.md file.
-        SoulStore.refreshCache()
+        SoulStore.refreshCache(source: "init")
         // Pre-warm KaTeX WKWebView as fallback for formulas SwiftMath can't render
         KaTeXRenderer.shared.warmUp()
         // Pre-warm the biometric capability probe off the main thread. The
@@ -138,11 +169,55 @@ struct MinisApp: App {
         // inline on the first sessionContextMenu builder during scroll and
         // hang a frame. (T-ios-biometric-probe-scroll-hang)
         BiometricAuth.prewarm()
+        // [T-send-keyboard-stale-hardware] Follow the keyboard's frame from
+        // launch: whether the software keyboard is on screen decides if a
+        // send puts it away, and that has to be known before the first send.
+        Task { @MainActor in SoftKeyboardTracker.shared.start() }
+        // [T-sched-persist] Re-arm the scheduled jobs of the previous process
+        // (and catch up a run missed while the app was not running). In init,
+        // not onAppear, so a background launch restores them too.
+        Task { @MainActor in ScheduledJobStore.shared.restoreAtLaunch() }
         // Clean up Live Activities left over from a previous app session (e.g. app was killed)
         AgentLiveActivityManager.shared.cleanupStaleActivities(source: "MinisApp.init")
         // Start screen-awake controller — it will observe running tasks
         // + the user's opt-in flag and toggle the idle timer accordingly.
-        Task { @MainActor in KeepScreenAwakeController.shared.start() }
+        Task { @MainActor in
+            KeepScreenAwakeController.shared.start()
+            // [T-always-on] Black screen + per-chat lease on top of Keep Screen Awake.
+            AlwaysOnController.shared.start()
+        }
+        // [T-zombie-child-sweep] Retire sub agent sessions whose parent
+        // conversation was truncated away — see sweepZombieChildSessions for
+        // why a month-old floor is what makes this safe against sync ordering.
+        // Cold start only (this init runs once per process) and at background
+        // priority: it competes with nothing, and a zombie that survives one
+        // extra launch costs nothing.
+        Task.detached(priority: .background) {
+            // [T-ios27-scene-create-watchdog] Run the one-shot data migrations
+            // that used to sit inside ChatStore's dispatch_once (the part_flags
+            // backfill and the v1 dirty-row sweep). They are bulk UPDATE/DELETE
+            // over the whole messages / sync_dirty_records tables, and anything
+            // slow inside that once token blocks every later toucher of
+            // ChatStore.shared — including the main thread during scene
+            // creation, which is a 10 s hard kill.
+            //
+            // Ordered before the zombie sweep so the schema is fully settled
+            // before that query runs; both are idempotent and actor-serialised.
+            await ChatStore.shared.runDeferredMigrations()
+            await ChatStore.shared.sweepZombieChildSessions()
+        }
+    }
+
+    /// [T-ios-reboot-keychain-identity-rotation] The sync bootstrap, factored out
+    /// so the launch path and the protected-data-available retry call exactly the
+    /// same thing. Both engines self-guard against double-start.
+    @available(iOS 17.0, *)
+    @MainActor
+    private static func startSyncEngines() async {
+        await SyncV2Bootstrap.startIfEnabled()
+        if !SyncV2Bootstrap.shouldPauseV1() {
+            await CloudSyncEngine.shared.start()
+        }
     }
 
     var body: some Scene {
@@ -161,13 +236,9 @@ struct MinisApp: App {
                 AppLockOverlay()
             }
                 .onReceive(SessionLockStore.shared.$appIsLocked) { locked in
-                    guard !locked, let url = pendingURLWhileLocked else { return }
-                    pendingURLWhileLocked = nil
-                    if ExternalFileImporter.canIngest(url) {
-                        ExternalFileImporter.ingest(url, into: shareCoordinator)
-                        return
-                    }
-                    DeepLinkRouter.handle(url: url, shareCoordinator: shareCoordinator)
+                    // [T-deeplink-dedupe-lock] URLs opened while locked — from
+                    // either delivery path — are handled once, here.
+                    IncomingURLRouter.shared.appLockChanged(locked: locked)
                 }
                 // Force a full ContentView rebuild whenever the user-selected
                 // language changes. Without this, SwiftUI keeps Text/Label
@@ -193,24 +264,70 @@ struct MinisApp: App {
                 )) { _ in
                     ConfigConfirmSheet(gate: configConfirmGate)
                 }
+                // [review S14] Restore flow for a `.minisbak` opened from
+                // Files / AirDrop / a share sheet. Mounted HERE rather than in
+                // BackupSettingsView, which was the only observer before: the
+                // user opening a backup is almost always mid device-migration
+                // and standing on the chat list, so setting `pendingPackage`
+                // did nothing visible until they happened to walk into
+                // Settings — at which point a restore sheet appeared
+                // unprompted. This is the primary migration entry point, so it
+                // has to work from wherever the user actually is.
+                //
+                // Gated on the lock state, and deliberately at the sheet rather
+                // than at each call site: AppLockOverlay is a ZStack sibling, so
+                // a sheet presents OVER it. `handle()` runs from three places
+                // (onOpenURL, the unlock replay, and AppDelegate's scene URL
+                // path for a cold launch) and only the first checks the lock —
+                // so a locked device could otherwise show a restore sheet, with
+                // the package's device name and contents, to whoever is holding
+                // the phone. Gating the presentation covers every path at once.
+                // The pending package survives here until unlock, so nothing is
+                // lost — `appIsLocked` publishing flips this back on.
+                .sheet(item: Binding(
+                    get: { sessionLockStore.appIsLocked ? nil : openRouter.pendingPackage },
+                    set: { openRouter.pendingPackage = $0 }
+                )) { pending in
+                    if pending.isHandoff {
+                        // Handoff is Debug-only: refused, not restored (see the view).
+                        HandoffPackageUnsupportedView(packageURL: pending.url) { openRouter.pendingPackage = nil }
+                            .settingsLayoutDirection()
+                    } else {
+                    NavigationStack {
+                        // Opens on the RESTORE tab with the package already
+                        // loaded. Someone who just tapped a .minisbak is mid
+                        // device-migration — landing them on the backup form
+                        // and making them find the switch would be exactly
+                        // backwards.
+                        BackupAndRestoreView(initialTab: .restore,
+                                             initialPackageURL: pending.url)
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Close") { openRouter.pendingPackage = nil }
+                                }
+                            }
+                    }
+                    // [FEAT-261105-11] A settings-type screen: mirrored in
+                    // Arabic / Persian, a no-op otherwise.
+                    .settingsLayoutDirection()
+                    }
+                }
                 .environmentObject(shareCoordinator)
                 .preferredColorScheme(
                     appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil
                 )
                 .environment(\.locale, appLanguage.isEmpty ? .current : Locale(identifier: appLanguage))
+                // [T-fa-locale] Text only, no mirroring - see forcesLeftToRightLayout.
+                .transformEnvironment(\.layoutDirection) { dir in
+                    if Bundle.forcesLeftToRightLayout { dir = .leftToRight }
+                }
                 .dynamicTypeSize(fontSettings.appBaseScale.dynamicTypeSize)
                 .onOpenURL { url in
                     shareLog.info("[Share] onOpenURL: \(url.absoluteString)")
-                    guard !SessionLockStore.shared.appIsLocked else {
-                        shareLog.info("[Share] onOpenURL deferred — app is locked")
-                        pendingURLWhileLocked = url
-                        return
-                    }
-                    if ExternalFileImporter.canIngest(url) {
-                        ExternalFileImporter.ingest(url, into: shareCoordinator)
-                        return
-                    }
-                    DeepLinkRouter.handle(url: url, shareCoordinator: shareCoordinator)
+                    // [T-deeplink-dedupe-lock] One entry with the scene
+                    // delegate's path: it drops the second copy of an open and
+                    // holds URLs while the app is locked.
+                    IncomingURLRouter.shared.receive(url, from: .swiftUI)
                 }
                 // Fullscreen immersive WebView for HTML web-app shortcuts.
                 // Driven by `.openWebAppDeepLink` (posted by DeepLinkRouter
@@ -264,6 +381,40 @@ struct MinisApp: App {
                     // itself is cheap (100ms poll on a background thread,
                     // observer write on each runloop hop).
                     StreamingHangLogger.shared.acquire(reason: "app-launch always-on")
+                    // [T-ios-backup-shared-leak] One-shot migration: an earlier
+                    // build delivered backup packages into shared/Backups/,
+                    // which is bind-mounted into the guest at /var/minis/shared
+                    // and is itself the Shared Files backup category. Move any
+                    // leftovers out of the agent-visible workspace.
+                    BackupDelivery.migrateLegacySharedBackups()
+                    // [T-ios-backup-rollback-persistence] If a restore was
+                    // killed mid-flight, put back whatever snapshot survived
+                    // and log it — previously nothing knew a restore had even
+                    // been interrupted.
+                    BackupRestoreJournal.reconcileAtLaunch()
+                    // [review I6] Remove staging trees no marker points at.
+                    // `defer` cleanup only runs when the process survives, so
+                    // an export killed mid-flight used to leave hundreds of MB
+                    // in tmp/ that nothing ever swept.
+                    BackupExportJournal.sweepAbandoned()
+                    // A run still marked .running means the app died mid
+                    // backup; without this the list shows a spinner forever
+                    // for something that will never finish.
+                    BackupHistory.shared.reconcileInterrupted()
+                    // NOTE: deliberately NOT releasing the backup keep-alive
+                    // here. It looks like useful belt-and-braces and is
+                    // actually all downside:
+                    //   - it cannot recover anything. `activated` is a static
+                    //     in memory, so a killed process zeroes it (and the
+                    //     audio session dies with the process anyway) — on the
+                    //     next launch the call is a no-op;
+                    //   - the ONLY state in which it would do something is when
+                    //     a backup is genuinely running, and .onAppear has no
+                    //     once-guard, so a root-view rebuild would cut the
+                    //     session of a live backup and leave it ~30s of
+                    //     beginBackgroundTask before iOS suspends it.
+                    // Ownership is enforced where it belongs, by the run token
+                    // in BackupRunController.finished(token:).
                     // Migrate legacy provider config on first launch after upgrade
                     ProviderMigration.migrateIfNeeded(store: ProviderConfigStore.shared)
                     // Refresh model lists once per day to keep them current
@@ -273,6 +424,9 @@ struct MinisApp: App {
                     // the old voice-only whitelist, so their text models + shadow
                     // voice rows recover promptly without waiting for a natural refresh.
                     ProviderConfigStore.shared.migrateVoiceModalityIfNeeded()
+                    // [T-tools-granular-switches] Carry the one-round master
+                    // Tools switch forward into the per-tool Agents switch.
+                    AgentToolSwitch.migrateLegacyIfNeeded()
                     // For existing users with no model groups, create a default group silently
                     Task { await ProviderConfigStore.shared.createDefaultGroupIfNeeded() }
                     shareLog.info("[Share] onAppear — checking for pending share")
@@ -281,6 +435,8 @@ struct MinisApp: App {
                     BackgroundKeepAliveManager.shared.setup()
                     // Monitor network changes to keep iSH DNS up to date
                     NetworkMonitor.shared.start()
+                    // [T-provider-quota] Foreground-only upstream quota refresh.
+                    QuotaStore.shared.start()
                     // Register FileProvider domain for shared files
                     Self.registerFileProviderDomain()
                     // Migrate legacy shared dir to App Group container
@@ -304,9 +460,28 @@ struct MinisApp: App {
                     // exactly as before.
                     if #available(iOS 17.0, *) {
                         Task { @MainActor in
-                            await SyncV2Bootstrap.startIfEnabled()
-                            if !SyncV2Bootstrap.shouldPauseV1() {
-                                await CloudSyncEngine.shared.start()
+                            await Self.startSyncEngines()
+                        }
+                        // [T-ios-reboot-keychain-identity-rotation] Retry once
+                        // protected data unlocks.
+                        //
+                        // This `.onAppear` fires when the root view MOUNTS, not on
+                        // every foreground, so it is a one-shot. Both sync
+                        // bootstraps now bail when the device identity is
+                        // provisional (Keychain unreadable on a pre-first-unlock
+                        // reboot relaunch) — without this observer that bail would
+                        // trade a corrupted zone for no sync at all until the user
+                        // force-quit the app.
+                        //
+                        // Both entry points are idempotent (`syncEngine == nil`
+                        // guard in v1; v2's own start flag), so an extra call on a
+                        // healthy launch is a no-op.
+                        NotificationCenter.default.addObserver(
+                            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+                            object: nil, queue: .main
+                        ) { _ in
+                            Task { @MainActor in
+                                await Self.startSyncEngines()
                             }
                         }
                     }
@@ -330,6 +505,12 @@ struct MinisApp: App {
     private func handleScenePhaseChange(_ phase: ScenePhase) {
         switch phase {
         case .active:
+            // [T-soul-diag] Cache against SOUL.md each time the app comes to
+            // the front; logged when it differs from last time.
+            // [FIX-261019-19] …and refreshed when the disk names someone else.
+            if SoulDiag.snapshot("foreground") {
+                SoulStore.refreshCache(source: "foreground")
+            }
             let remaining = UIApplication.shared.backgroundTimeRemaining
             if let entry = backgroundEntryDate {
                 let elapsed = Date().timeIntervalSince(entry)
@@ -346,6 +527,10 @@ struct MinisApp: App {
             // while suspended. Clear the credential cache once on resume so the
             // first resolve re-reads truth.
             ProviderCredentialCache.shared.invalidateAll()
+            // [T-ios-provider-row-keychain-in-body] Same backstop for the
+            // Providers-list row cache — foreground resume can follow a
+            // credential change that never bumped `authRevision`.
+            ProviderRowCredentialCache.shared.invalidateAll()
 
             // Unified audio re-assertion on foreground return: stop the background
             // keep-alive track and re-apply the correct session category for the
@@ -369,7 +554,15 @@ struct MinisApp: App {
                 SessionLockStore.shared.evaluateAppLock()
 
                 CrashReporter.shared.onAppLaunch()
+                // [T-resource-diag] Start the 60s port/resource sampler. Cheap
+                // and off the main queue; see ResourceDiagnostics.
+                ResourceDiagnostics.start()
+                // [T-perf-cpu-probe] Periodic flush of the CPU buckets.
+                PerfProbe.start()
                 CrashReporter.shared.updateMarkerPhase(phase: "active")
+                // [T-mount-retry] GH #452: re-resolve external mounts that failed
+                // to activate (rate-limited; a no-op before the launch pass).
+                MountedFoldersManager.shared.retryFailedMounts(reason: "foreground")
 
                 _ = SessionBadgeStore.shared
                 // [T-ios-session-paused-badge-hardkill] Reconcile .paused badges
@@ -378,21 +571,36 @@ struct MinisApp: App {
                 // SIGKILL) never runs it, so the badge would be missing after
                 // restart. The persisted message tail is the durable source of
                 // truth — scan it on the actor, reconcile on the main actor.
-                let interruptedSessions = await ChatStore.shared.interruptedSessionIds()
+                // [T-ios-group-pause-badge-reconcile-stamp] Carry each tail's
+                // own date so a restored marker is stamped with WHEN the
+                // session was interrupted, not with "now".
+                let interruptedWithDates = await ChatStore.shared.interruptedSessionsWithTailDate()
+                let interruptedSessions = Set(interruptedWithDates.keys)
                 // Exclude sessions that are actively streaming RIGHT NOW: a
                 // resumed/running session's DB tail still looks "interrupted"
                 // (mid-loop shape), but it is executing, not paused — flagging it
                 // would surface a ⏸ badge on a live, spinning session. Active ⇒
                 // never paused. (Mirrors the Android foreground reconcile.)
                 let activeNow = SessionActivityTracker.shared.activeSessions
-                SessionBadgeStore.shared.reconcileInterruptedSessions(interruptedSessions.subtracting(activeNow))
+                // [T-ios-group-pause-badge-reconcile-stamp] One-time repair of
+                // stamps already polluted on existing installs, then reconcile.
+                // Order matters: repair first so a corrected stamp is in place
+                // before reconcile decides whether one "survives".
+                SessionBadgeStore.shared.repairPollutedPausedStamps(entryDates: interruptedWithDates)
+                SessionBadgeStore.shared.reconcileInterruptedSessions(
+                    interruptedSessions.subtracting(activeNow),
+                    entryDates: interruptedWithDates,
+                    trigger: "launch-or-foreground")
                 ISHKernel.shared.refreshDns()
 
                 #if DEBUG
-                debugServer.restartIfDead(port: 8321)
+                debugServer.restartIfDead(port: DebugServer.configuredPort)
                 #endif
 
-                try? await UNUserNotificationCenter.current().setBadgeCount(0)
+                // [T-mac-dock-badge] Back in the app: recompute the badge.
+                // [FIX-261027-33] Nothing is cleared here any more - it counts
+                // unread conversations, which only reading them clears.
+                BackgroundKeepAliveManager.shared.refreshActiveTaskBadge()
                 BackgroundInterruptionTracker.shared.checkOnForeground()
                 // [T-shortcuts-diag-and-pending] Scan for AppIntent runs that
                 // were marked pending but never cleared (i.e. the process was
@@ -410,7 +618,17 @@ struct MinisApp: App {
                 // Activity is lingering (soft-finished, awaiting the user), the
                 // user is now back in the app — dismiss it.
                 AgentLiveActivityManager.shared.dismissFinishedActivityOnForeground()
-                SkillStore.shared.reload()
+                // [T-ios-listsessions-perf] Deferred off the first-frame
+                // critical path. SkillStore.reload() → loadSkills() is a
+                // synchronous @MainActor SQLite query PLUS one filesystem read
+                // of SKILL.md per installed skill, and scenePhase becomes
+                // .active while the launch frame is still being built — it
+                // showed up inside the 1.14 s and 0.52 s launch hangs in the
+                // CPU Profiler trace. Nothing drawn in the first frame reads
+                // `skills`: the slash-command menu and the prompt fragment both
+                // consult it later, on demand. A main-queue async hop lets the
+                // frame commit first, then reloads.
+                DispatchQueue.main.async { SkillStore.shared.reload() }
 
                 if #available(iOS 17.0, *) {
                     SkillFilesystemNotifier.shared.drainIfDirtyAsync(reason: "scenePhase active")
@@ -452,6 +670,19 @@ struct MinisApp: App {
             if #available(iOS 17.0, *) {
                 Task { @MainActor in
                     if SyncV2Bootstrap.shouldPauseV1() {
+                        // [T-icloud-device-heartbeat] Re-announce this device on
+                        // every foreground resume so peers see a fresh lastSeen.
+                        // The record was previously written ONCE per process
+                        // lifetime (V2 startup); a Mac app left open for days
+                        // never refreshed it and read as "last seen N days ago".
+                        if !DeviceIdentity.isProvisional {
+                            await ChatStore.shared.markDirty(recordType: "SyncDeviceV2", recordId: DeviceIdentity.deviceId)
+                        }
+                        // [T-copilot-models-refresh-window] Re-check the model-list
+                        // refresh window on every return to the foreground, so a
+                        // model a provider enabled while the app sat open appears
+                        // without waiting for the next cold launch.
+                        ProviderConfigStore.shared.refreshAllModelsIfNeeded()
                         await SyncCore.shared.fetchNow(trigger: .foregroundTimer)
                         await SyncCore.shared.sendNow(trigger: .foregroundTimer)
                     } else {
@@ -490,9 +721,9 @@ struct MinisApp: App {
                 SkillFilesystemNotifier.shared.drainIfDirtyAsync(reason: "scenePhase background")
             }
             // [T-config-audit-wal-loss] The config-audit DB runs in WAL mode and
-            // nothing else checkpoints it (it lives in its own file, deliberately
-            // outside minis.db). Without a checkpoint here a jetsam can drop
-            // history that only ever reached the -wal sidecar.
+            // is NOT covered by ICloudBackupManager's checkpointing (it lives in
+            // its own file, deliberately outside minis.db). Without a checkpoint
+            // a jetsam can drop history that only ever reached the -wal sidecar.
             // Cheap and synchronous — this is the last reliable moment to do it.
             ConfigAuditLog.shared.checkpoint()
             // "Lock on exit" mode — drop every cached unlock
@@ -539,7 +770,102 @@ struct MinisApp: App {
     private static let fileProviderResetGeneration = 3
     private static let fileProviderResetKey = "fileProviderResetGeneration"
 
+    // MARK: FP launch-failure correlation trace
+
+    /// [T-ios-fp-mac-bootcrash] Append one line to the FP extension's trace file
+    /// (`AppGroup/MinisConfig/fp-sync-trace.log`, same format as FPSyncTraceLog)
+    /// when the installed bundle changes. The FP appex intermittently dies
+    /// pre-main on Macs (SIGILL at DYLD-STUB$$NSExtensionMain, TestFlight
+    /// D8_ZguC2Ikr7Wl0fRI7Ubn) — those launches can never log, so the working
+    /// theory (fileproviderd launching the appex mid-update while the bundle is
+    /// being replaced) can only be confirmed by ordering three timestamps in one
+    /// file: this app-updated marker, the .crash time, and the appex's next
+    /// successful init (which stamps its executable mtime). FPSyncTraceLog is
+    /// compiled into the appex target only, so this is a minimal local append —
+    /// deliberately not a pbxproj membership change.
+    private static func logAppUpdateMarkerForFPTrace() {
+        let fm = FileManager.default
+        let bundle = Bundle.main
+        let ver = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        var execStamp = "?"
+        if let execURL = bundle.executableURL,
+           let mod = (try? fm.attributesOfItem(atPath: execURL.path))?[.modificationDate] as? Date {
+            execStamp = ISO8601DateFormatter().string(from: mod)
+        }
+        let current = "\(ver)(\(build)) exec=\(execStamp)"
+        let key = "fpTraceLastSeenBundleStamp"
+        let previous = UserDefaults.standard.string(forKey: key)
+        guard previous != current else { return }
+        UserDefaults.standard.set(current, forKey: key)
+
+        guard let container = fm.containerURL(forSecurityApplicationGroupIdentifier: "group.com.openminis.app") else { return }
+        let dir = container.appendingPathComponent("MinisConfig", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("fp-sync-trace.log")
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        let onMac = ProcessInfo.processInfo.isiOSAppOnMac
+        let line = "[\(fmt.string(from: Date()))] [FPSyncTrace] app-updated old=\(previous ?? "none") new=\(current) mac=\(onMac)\n"
+        if let data = line.data(using: .utf8) {
+            if fm.fileExists(atPath: url.path), let h = try? FileHandle(forWritingTo: url) {
+                defer { try? h.close() }
+                _ = try? h.seekToEnd()
+                try? h.write(contentsOf: data)
+            } else {
+                try? data.write(to: url)
+            }
+        }
+        lifecycleLog.info("[FPSyncTrace] app-updated old=\(previous ?? "none") new=\(current) mac=\(onMac)")
+    }
+
     private static func registerFileProviderDomain() {
+        logAppUpdateMarkerForFPTrace()
+
+        // [T-ios-fp-mac-bootcrash] Circuit breaker, NOT a blanket disable.
+        //
+        // On Macs running the iPhone build the appex can die pre-main (SIGILL
+        // at DYLD-STUB$$NSExtensionMain, nothing of ours executing) and
+        // fileproviderd relaunches it in a tight loop. A registered domain is
+        // the only reason it tries, so the only possible defence lives here.
+        //
+        // The blunt version of this — never register on Mac — shipped as
+        // c4669fca4 and was reverted (90803ceb3) for a good reason: Finder
+        // browsing works between bursts, so the extension boots most of the
+        // time and withholding the domain outright would disable a working
+        // feature to silence a crash report. So withhold only for a machine
+        // that has demonstrably failed to boot the appex several launches in a
+        // row, scoped to this executable generation. See FileProviderBootHealth
+        // for the full rationale and the self-healing properties.
+        if FileProviderBootHealth.shouldWithholdRegistration() {
+            lifecycleLog.warning("[FileProvider] withholding domain registration — appex failed to boot \(FileProviderBootHealth.tripThreshold)x in a row on this build (\(FileProviderBootHealth.describe())); removing any existing domain so fileproviderd stops relaunching it")
+            NSFileProviderManager.getDomainsWithCompletionHandler { domains, _ in
+                guard !domains.isEmpty else { return }
+                for d in domains {
+                    // Plain remove(_:) unregisters only — it does not touch the
+                    // App Group data the user's files actually live in.
+                    NSFileProviderManager.remove(d) { err in
+                        if let err {
+                            lifecycleLog.warning("[FileProvider] breaker deregister of \(d.identifier.rawValue) failed: \(err.localizedDescription)")
+                        }
+                    }
+                }
+            }
+            // [T-soul-diag] The SOUL.md seeding and cache refresh further
+            // down are skipped with this return; only the App.init refresh
+            // has run. Record it and how the cache stands.
+            SoulDiag.log("skipped ensureExists/refreshCache(onAppear) because FileProvider registration is withheld (breaker)", warn: true)
+            SoulDiag.snapshot("onAppear-withheld")
+            return
+        }
+        // Count this attempt. The appex clears it the moment it boots, so this
+        // only accumulates while launches are actually failing.
+        let pending = FileProviderBootHealth.noteRegistrationAttempt()
+        if pending > 1 {
+            lifecycleLog.warning("[FileProvider] appex has not reported a successful boot since \(pending) registration(s) on this build")
+        }
+
         let root = AIChatViewModel.minisAppGroupRoot
         let fm = FileManager.default
         // Ensure all three subdirectories exist.
@@ -558,7 +884,7 @@ struct MinisApp: App {
         // the async hop only delayed cachedMetadata for no reason and let the
         // sidebar title render stale first. App.init() already pre-loads it; this
         // keeps the cache fresh after ensureExists() seeds a first-launch SOUL.md.
-        SoulStore.refreshCache()
+        SoulStore.refreshCache(source: "onAppear")
 
         // Clean up stale directory created by a bug where workingSet identifier
         // was passed through as a subdirectory name.

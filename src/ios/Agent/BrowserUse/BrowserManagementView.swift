@@ -69,6 +69,9 @@ struct BrowserManagementView: View {
             let vp = pool.userAgentProfile.viewportSize
             Text("Viewport: \(vp.width)×\(vp.height)")
         }
+        // minis-config writes these settings straight to UserDefaults; show
+        // what is stored now, not what this pool read when it was created.
+        .onAppear { pool.syncGlobalDefaultsFromStore() }
     }
 
     private func displayUA(for profile: UserAgentProfile) -> String {
@@ -102,7 +105,7 @@ struct BrowserManagementView: View {
         }
         .contextMenu {
             Button {
-                UIPasteboard.general.string = displayUA(for: profile)
+                Pasteboard.string = displayUA(for: profile)
             } label: {
                 Label("Copy User Agent", systemImage: "doc.on.doc")
             }
@@ -143,7 +146,7 @@ struct BrowserManagementView: View {
         .contextMenu {
             if !customUA.isEmpty {
                 Button {
-                    UIPasteboard.general.string = customUA
+                    Pasteboard.string = customUA
                 } label: {
                     Label("Copy User Agent", systemImage: "doc.on.doc")
                 }
@@ -171,6 +174,7 @@ struct BrowserManagementView: View {
             }
         }
         .onAppear {
+            pool.syncGlobalDefaultsFromStore()
             if pool.customViewportWidth > 0 {
                 viewportWidthText = String(pool.customViewportWidth)
             }

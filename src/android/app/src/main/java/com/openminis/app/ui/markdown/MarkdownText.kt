@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
 import androidx.compose.foundation.Image
@@ -15,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -75,6 +75,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -232,7 +233,7 @@ private fun CodeBlockView(block: MarkdownParser.Block.CodeBlock) {
             ) {
                 Icon(
                     Icons.Default.ContentCopy,
-                    contentDescription = "Copy code",
+                    contentDescription = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.copy_code_block),
                     modifier = Modifier.height(16.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -525,8 +526,15 @@ private fun InlineContent(
     val linkListener = remember(context) {
         LinkInteractionListener { link ->
             val url = (link as? LinkAnnotation.Url)?.url ?: return@LinkInteractionListener
+            // [T-android-user-initiated-scheme-dispatch] User tapped a link
+            // in rendered markdown — dispatch any scheme.
             val handled = com.openminis.app.ui.browser.BrowserExternalSchemeHandler
-                .handle(context, url)
+                .handle(
+                    context,
+                    url,
+                    com.openminis.app.ui.browser.BrowserExternalSchemeHandler
+                        .Origin.USER_INITIATED,
+                )
             if (handled) return@LinkInteractionListener
             runCatching {
                 context.startActivity(
@@ -562,6 +570,8 @@ private fun parseInline(
 ): AnnotatedString = buildAnnotatedString {
     var i = 0
     val len = text.length
+    // [T-md-inline-html] Built on the first whitelisted open tag only.
+    var htmlPairs: InlineHtmlTags.LazyPairs? = null
 
     while (i < len) {
         // Escaped character
@@ -662,10 +672,72 @@ private fun parseInline(
             }
         }
 
+        // [T-md-inline-html] An entity is its decoded text (`&lt;br&gt;` shows
+        // `<br>`), appended as is and never scanned as a tag.
+        if (text[i] == '&') {
+            val entity = InlineHtmlTags.entityAt(text, i)
+            if (entity != null) {
+                append(entity.first)
+                i += entity.second
+                continue
+            }
+        }
+
+        // [T-md-inline-html] <br> and the whitelisted inline tags; anything
+        // else (and an open tag whose close is not on this line) stays literal.
+        if (text[i] == '<' && InlineHtmlTags.mayStartTag(text, i)) {
+            val br = InlineHtmlTags.brLength(text, i)
+            if (br > 0) {
+                append('\n')
+                i = InlineHtmlTags.afterBr(text, i, br)
+                continue
+            }
+            val open = InlineHtmlTags.openAt(text, i)
+            val close = if (open != null) {
+                (htmlPairs ?: InlineHtmlTags.LazyPairs(text).also { htmlPairs = it }).closeOf(i)
+            } else {
+                -1
+            }
+            if (open != null && close != -1) {
+                val content = text.substring(i + open.length, close)
+                if (open.kind == InlineHtmlTags.Kind.CODE) {
+                    withStyle(SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        color = inlineCodeColor,
+                        background = inlineCodeBg,
+                        fontSize = (baseStyle.fontSize.value * 0.85).sp,
+                    )) { append(content) }
+                } else {
+                    withStyle(inlineHtmlStyle(open.kind)) {
+                        append(parseInline(content, color, baseStyle, inlineCodeBg, inlineCodeColor, linkColor, linkListener))
+                    }
+                }
+                i = InlineHtmlTags.closeEnd(text, close, open)
+                continue
+            }
+        }
+
         // Regular character
         append(text[i])
         i++
     }
+}
+
+/** [T-md-inline-html] The span for a whitelisted inline tag (not `<code>`). */
+private fun inlineHtmlStyle(kind: InlineHtmlTags.Kind): SpanStyle = when (kind) {
+    InlineHtmlTags.Kind.BOLD -> SpanStyle(fontWeight = FontWeight.Bold)
+    InlineHtmlTags.Kind.ITALIC -> SpanStyle(fontStyle = FontStyle.Italic)
+    InlineHtmlTags.Kind.UNDERLINE -> SpanStyle(textDecoration = TextDecoration.Underline)
+    InlineHtmlTags.Kind.STRIKE -> SpanStyle(textDecoration = TextDecoration.LineThrough)
+    InlineHtmlTags.Kind.SUB -> SpanStyle(
+        baselineShift = androidx.compose.ui.text.style.BaselineShift.Subscript,
+        fontSize = 0.75.em,
+    )
+    InlineHtmlTags.Kind.SUP -> SpanStyle(
+        baselineShift = androidx.compose.ui.text.style.BaselineShift.Superscript,
+        fontSize = 0.75.em,
+    )
+    InlineHtmlTags.Kind.CODE -> SpanStyle(fontFamily = FontFamily.Monospace)
 }
 
 // ─── Media blocks (inline image / video / audio) ────────────────────────────
@@ -735,8 +807,20 @@ private fun openMediaExternally(context: Context, file: File, mime: String) {
 private fun MinisImageBlock(block: MarkdownParser.Block.Image) {
     val surfaceBg = MaterialTheme.colorScheme.surfaceVariant
     val borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+    // [T-android-image-session-direct] Carry the owning chat session (when
+    // this markdown is rendered inside one) so a minis:// image resolves in
+    // that session's directory rather than through global state.
+    val sessionId = com.openminis.app.ui.chat.LocalMarkdownSessionId.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val model = androidx.compose.runtime.remember(block.url, sessionId) {
+        if (sessionId == null || !block.url.startsWith("minis://")) block.url
+        else coil.request.ImageRequest.Builder(context)
+            .data(block.url)
+            .setParameter(com.openminis.app.ui.MinisImageFetcher.SESSION_PARAM, sessionId)
+            .build()
+    }
     AsyncImage(
-        model = block.url,
+        model = model,
         contentDescription = block.alt.ifEmpty { filenameFromUrl(block.url) },
         contentScale = ContentScale.Fit,
         modifier = Modifier
@@ -769,18 +853,10 @@ private fun MinisVideoBlock(block: MarkdownParser.Block.Video) {
             return@produceState
         }
         value = withContext(Dispatchers.IO) {
-            val retriever = MediaMetadataRetriever()
-            try {
-                retriever.setDataSource(f.absolutePath)
-                val bmp = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                android.util.Log.d("MdMedia", "video thumbnail for ${f.name} -> ${bmp?.width}x${bmp?.height}")
-                bmp
-            } catch (t: Throwable) {
-                android.util.Log.w("MdMedia", "video thumbnail failed: ${t.message}")
-                null
-            } finally {
-                try { retriever.release() } catch (_: Throwable) {}
-            }
+            // [FIX-261121-02] Card-sized frame, a few at a time: see VideoThumbnails.
+            val bmp = com.openminis.app.ui.VideoThumbnails.firstFrame(f.absolutePath)
+            android.util.Log.d("MdMedia", "video thumbnail ${f.name} -> ${bmp?.width}x${bmp?.height}")
+            bmp
         }
     }
 
@@ -807,7 +883,12 @@ private fun MinisVideoBlock(block: MarkdownParser.Block.Video) {
                     bitmap = thumb.asImageBitmap(),
                     contentDescription = block.alt.ifEmpty { filename },
                     contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxWidth(),
+                    // [FIX-261121-02] The frame is card-sized now (480 px), smaller than
+                    // the card on most screens: the ratio makes it fill the width as the
+                    // full-size frame did, not sit at its own pixel size in the middle.
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(thumb.width.toFloat() / thumb.height.coerceAtLeast(1)),
                 )
             }
             Icon(

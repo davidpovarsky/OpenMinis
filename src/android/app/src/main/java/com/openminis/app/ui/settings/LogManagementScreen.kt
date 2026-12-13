@@ -70,6 +70,8 @@ import java.io.RandomAccessFile
 fun LogManagementScreen(
     onBack: () -> Unit,
     onLogFileClick: (fileName: String) -> Unit = {},
+    /** [T-config-readable] Opens a Config Changes record's detail page. */
+    onConfigAuditEntryClick: (auditId: String) -> Unit = {},
 ) {
     val context = LocalContext.current
     // T-logs-perf: capped, separated daily/crash lists. Pre-T-logs-perf the
@@ -82,10 +84,14 @@ fun LogManagementScreen(
     // (no further stat calls).
     val dailyLogs = remember { mutableStateListOf<AppLogger.LogFileMeta>() }
     val crashLogs = remember { mutableStateListOf<AppLogger.LogFileMeta>() }
+    // [FEAT-261120-01] The CPU guard's records, and the one not seen yet.
+    val cpuLogs = remember { mutableStateListOf<AppLogger.LogFileMeta>() }
+    var cpuNotice by remember { mutableStateOf(com.openminis.app.diagnostics.CpuGuard.unreadRecord(context)) }
     var totalSize by remember { mutableStateOf(0L) }
     var loading by remember { mutableStateOf(true) }
     var showDeleteAllConfirm by remember { mutableStateOf(false) }
     var loggingEnabled by remember { mutableStateOf(AppLogger.isEnabled(context)) }
+    var loggingVerbose by remember { mutableStateOf(AppLogger.isVerbose(context)) }
 
     // T-config: Logs / Config Changes segmented control. Default to
     // "logs"; a `?tab=config-audit` deep-link query lands users straight
@@ -93,7 +99,9 @@ fun LogManagementScreen(
     val initialTab = remember {
         com.openminis.app.deeplink.DeepLinkCoordinator.consumePendingLogsTab() ?: "logs"
     }
-    var tab by remember { mutableStateOf(initialTab) }
+    // rememberSaveable: coming back from a Config Changes record's detail
+    // page [T-config-readable] must land on the same tab.
+    var tab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(initialTab) }
 
     val refreshTrigger = remember { mutableStateOf(0) }
     LaunchedEffect(refreshTrigger.value) {
@@ -107,15 +115,21 @@ fun LogManagementScreen(
             val d = AppLogger.listLogFileMetas(prefix = "minis-", limit = 100)
             val cJ = AppLogger.listLogFileMetas(prefix = "crash-", limit = 100)
             val cN = AppLogger.listLogFileMetas(prefix = "native-crash-", limit = 100)
-            // Merge Java + native crashes, sort newest-first by name (both
-            // share the YYYY-MM-DD_HH-mm-ss suffix that sorts cleanly), cap.
-            val merged = (cJ + cN).sortedByDescending { it.name }.take(100)
+            // Merge Java + native crashes, sort newest-first by the stamp after
+            // "crash-" (both share the YYYY-MM-DD_HH-mm-ss start that sorts
+            // cleanly), cap. Sorting by the whole name put every native-crash-
+            // row above every crash- row, whatever their times (GH #426).
+            val merged = (cJ + cN).sortedByDescending { it.name.substringAfter("crash-") }.take(100)
             // totalSize sums only the displayed rows. Older / over-cap files
             // are still on disk but excluded from the cap-100 view; the
             // footer wording matches what the user actually sees here.
             val sum = (d.sumOf { it.sizeBytes }) + (merged.sumOf { it.sizeBytes })
             Triple(d, merged, sum)
         }
+        val cpu = withContext(Dispatchers.IO) {
+            AppLogger.listLogFileMetas(prefix = com.openminis.app.diagnostics.CpuGuard.FILE_PREFIX, limit = 10)
+        }
+        cpuLogs.clear(); cpuLogs.addAll(cpu)
         dailyLogs.clear(); dailyLogs.addAll(daily)
         crashLogs.clear(); crashLogs.addAll(crash)
         totalSize = total
@@ -149,7 +163,7 @@ fun LogManagementScreen(
 
         if (tab == "config-audit") {
             // Audit body. Owns its own scrolling.
-            ConfigAuditScreen(modifier = Modifier.fillMaxSize())
+            ConfigAuditScreen(modifier = Modifier.fillMaxSize(), onOpenEntry = onConfigAuditEntryClick)
         } else {
             // Logs body — original layout. The LazyColumn picks up
             // viewport height since the scaffold gave us a Column slot.
@@ -157,12 +171,23 @@ fun LogManagementScreen(
                 context = context,
                 dailyLogs = dailyLogs,
                 crashLogs = crashLogs,
+                cpuLogs = cpuLogs,
+                cpuNotice = cpuNotice,
+                onCpuNoticeSeen = {
+                    com.openminis.app.diagnostics.CpuGuard.markRead(context)
+                    cpuNotice = null
+                },
                 totalSize = totalSize,
                 loading = loading,
                 loggingEnabled = loggingEnabled,
                 onToggleLogging = {
                     loggingEnabled = it
                     AppLogger.setEnabled(context, it)
+                },
+                loggingVerbose = loggingVerbose,
+                onSetVerbose = {
+                    loggingVerbose = it
+                    AppLogger.setVerbose(context, it)
                 },
                 onLogFileClick = onLogFileClick,
                 onDeleteAll = { showDeleteAllConfirm = true },
@@ -201,19 +226,42 @@ private fun LogsBody(
     context: Context,
     dailyLogs: List<AppLogger.LogFileMeta>,
     crashLogs: List<AppLogger.LogFileMeta>,
+    cpuLogs: List<AppLogger.LogFileMeta>,
+    cpuNotice: String?,
+    onCpuNoticeSeen: () -> Unit,
     totalSize: Long,
     loading: Boolean,
     loggingEnabled: Boolean,
     onToggleLogging: (Boolean) -> Unit,
+    loggingVerbose: Boolean,
+    onSetVerbose: (Boolean) -> Unit,
     onLogFileClick: (fileName: String) -> Unit,
     onDeleteAll: () -> Unit,
 ) {
-    val anyFiles = dailyLogs.isNotEmpty() || crashLogs.isNotEmpty()
+    val anyFiles = dailyLogs.isNotEmpty() || crashLogs.isNotEmpty() || cpuLogs.isNotEmpty()
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState()),
     ) {
+        // [FEAT-261120-01] One line, only here and only until it is seen: the
+        // CPU guard recorded a thread stuck at high CPU. Opening the record
+        // (it can be shared from its page) or dismissing it clears the line.
+        if (cpuNotice != null) {
+            SettingsSection(footer = stringResource(R.string.log_cpu_guard_notice_footer)) {
+                SettingsRow(
+                    title = stringResource(R.string.log_cpu_guard_notice_title),
+                    onClick = { onCpuNoticeSeen(); onLogFileClick(cpuNotice) },
+                )
+                SettingsRow(
+                    title = stringResource(R.string.log_cpu_guard_notice_dismiss),
+                    onClick = onCpuNoticeSeen,
+                    showChevron = false,
+                    showDivider = false,
+                )
+            }
+        }
+
         // ── Logging ─────────────────────────────────────────────────────
         SettingsSection(
             header = stringResource(R.string.log_section_logging),
@@ -225,6 +273,26 @@ private fun LogsBody(
                 onCheckedChange = onToggleLogging,
                 showDivider = false,
             )
+        }
+
+        // [T-android-log-level] Mirrors iOS's "Detail Level" picker.
+        if (loggingEnabled) {
+            SettingsSection(
+                header = stringResource(R.string.log_section_detail_level),
+                footer = stringResource(R.string.log_detail_level_footer),
+            ) {
+                SettingsChoiceRow(
+                    title = stringResource(R.string.log_detail_level_info),
+                    selected = !loggingVerbose,
+                    onSelect = { onSetVerbose(false) },
+                )
+                SettingsChoiceRow(
+                    title = stringResource(R.string.log_detail_level_verbose),
+                    selected = loggingVerbose,
+                    onSelect = { onSetVerbose(true) },
+                    showDivider = false,
+                )
+            }
         }
 
         // While the IO load is in flight (single frame in practice, but the
@@ -279,6 +347,23 @@ private fun LogsBody(
                         value = Formatter.formatFileSize(context, meta.sizeBytes),
                         onClick = { onLogFileClick(meta.name) },
                         showDivider = index < crashLogs.size - 1,
+                    )
+                }
+            }
+        }
+
+        // ── [FEAT-261120-01] CPU guard records — only show when present ─
+        if (cpuLogs.isNotEmpty()) {
+            SettingsSection(
+                header = stringResource(R.string.log_section_cpu_guard),
+                footer = stringResource(R.string.log_section_cpu_guard_footer),
+            ) {
+                cpuLogs.forEachIndexed { index, meta ->
+                    SettingsValueRow(
+                        title = meta.name,
+                        value = Formatter.formatFileSize(context, meta.sizeBytes),
+                        onClick = { onLogFileClick(meta.name) },
+                        showDivider = index < cpuLogs.size - 1,
                     )
                 }
             }

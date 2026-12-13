@@ -1,5 +1,7 @@
 package com.openminis.app.speech
 
+import com.openminis.app.util.replaceEach
+
 /**
  * [T-android-voice-text-sanitizer] Cleans a text unit before it is handed to
  * TTS. Port of iOS `Providers/Voice/VoiceTextSanitizer.swift`.
@@ -67,7 +69,9 @@ object VoiceTextSanitizer {
      * visible text.
      */
     private fun stripMarkdown(text: String, phrases: LinkPhrases): String {
-        var s = text
+        // [T-md-inline-html] <br> → space and whitelisted style tags out, so
+        // "b" / "br" are never read aloud; code is left for the rules below.
+        var s = com.openminis.app.ui.markdown.InlineHtmlTags.stripForPreview(text)
         // Fenced code blocks are dropped entirely — reading code aloud is noise.
         s = s.replace(Regex("```[\\s\\S]*?```"), " ")
         // Inline `code` → keep the inner text.
@@ -109,7 +113,7 @@ object VoiceTextSanitizer {
      */
     private fun rewriteMarkdownLinks(text: String, phrases: LinkPhrases): String {
         val re = Regex("!?\\[([^\\]]*)\\]\\(([^)\\s]+)[^)]*\\)")
-        return re.replace(text) { m ->
+        return re.replaceEach(text) { m ->
             val desc = m.groupValues[1].trim()
             if (desc.isEmpty()) linkPhrase(m.groupValues[2], phrases) else desc
         }
@@ -117,7 +121,7 @@ object VoiceTextSanitizer {
 
     /** Replace bare http(s) URLs in plain text with the spoken link phrase. */
     private fun rewriteBareUrls(text: String, phrases: LinkPhrases): String =
-        Regex("https?://[^\\s)\\]]+").replace(text) { m -> linkPhrase(m.value, phrases) }
+        Regex("https?://[^\\s)\\]]+").replaceEach(text) { m -> linkPhrase(m.value, phrases) }
 
     private fun linkPhrase(url: String, phrases: LinkPhrases): String {
         val host = hostOf(url)

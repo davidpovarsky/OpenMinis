@@ -1,6 +1,5 @@
 import Foundation
 import Combine
-import UIKit
 import UserNotifications
 
 private let gateLogger = AppLogger(category: "ConfigConfirmGate")
@@ -63,7 +62,7 @@ final class ConfigConfirmationGate: ObservableObject {
         // without ever seeing it — notify for whatever is pending at that
         // moment (once per change).
         didEnterBackgroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
+            forName: AppLifecycle.didEnterBackground,
             object: nil,
             queue: .main
         ) { [weak self] _ in
@@ -170,8 +169,9 @@ final class ConfigConfirmationGate: ObservableObject {
     /// notification uses (`BackgroundKeepAliveManager.backgroundNotificationsEnabled`).
     /// Sent at most once per change id (guarded by `notifiedIds`).
     private func notifyIfBackgrounded(_ change: PendingConfigChange) {
-        guard UIApplication.shared.applicationState != .active else { return }
-        guard BackgroundKeepAliveManager.shared.backgroundNotificationsEnabled else {
+        // [T-mac-dock-badge] userIsAway: on a Mac UIKit stays .active while another app is in front.
+        guard KeepAlive.userIsAway else { return }
+        guard KeepAlive.backgroundNotificationsEnabled else {
             gateLogger.info("bg-notify skipped id=\(change.id) — backgroundNotificationsEnabled=false")
             return
         }
@@ -180,7 +180,8 @@ final class ConfigConfirmationGate: ObservableObject {
 
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
-        center.setNotificationCategories([
+        // [T-user-ask] Through the shared registry: a bare set() wipes other features' categories.
+        NotificationCategoryCenter.shared.register([
             UNNotificationCategory(identifier: Self.notifyCategoryId, actions: [], intentIdentifiers: [])
         ])
 
@@ -203,9 +204,10 @@ final class ConfigConfirmationGate: ObservableObject {
         // app so the still-pending sheet is visible. Carry the id for tracing.
         content.userInfo = ["configConfirmId": change.id]
 
-        let current = UIApplication.shared.applicationIconBadgeNumber
-        content.badge = NSNumber(value: current + 1)
-        UIApplication.shared.applicationIconBadgeNumber = current + 1
+        // [T-mac-dock-badge] Through the badge ledger, not "icon + 1".
+        // [FIX-261027-33] The badge as it stands (unread + running): this
+        // notification is not a conversation and adds nothing to it.
+        content.badge = NSNumber(value: KeepAlive.appBadgeTotal())
 
         gateLogger.info("bg-notify post id=\(change.id) captionLen=\(content.body.count)")
         let request = UNNotificationRequest(

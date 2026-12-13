@@ -1,22 +1,6 @@
 import ActivityKit
 import Foundation
 
-struct LiveSessionSnapshot: Codable, Hashable {
-    var sessionId: String
-    var title: String
-    /// SF Symbol name for the current tool (e.g. "globe", "terminal", "doc.text").
-    var toolIcon: String
-    /// Human-readable tool status (e.g. "navigate...", "running...", "get_text...").
-    var toolStatus: String
-    var loopIteration: Int
-    /// True once this session's task has finished. Drives the "completed" look
-    /// (checkmark + last message) in the Live Activity. Defaulted so all
-    /// existing snapshot construction sites compile unchanged.
-    var isCompleted: Bool = false
-    /// One-line summary of the final assistant reply, shown when `isCompleted`.
-    var lastMessage: String = ""
-}
-
 @available(iOS 16.2, *)
 struct AgentActivityAttributes: ActivityAttributes {
     var startDate: Date
@@ -59,6 +43,10 @@ struct AgentActivityAttributes: ActivityAttributes {
         /// [T-ios-live-activity-audio-toggle] Short title of the current audio
         /// (the player's `fileName`), for optional display. Defaulted for decoding.
         var audioTitle: String = ""
+        /// [T-la-mute-sync] The app's read-aloud mute (`VoiceOutputState.isMuted`).
+        /// The Live Activity speaker button toggles THAT state, so its glyph
+        /// shows it: slash = muted, wave = not muted. Defaulted for decoding.
+        var isAudioMuted: Bool = false
         /// [T-ios-live-activity-privacy-duration] Wall-clock moment the LAST
         /// task finished, set only on the soft-finish (allCompleted) push. The
         /// widget renders `finishedAt − attributes.startDate` as a static
@@ -76,5 +64,15 @@ struct AgentActivityAttributes: ActivityAttributes {
         /// icon). Defaulted so ContentStates encoded before this field existed
         /// still decode.
         var privacyMode: Bool = false
+    }
+}
+
+@available(iOS 16.2, *)
+extension AgentActivityAttributes.ContentState {
+    /// [T-la-final-state] The one outcome every finished session shares, or
+    /// nil when there are none or they differ (a mix reads as "N done").
+    var sharedEndOutcome: LiveSessionEndOutcome? {
+        guard allCompleted, let first = sessions.first?.endKind else { return nil }
+        return sessions.allSatisfy { $0.endKind == first } ? first : nil
     }
 }

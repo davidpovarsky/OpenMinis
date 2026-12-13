@@ -1,6 +1,5 @@
 import Foundation
 import SwiftAnthropic
-import UIKit
 import os.log
 
 private let logger = AppLogger(category: "AnthropicAgent")
@@ -63,13 +62,21 @@ final class AnthropicAgentProvider: AgentProvider {
         let anthropicTools = convertTools(tools)
         let cachedMessages = messagesWithCacheBreakpoints(anthropicMessages)
 
-        // Pass tool result images to the patcher via thread-safe shared storage
-        if !pendingToolResultImages.isEmpty {
-            RequestBodyPatcher.setToolResultImages(pendingToolResultImages)
-            #if DEBUG
-            AgentRequestTrace.shared.step("anthropic.setToolResultImages", detail: "ids=\(Array(pendingToolResultImages.keys))")
-            #endif
-        }
+        // [T-anthropic-toolimages-cross-request] Tool-result images travel to the
+        // URLProtocol patcher through process-global storage, so they must be
+        // addressed to THIS request. Without a token the patcher consumed
+        // whatever was set last, and with several sessions streaming at once
+        // that is routinely another conversation's payload — see
+        // RequestBodyPatcher.setToolResultImages.
+        //
+        // The token rides on a header that the protocol strips before the
+        // request leaves the device, the same mechanism X-Minis-OAuth-UUID
+        // already uses.
+        let requestToken = stageToolResultImages()
+        // [T-agent-concurrency-probe] One line per outgoing Anthropic stream, so
+        // the interleaving of concurrent sessions is visible in a device log
+        // instead of being inferred from thread ids after a crash.
+        logger.info("[AgentConcurrency] stream START token=\(requestToken.prefix(8)) model=\(self.model.id) msgs=\(messages.count) images=\(self.pendingToolResultImages.count)")
 
         // Set thinking config for RequestBodyPatcher injection (SDK doesn't support thinking natively).
         //
@@ -105,8 +112,12 @@ final class AnthropicAgentProvider: AgentProvider {
             // call with max_tokens=256 → stop_reason=max_tokens,
             // thinking_tokens=256/256, empty body). Legacy (<=4.5) models
             // default to no thinking, so absence is fine there.
-            RequestBodyPatcher.setThinkingDisabled()
-            logger.info("Thinking explicitly DISABLED (adaptive default-on model, level=off)")
+            // [T-ios-thinking-flag-cross-request] Stamp the model this intent
+            // belongs to — the flag is process-global and another Anthropic
+            // request (e.g. title generation, also `.off`, possibly a different
+            // model) may reach the wire between this set and its take.
+            RequestBodyPatcher.setThinkingDisabled(modelId: model.id)
+            logger.info("Thinking OFF intent (adaptive model, level=off) model=\(self.model.id) wire=\(AnthropicProvider.offThinking(for: self.model.id))")
         }
 
         // Anthropic-compat proxies (e.g. DeepSeek's deepseek-v4-pro endpoint
@@ -181,15 +192,8 @@ final class AnthropicAgentProvider: AgentProvider {
             logger.info("Compat-proxy thinking echo: queued \(history.compactMap { $0 }.count) reasoning block(s) across \(history.count) assistant turn(s), placeholder=\(injectPlaceholder)")
         }
 
-        let parameter = MessageParameter(
-            model: .other(model.id),
-            messages: cachedMessages,
-            maxTokens: maxTokens,
-            system: provider.resolveSystemPrompt(systemPrompt),
-            temperature: provider.effectiveTemperature(0.7),
-            tools: anthropicTools,
-            toolChoice: .init(type: .auto)
-        )
+        let parameter = messageParameter(messages: cachedMessages, tools: anthropicTools,
+                                         systemPrompt: systemPrompt, maxTokens: maxTokens)
 
         #if DEBUG
         // Note: request body is captured by the URLProtocol layer (OAuthURLProtocol / EagerStreamingURLProtocol).
@@ -212,6 +216,12 @@ final class AnthropicAgentProvider: AgentProvider {
         // path stays terminal. Only transient NSURLError codes are retried; auth
         // (401), rate-limit (429), 4xx/5xx and any non-network error fall straight
         // through to mapError() → group fallback, unchanged. [diag-0800 Q2 / -1005]
+        // [FEAT-261031-01] Record only: the stream's trace (StreamTrace).
+        // [FEAT-261031-02] Configured before the request, so the wait lines
+        // before the head name the provider.
+        let trace = StreamTraceRecorder.current
+        trace?.configure(prov: "anthropic", ep: provider.isClaudeCode ? "oauth" : "apikey",
+                         rawTag: provider.traceTag, host: provider.traceHost)
         let stream: AsyncThrowingStream<MessageStreamResponse, Error>
         var establishAttempt = 0
         while true {
@@ -252,6 +262,7 @@ final class AnthropicAgentProvider: AgentProvider {
             }
         }
 
+        trace?.head(status: 200)   // the SDK returns the stream only after a 200 head
         return AsyncThrowingStream { continuation in
             let task = Task {
                 // Track current tool for accumulating partial JSON.
@@ -284,13 +295,66 @@ final class AnthropicAgentProvider: AgentProvider {
                 }
                 var isThinkingBlock = false
                 var thinkingContent = ""
+                /// [FIX-261018-12] Key for the transport's refusal details.
+                var streamMessageId: String?
+                /// [FIX-261031-17] A relay that sends the whole `input` in
+                /// content_block_start and no input_json_delta. Used only when
+                /// no delta arrived; a standard start carries an empty input,
+                /// so this stays nil and nothing changes.
+                var currentToolStartInput: [String: Any]?
+                /// [FIX-261031-17] Whether a stop reason arrived, and how many
+                /// tool calls this stream completed - for the end-of-stream
+                /// stop reason below.
+                var sawStopReason = false
+                var completedToolCalls = 0
+
+                /// [FIX-261031-17] Close a tool_use block the server never
+                /// closed: no content_block_stop before the next block, the
+                /// message_delta, or the end of the stream (an
+                /// Anthropic-compatible relay ended the stream right after a
+                /// tool call's arguments, and the call was dropped, so the turn
+                /// read as an empty reply). Only arguments that are one
+                /// complete JSON object are used - a truncated command is never
+                /// run; the stream then fails as truncated. A no-op when no
+                /// tool block is open, which is always the case on a standard
+                /// stream.
+                func closeUnterminatedTool(at site: String) throws {
+                    guard let toolId = currentToolId, let toolName = currentToolName else { return }
+                    let raw = currentToolJsonJoined()
+                    let args = raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? currentToolStartInput
+                        : Self.completeJsonObject(raw)
+                    currentToolId = nil
+                    currentToolName = nil
+                    currentToolStartInput = nil
+                    currentToolJsonChunks.removeAll(keepingCapacity: true)
+                    currentToolJsonByteCount = 0
+                    lastToolJoined = ""
+                    lastToolJoinedAtCount = 0
+                    guard let args else {
+                        logger.warning("[StreamSalvage] tool_use \(toolName) not closed by the server at \(site) and its arguments are incomplete (\(raw.count) chars) - not run")
+                        throw LLMError.transientError(
+                            message: "The response ended in the middle of a tool call (\(toolName)): the server did not finish sending it."
+                        )
+                    }
+                    logger.warning("[StreamSalvage] tool_use \(toolName) not closed by the server at \(site) - arguments complete (\(raw.count) chars), closing it")
+                    continuation.yield(.toolCallComplete(id: toolId, name: toolName, args: args, metadata: nil))
+                    completedToolCalls += 1
+                }
 
                 do {
                     for try await response in stream {
+                        // [FEAT-261031-01] Record only: every SSE event the SDK
+                        // decoded, pings included (they have no streamEvent).
+                        trace?.wireEvent(ping: response.type == "ping")
+                        if response.type == "ping" { trace?.count("pings_sdk") }
                         guard let event = response.streamEvent else { continue }
 
                         switch event {
                         case .contentBlockStart:
+                            // A new block while a tool block is still open:
+                            // the server skipped its content_block_stop.
+                            try closeUnterminatedTool(at: "content_block_start")
                             if let block = response.contentBlock {
                                 if block.type == "tool_use" {
                                     let id = block.id ?? UUID().uuidString
@@ -302,6 +366,7 @@ final class AnthropicAgentProvider: AgentProvider {
                                     logger.info("[AnthropicStream] contentBlockStart tool_use raw_id=\(block.id ?? "<NIL→\(id)>") name=\(name) index=\(response.index ?? -1)")
                                     currentToolId = id
                                     currentToolName = name
+                                    currentToolStartInput = Self.startInput(block.input)
                                     currentToolJsonChunks.removeAll(keepingCapacity: true)
                                     currentToolJsonByteCount = 0
                                     lastToolJoined = ""
@@ -309,17 +374,23 @@ final class AnthropicAgentProvider: AgentProvider {
                                     lastToolYieldAt = .distantPast
                                     isThinkingBlock = false
                                     continuation.yield(.contentBlockStart(.toolUse(id: id, name: name)))
+                                    trace?.raw(.toolStart)   // [FEAT-261031-01]
                                 } else if block.type == "thinking" {
                                     isThinkingBlock = true
+                                    trace?.mark("block.thinking")   // [FEAT-261031-01]
                                 } else if block.type == "text" {
                                     isThinkingBlock = false
                                     continuation.yield(.contentBlockStart(.text))
+                                    trace?.mark("block.text")   // [FEAT-261031-01]
                                 }
                             }
 
                         case .contentBlockDelta:
                             if let delta = response.delta {
+                                // [FEAT-261031-01] Record only.
+                                if delta.type == "signature_delta" { trace?.count("signature_deltas") }
                                 if isThinkingBlock {
+                                    if delta.type != "signature_delta" { trace?.raw(.think) }
                                     // Thinking block: SDK exposes thinking content via delta.thinking
                                     let thinkText = delta.thinking ?? delta.text ?? ""
                                     if !thinkText.isEmpty {
@@ -330,7 +401,9 @@ final class AnthropicAgentProvider: AgentProvider {
                                     }
                                 } else if let text = delta.text {
                                     continuation.yield(.textDelta(text))
+                                    trace?.raw(.text)   // [FEAT-261031-01]
                                 } else if let partialJson = delta.partialJson {
+                                    trace?.raw(.toolArg(chars: partialJson.count))   // [FEAT-261031-01]
                                     currentToolJsonChunks.append(partialJson)
                                     currentToolJsonByteCount += partialJson.utf8.count
                                     if let name = currentToolName {
@@ -346,7 +419,11 @@ final class AnthropicAgentProvider: AgentProvider {
                         case .contentBlockStop:
                             if let toolId = currentToolId, let toolName = currentToolName {
                                 let finalJson = currentToolJsonJoined()
-                                let args = Self.parseJsonToDict(finalJson)
+                                // [FIX-261031-17] No delta: the start input, if
+                                // the relay sent one (else {} as before).
+                                let args = finalJson.isEmpty
+                                    ? (currentToolStartInput ?? [:])
+                                    : Self.parseJsonToDict(finalJson)
                                 if args.isEmpty {
                                     // [ToolArgsProbe] Diagnose Kimi/etc. empty-args bug
                                     // — distinguish never-received-delta vs literal "{}"
@@ -362,8 +439,10 @@ final class AnthropicAgentProvider: AgentProvider {
                                 continuation.yield(.toolCallComplete(
                                     id: toolId, name: toolName, args: args, metadata: nil
                                 ))
+                                completedToolCalls += 1
                                 currentToolId = nil
                                 currentToolName = nil
+                                currentToolStartInput = nil
                                 currentToolJsonChunks.removeAll(keepingCapacity: true)
                                 currentToolJsonByteCount = 0
                                 lastToolJoined = ""
@@ -371,10 +450,15 @@ final class AnthropicAgentProvider: AgentProvider {
                             }
 
                         case .messageDelta:
+                            trace?.mark("message_delta")   // [FEAT-261031-01]
+                            // The stop reason ends the content; a still-open
+                            // tool block was never closed by the server.
+                            try closeUnterminatedTool(at: "message_delta")
                             if let usage = response.usage {
                                 continuation.yield(.usage(usage.toLLMUsage()))
                             }
                             if let stopReason = response.delta?.stopReason {
+                                sawStopReason = true
                                 if !thinkingContent.isEmpty {
                                     continuation.yield(.reasoningContent(thinkingContent))
                                 }
@@ -388,10 +472,28 @@ final class AnthropicAgentProvider: AgentProvider {
                                 case "refusal": .refusal
                                 default: .endTurn
                                 }
+                                // [FIX-261018-12] The transport filed the
+                                // refusal's stop_details under this message id.
+                                if reason == .refusal,
+                                   let details = AnthropicRefusalStore.shared.take(messageId: streamMessageId) {
+                                    continuation.yield(.refusalDetails(category: details.category,
+                                                                       explanation: details.explanation))
+                                }
                                 continuation.yield(.done(stopReason: reason))
                             }
 
                         case .messageStart:
+                            // [T-agent-model-identity] `message.model` is the
+                            // model the API says is answering — surfaced so an
+                            // agent's parent can show the effective model.
+                            if let reported = response.message?.model, !reported.isEmpty {
+                                continuation.yield(.responseModel(reported))
+                            }
+                            streamMessageId = response.message?.id
+                            // [FEAT-261031-01] Record only: the meta event and the
+                            // message id's first 8 characters.
+                            trace?.raw(.meta("message_start"))
+                            trace?.note("msg", String((response.message?.id ?? "none").prefix(8)))
                             if let usage = response.message?.usage {
                                 continuation.yield(.usage(usage.toLLMUsage()))
                             }
@@ -399,6 +501,23 @@ final class AnthropicAgentProvider: AgentProvider {
                         case .messageStop:
                             break
                         }
+                    }
+                    // [FIX-261031-17] Clean end of stream with a tool block
+                    // still open. A cancel never runs a half-received call; an
+                    // error goes to the catch below as before.
+                    if !Task.isCancelled { try closeUnterminatedTool(at: "eof") }
+                    // [FIX-261031-17] The stream completed tool calls but never
+                    // sent a stop reason (no message_delta). Content that ends
+                    // in a tool call is a `tool_use` stop; without it the agent
+                    // loop runs the tools and then ends silently instead of
+                    // sending their results back. Nothing changes when a stop
+                    // reason arrived or no tool call completed.
+                    if !Task.isCancelled, !sawStopReason, completedToolCalls > 0 {
+                        logger.warning("[StreamSalvage] stream ended with \(completedToolCalls) tool call(s) and no stop reason - treating it as tool_use")
+                        if !thinkingContent.isEmpty {
+                            continuation.yield(.reasoningContent(thinkingContent))
+                        }
+                        continuation.yield(.done(stopReason: .toolUse))
                     }
                     continuation.finish()
                 } catch {
@@ -421,10 +540,16 @@ final class AnthropicAgentProvider: AgentProvider {
                     let debugBody = "// STREAM ERROR (model: \(self.model.id))\n// \(errorDesc.prefix(1500))"
                     LastAPIRequestBody.shared.set(debugBody, provider: "Anthropic")
                     #endif
-                    continuation.finish(throwing: self.provider.mapError(error))
+                    // An LLMError was raised here on purpose (a truncated tool
+                    // call) and is already classified.
+                    continuation.finish(throwing: (error as? LLMError) ?? self.provider.mapError(error))
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { termination in
+                // [FIX-261107-01] Diagnostics only: the consumer cancelled this stream.
+                if case .cancelled = termination { NetCancelLog.note(.streamCancelled, site: "AnthropicAgentProvider.stream") }
+                task.cancel()
+            }
         }
     }
 
@@ -450,16 +575,21 @@ final class AnthropicAgentProvider: AgentProvider {
     /// Used for Claude 4.6+ which take `output_config.effort` instead of
     /// `thinking.budget_tokens`.
     ///
-    /// xhigh maps to "max" to match Anthropic's nomenclature (low/medium/high/max);
-    /// CLIProxyAPI's models.json shows opus 4.7 advertises levels
-    /// `[low, medium, high, xhigh, max]` so both `xhigh` and `max` are accepted,
-    /// but `max` is the more universally recognized token across 4.6 and 4.7.
-    static func thinkingEffort(for level: ThinkingLevel) -> String {
+    /// [FIX-261029-20] Anthropic's ladder is low / medium / high / xhigh / max,
+    /// and Extra high is its own tier: it goes out as "xhigh". This used to
+    /// fold xhigh, max and ultra onto "max" - written before the xhigh tier
+    /// existed - so Extra high silently paid for the most expensive tier.
+    /// xhigh arrived with Claude Opus 4.7; Claude 4.6 knows only
+    /// low / medium / high / max, so there Extra high falls back to "max", the
+    /// nearest tier it accepts, and the request does not 400. Max and Ultra are
+    /// "max" everywhere. Same rule as Windows (6984c39b1).
+    static func thinkingEffort(for level: ThinkingLevel, modelId: String) -> String {
         switch level {
         case .off: return "low"  // never reached: caller checks isEnabled first
         case .low: return "low"
         case .medium: return "medium"
         case .high: return "high"
+        case .xhigh where AnthropicProvider.supportsXhighEffort(modelId): return "xhigh"
         case .xhigh, .max, .ultra: return "max"
         }
     }
@@ -480,16 +610,23 @@ final class AnthropicAgentProvider: AgentProvider {
         // (1) runs first so any result it injects is then validated by (2).
         let healed = Self.injectMissingToolResults(messages)
         let cleaned = Self.stripOrphanToolResults(healed)
+        // [B02-wire-tool-id] Ids go out in wire form (no `|`, Anthropic's
+        // charset, at most 40 chars) on both sides of each pair, and the
+        // tool-result image is keyed by the same wire id the patcher sees.
+        let wireIds = WireToolIds(messages: cleaned)
+        if let summary = wireIds.lengthSummary {
+            logger.info("[ToolId] protocol=anthropic \(summary)")
+        }
         let mapped: [MessageParameter.Message] = cleaned.map { msg in
             let role: MessageParameter.Message.Role = msg.role == .user ? .user : .assistant
             let objects: [MessageParameter.Message.Content.ContentObject] = msg.parts.compactMap { part in
                 switch part {
                 case .text(let text):
                     return .text(text)
-                case .toolUse(let id, let name, let input):
-                    return .toolUse(sanitizeToolId(id), name, convertToInput(input))
-                case .toolResult(let id, _, let content, let isError, let imageData, let imageMimeType, _, _):
-                    let safeId = sanitizeToolId(id)
+                case .toolUse(let id, let name, let input, _):
+                    return .toolUse(wireIds.wire(id), name, convertToInput(input))
+                case .toolResult(let id, _, let content, let isError, let imageData, let imageMimeType, _, _, _):
+                    let safeId = wireIds.wire(id)
                     if let data = imageData {
                         // Downscale to Anthropic's recommended 1568px to avoid
                         // "many-image" dimension errors in long conversations.
@@ -554,7 +691,7 @@ final class AnthropicAgentProvider: AgentProvider {
             guard msg.role == .assistant else { i += 1; continue }
 
             let toolUses = msg.parts.compactMap { part -> (id: String, name: String)? in
-                if case .toolUse(let id, let name, _) = part { return (id, name) }
+                if case .toolUse(let id, let name, _, _) = part { return (id, name) }
                 return nil
             }
             guard !toolUses.isEmpty else { i += 1; continue }
@@ -565,7 +702,7 @@ final class AnthropicAgentProvider: AgentProvider {
             var satisfied: Set<String> = []
             if i + 1 < messages.count, messages[i + 1].role == .user {
                 for part in messages[i + 1].parts {
-                    if case .toolResult(let id, _, _, _, _, _, _, _) = part {
+                    if case .toolResult(let id, _, _, _, _, _, _, _, _) = part {
                         satisfied.insert(id)
                     }
                 }
@@ -611,13 +748,13 @@ final class AnthropicAgentProvider: AgentProvider {
             switch result[i].role {
             case .assistant:
                 liveToolUseIds = Set(result[i].parts.compactMap { part -> String? in
-                    if case .toolUse(let id, _, _) = part { return id }
+                    if case .toolUse(let id, _, _, _) = part { return id }
                     return nil
                 })
             case .user:
                 let original = result[i].parts
                 let kept = original.filter { part in
-                    if case .toolResult(let id, _, _, _, _, _, _, _) = part {
+                    if case .toolResult(let id, _, _, _, _, _, _, _, _) = part {
                         return liveToolUseIds.contains(id)
                     }
                     return true
@@ -639,7 +776,7 @@ final class AnthropicAgentProvider: AgentProvider {
                 // against. The set is naturally reset on the next assistant
                 // turn (top of this loop).
                 for part in kept {
-                    if case .toolResult(let id, _, _, _, _, _, _, _) = part {
+                    if case .toolResult(let id, _, _, _, _, _, _, _, _) = part {
                         liveToolUseIds.remove(id)
                     }
                 }
@@ -760,50 +897,113 @@ final class AnthropicAgentProvider: AgentProvider {
 
     /// Convert `[String: Any]` to the SDK's `MessageResponse.Content.Input` type.
     private func convertToInput(_ dict: [String: Any]) -> MessageResponse.Content.Input {
-        var result: MessageResponse.Content.Input = [:]
-        for (key, value) in dict {
-            if let s = value as? String {
-                result[key] = .string(s)
-            } else if let n = value as? NSNumber {
-                if CFBooleanGetTypeID() == CFGetTypeID(n) {
-                    result[key] = .bool(n.boolValue)
-                } else {
-                    result[key] = .integer(n.intValue)
-                }
-            }
-        }
-        return result
+        AnthropicToolInputConverter.input(dict)
     }
 
     // MARK: - Image Helpers
 
     /// Anthropic supports up to 8000×8000 / 5MB; we standardize at 2000 long edge
     /// across attachments / browser / read_image. Returns nil if already within bounds.
+    /// [T-ios-listsessions-perf] Cache of downscale results, keyed by a hash of
+    /// the source bytes.
+    ///
+    /// convertMessages runs over the WHOLE history on every turn, so an image
+    /// sent in turn 1 was decoded, redrawn through CoreGraphics and re-JPEG'd
+    /// again on turns 2, 3, 4 … — 2.7 G cycles in the profiled trace, growing
+    /// with conversation length for a result that is byte-identical each time.
+    ///
+    /// NSCache so the entries are evicted under memory pressure rather than
+    /// pinned: these are multi-megabyte values, and this process already has a
+    /// history of allocation-failure aborts.
+    ///
+    /// `NSNull` is the memo for "measured, needs no downscale" — the function
+    /// returns nil for that case, and without a distinct marker every
+    /// already-small image would miss the cache forever and pay a full
+    /// UIImage decode per turn, which is most of the cost being removed.
+    private static let downscaleCache: NSCache<NSNumber, AnyObject> = {
+        let c = NSCache<NSNumber, AnyObject>()
+        c.countLimit = 32
+        return c
+    }()
+
     private static func downscaleForAnthropic(_ data: Data, maxLongEdge: CGFloat = 2000) -> Data? {
-        guard let image = UIImage(data: data), let cgImage = image.cgImage else { return nil }
+        // Hash the bytes rather than the whole Data as a key: identical image
+        // payloads recur across turns, and Data's own hashing already digests
+        // the contents.
+        var hasher = Hasher()
+        hasher.combine(data)
+        hasher.combine(maxLongEdge)
+        let key = NSNumber(value: hasher.finalize())
+
+        if let hit = downscaleCache.object(forKey: key) {
+            return (hit as? NSData) as Data?
+        }
+
+        let result = computeDownscaleForAnthropic(data, maxLongEdge: maxLongEdge)
+        downscaleCache.setObject((result as NSData?) ?? NSNull(), forKey: key)
+        return result
+    }
+
+    private static func computeDownscaleForAnthropic(_ data: Data, maxLongEdge: CGFloat) -> Data? {
+        guard let image = PlatformImage(data: data), let cgImage = image.cgImage else { return nil }
         let pixelW = CGFloat(cgImage.width)
         let pixelH = CGFloat(cgImage.height)
         let longest = max(pixelW, pixelH)
         guard longest > maxLongEdge else { return nil }
         let scale = maxLongEdge / longest
         let newSize = CGSize(width: pixelW * scale, height: pixelH * scale)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
-        let resized = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: newSize)) }
-        return resized.jpegData(compressionQuality: 0.85)
+        return image.redrawn(to: newSize).jpegData(compressionQuality: 0.85)
     }
 
     // MARK: - Tool Conversion
+
+    /// [T-user-ask] Render a nested schema with the SDK's types. Objects appear
+    /// only as array items (Property has no `properties`); item `required`
+    /// lists cannot be expressed here, so the tool's parser enforces them.
+    static func anthropicProperty(_ node: AgentSchemaNode, description: String? = nil) -> JSONSchema.Property {
+        switch node {
+        case .string(let d, let e):
+            return .init(type: .string, description: description ?? d, enumValues: e)
+        case .integer(let d):
+            return .init(type: .integer, description: description ?? d)
+        case .boolean(let d):
+            return .init(type: .boolean, description: description ?? d)
+        case .array(let d, let items, let minItems, let maxItems):
+            return .init(type: .array, description: description ?? d, items: anthropicItems(items),
+                         minItems: minItems, maxItems: maxItems)
+        case .object(let d, _, _):
+            // Not reachable for our schemas; degrade to a described string.
+            return .init(type: .string, description: description ?? d)
+        }
+    }
+
+    static func anthropicItems(_ node: AgentSchemaNode) -> JSONSchema.Items {
+        switch node {
+        case .object(_, let props, _):
+            var p: [String: JSONSchema.Property] = [:]
+            for (name, n) in props { p[name] = anthropicProperty(n) }
+            return .init(type: .object, properties: p)
+        case .string(_, let e): return .init(type: .string, enumValues: e)
+        case .integer: return .init(type: .integer)
+        case .boolean: return .init(type: .boolean)
+        case .array: return .init(type: .array)
+        }
+    }
 
     private func convertTools(_ tools: [AgentToolDefinition]) -> [MessageParameter.Tool] {
         tools.map { tool in
             var properties: [String: JSONSchema.Property] = [:]
             for (name, param) in tool.parameters {
+                // [T-user-ask] A structured param renders its nested schema.
+                if let schema = param.schema {
+                    properties[name] = Self.anthropicProperty(schema, description: param.description)
+                    continue
+                }
                 let type: JSONSchema.JSONType = switch param.type {
                 case .string: .string
                 case .integer: .integer
                 case .boolean: .boolean
+                case .array: .array
                 }
                 properties[name] = JSONSchema.Property(
                     type: type,
@@ -937,8 +1137,12 @@ final class AnthropicAgentProvider: AgentProvider {
         let anthropicTools = convertTools(tools)
         let cachedMessages = messagesWithCacheBreakpoints(anthropicMessages)
 
+        // [T-anthropic-toolimages-cross-request] Same per-request addressing as
+        // the streaming path; a warm-up must not consume another turn's images.
+        let warmupToken = UUID().uuidString
+        RequestBodyPatcher.setRequestToken(warmupToken)
         if !pendingToolResultImages.isEmpty {
-            RequestBodyPatcher.setToolResultImages(pendingToolResultImages)
+            RequestBodyPatcher.setToolResultImages(pendingToolResultImages, requestToken: warmupToken)
         }
 
         // Append a lightweight user message to form a valid request
@@ -973,6 +1177,22 @@ final class AnthropicAgentProvider: AgentProvider {
 
     // MARK: - Helpers
 
+    /// [FIX-261031-17] `raw` when it is exactly one complete JSON object, else
+    /// nil. JSONSerialization rejects trailing garbage and a cut-off object,
+    /// so an unterminated tool call only runs when its arguments arrived whole.
+    static func completeJsonObject(_ raw: String) -> [String: Any]? {
+        guard let data = raw.data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    /// [FIX-261031-17] A non-empty `input` sent whole in content_block_start,
+    /// as plain JSON values; nil for the standard empty `{}`.
+    static func startInput(_ input: [String: MessageResponse.Content.DynamicContent]?) -> [String: Any]? {
+        guard let input, !input.isEmpty,
+              let data = try? JSONEncoder().encode(input) else { return nil }
+        return completeJsonObject(String(decoding: data, as: UTF8.self))
+    }
+
     private static func parseJsonToDict(_ json: String) -> [String: Any] {
         guard let data = json.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -981,3 +1201,164 @@ final class AnthropicAgentProvider: AgentProvider {
         return dict
     }
 }
+
+// BEGIN AnthropicToolInputConverter
+/// [T-anthropic-tool-input-lossless] Replays a stored tool call's arguments as
+/// the `input` of an outbound `tool_use` block.
+///
+/// The previous converter copied only strings and numbers, so arrays, nested
+/// objects and nulls vanished and every non-integer was truncated to an Int.
+/// `user_ask` takes a single array (`questions`), so each earlier call reached
+/// the model as `tool_use user_ask input={}` followed by a real result like
+/// `approved`: the model read that as "empty parameters were approved" and
+/// then imitated it, sending `{}` calls that preflight rejected.
+///
+/// The conversion must be lossless: the request has to show the model exactly
+/// the arguments it sent.
+enum AnthropicToolInputConverter {
+    typealias Value = MessageResponse.Content.DynamicContent
+
+    static func input(_ dict: [String: Any]) -> MessageResponse.Content.Input {
+        dict.mapValues(value)
+    }
+
+    static func value(_ raw: Any) -> Value {
+        switch raw {
+        case let s as String:
+            return .string(s)
+        // Before any numeric cast: an NSNumber from JSONSerialization bridges
+        // to Bool/Int/Double alike, so the boxed type is the only reliable
+        // signal. CFBoolean tells `true` apart from `1`.
+        case let n as NSNumber:
+            return number(n)
+        case let dict as [String: Any]:
+            return .dictionary(input(dict))
+        case let array as [Any]:
+            return .array(array.map(value))
+        case is NSNull:
+            return .null
+        case Optional<Any>.none:
+            return .null
+        default:
+            return .string(jsonFallback(raw))
+        }
+    }
+
+    private static func number(_ n: NSNumber) -> Value {
+        if CFGetTypeID(n) == CFBooleanGetTypeID() { return .bool(n.boolValue) }
+        switch String(cString: n.objCType) {
+        case "c", "s", "i", "l", "q", "C", "S", "I", "L":
+            return .integer(n.intValue)
+        case "Q":
+            // An unsigned value past Int.max must not wrap negative.
+            if let i = Int(exactly: n.uint64Value) { return .integer(i) }
+            return .double(n.doubleValue)
+        default:
+            // "d", "f" and NSDecimalNumber: keep the fraction.
+            let d = n.doubleValue
+            return d.isFinite ? .double(d) : .string(n.stringValue)
+        }
+    }
+
+    /// A value JSON cannot carry as itself (a Date, Data, …) still reaches the
+    /// model as text rather than being dropped.
+    private static func jsonFallback(_ raw: Any) -> String {
+        // isValidJSONObject first: JSONSerialization raises an Objective-C
+        // exception, which Swift cannot catch, on an invalid object.
+        guard JSONSerialization.isValidJSONObject([raw]),
+              let data = try? JSONSerialization.data(withJSONObject: [raw]),
+              let wrapped = String(data: data, encoding: .utf8),
+              wrapped.count >= 2 else { return String(describing: raw) }
+        return String(wrapped.dropFirst().dropLast())
+    }
+}
+// END AnthropicToolInputConverter
+
+// MARK: - The request body, without sending it [T-image-real-seams]
+
+// BEGIN AnthropicRequestBody
+/// Which URLProtocol a request goes through, which decides its body patches:
+/// `.oauth` (OAuthURLProtocol) or `.keyAuth` (EagerStreamingURLProtocol for an
+/// API key, DualAuthURLProtocol for a manual token on a proxy).
+enum AnthropicBodyRoute {
+    case oauth
+    case keyAuth
+}
+
+// MARK: - Reasoning echo gate [T-ctx-count-reasoning]
+
+extension AnthropicAgentProvider {
+    /// Unsigned `thinking` blocks are replayed only to compat proxies whose
+    /// model needs interleaved reasoning (DeepSeek V4, GLM, Kimi ...). The
+    /// official endpoint uses signed blocks this app never carries.
+    /// Keep in step with `echoReasoning` in streamAgentMessageClamped.
+    func echoesReasoningContent(thinkingLevel: ThinkingLevel) -> Bool {
+        let modelMayReason = model.supportsReasoning ?? true
+        let modelRequiresInterleave = model.interleavedReasoningField != nil
+        return modelMayReason && modelRequiresInterleave && !provider.isOfficialAnthropicEndpoint
+    }
+}
+
+extension AnthropicAgentProvider {
+    /// The SDK parameter for converted messages and tools; shared by
+    /// streamAgentMessageClamped and requestBody.
+    func messageParameter(messages cachedMessages: [MessageParameter.Message],
+                          tools anthropicTools: [MessageParameter.Tool],
+                          systemPrompt: String?, maxTokens: Int) -> MessageParameter {
+        MessageParameter(
+            model: .other(model.id),
+            messages: cachedMessages,
+            maxTokens: maxTokens,
+            system: provider.resolveSystemPrompt(systemPrompt),
+            temperature: provider.effectiveTemperature(0.7),
+            tools: anthropicTools,
+            toolChoice: .init(type: .auto)
+        )
+    }
+
+    /// Hand the tool-result images collected by convertMessages to the
+    /// RequestBodyPatcher under a fresh request token, and return the token.
+    /// See [T-anthropic-toolimages-cross-request] at the call in
+    /// streamAgentMessageClamped.
+    func stageToolResultImages() -> String {
+        let requestToken = UUID().uuidString
+        RequestBodyPatcher.setRequestToken(requestToken)
+        if !pendingToolResultImages.isEmpty {
+            RequestBodyPatcher.setToolResultImages(pendingToolResultImages, requestToken: requestToken)
+            #if DEBUG
+            AgentRequestTrace.shared.step("anthropic.setToolResultImages", detail: "ids=\(Array(pendingToolResultImages.keys)) token=\(requestToken.prefix(8))")
+            #endif
+        }
+        return requestToken
+    }
+
+    /// The JSON body this provider puts on the wire for `messages`, without
+    /// any network: the same conversion, cache breakpoints, parameter and image
+    /// staging as streamAgentMessageClamped; the SwiftAnthropic request encoding
+    /// (streamMessage sets stream = true; Endpoint encodes with snake_case keys);
+    /// then the body patches of the URLProtocol `route` names. Thinking flags are
+    /// per-request state set by streamAgentMessageClamped and are not staged here,
+    /// so their patches are no-ops unless something else set them.
+    func requestBody(messages: [AgentMessage], systemPrompt: String?, tools: [AgentToolDefinition],
+                     maxTokens: Int, route: AnthropicBodyRoute) throws -> Data? {
+        pendingToolResultImages.removeAll()
+        let anthropicMessages = convertMessages(messages)
+        let anthropicTools = convertTools(tools)
+        let cachedMessages = messagesWithCacheBreakpoints(anthropicMessages)
+        _ = stageToolResultImages()
+        var parameter = messageParameter(messages: cachedMessages, tools: anthropicTools,
+                                         systemPrompt: systemPrompt, maxTokens: maxTokens)
+        parameter.stream = true
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let request = NSMutableURLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = try encoder.encode(parameter)
+        switch route {
+        case .oauth: RequestBodyPatcher.applyOAuthBodyPatches(to: request)
+        case .keyAuth: RequestBodyPatcher.applyKeyAuthBodyPatches(to: request)
+        }
+        return request.httpBody
+    }
+}
+// END AnthropicRequestBody

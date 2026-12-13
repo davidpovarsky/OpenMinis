@@ -1,5 +1,4 @@
 import Foundation
-import UIKit
 import Darwin.Mach
 
 private let logger = AppLogger(category: "BrowserResourceMonitor")
@@ -13,7 +12,7 @@ private let logger = AppLogger(category: "BrowserResourceMonitor")
 /// don't have enough signal to tell those apart, so this samples the resource
 /// picture around every action.
 ///
-/// Deliberately NOT reusing `SystemResourceMonitor` (AIChatView.swift): that is
+/// Deliberately NOT reusing `SystemResourceMonitor` (AIChatView/Support/): that is
 /// a `@Published` UI ticker on a 2s main-run-loop `Timer` scoped to a visible
 /// sheet, samples *system-wide* CPU via `host_statistics`, and stops when its
 /// view disappears — precisely the moment we most need data (backgrounded, no
@@ -154,14 +153,7 @@ final class BrowserResourceMonitor {
     /// actor; callers are already `@MainActor` and this avoids the hop that
     /// reading `UIApplication.shared.applicationState` would otherwise require.
     func snapshot() -> Snapshot {
-        let state = UIApplication.shared.applicationState
-        let stateName: String
-        switch state {
-        case .active: stateName = "active"
-        case .inactive: stateName = "inactive"
-        case .background: stateName = "background"
-        @unknown default: stateName = "unknown"
-        }
+        let stateName = AppLifecycle.stateName
 
         let thermal: String
         switch ProcessInfo.processInfo.thermalState {
@@ -174,9 +166,9 @@ final class BrowserResourceMonitor {
 
         // UIKit returns a huge sentinel when we're not actually in a background
         // task; reporting "1.79e+308s left" would be noise.
-        let rawRemaining = UIApplication.shared.backgroundTimeRemaining
+        let rawRemaining = AppLifecycle.backgroundTimeRemaining
         let remaining: TimeInterval? =
-            (state == .background && rawRemaining < 24 * 60 * 60) ? rawRemaining : nil
+            (stateName == "background" && rawRemaining < 24 * 60 * 60) ? rawRemaining : nil
 
         return Snapshot(
             appState: stateName,
@@ -365,10 +357,10 @@ final class BrowserResourceMonitor {
     private func observeLifecycle() {
         let center = NotificationCenter.default
         let transitions: [(Notification.Name, String)] = [
-            (UIApplication.didEnterBackgroundNotification, "didEnterBackground"),
-            (UIApplication.willEnterForegroundNotification, "willEnterForeground"),
-            (UIApplication.didBecomeActiveNotification, "didBecomeActive"),
-            (UIApplication.willResignActiveNotification, "willResignActive"),
+            (AppLifecycle.didEnterBackground, "didEnterBackground"),
+            (AppLifecycle.willEnterForeground, "willEnterForeground"),
+            (AppLifecycle.didBecomeActive, "didBecomeActive"),
+            (AppLifecycle.willResignActive, "willResignActive"),
         ]
         for (name, label) in transitions {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { _ in
@@ -380,7 +372,7 @@ final class BrowserResourceMonitor {
         }
 
         memoryWarningObserver = center.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification,
+            forName: AppLifecycle.didReceiveMemoryWarning,
             object: nil,
             queue: .main
         ) { _ in
@@ -444,7 +436,7 @@ final class BrowserResourceMonitor {
     /// Remaining allocation budget before *this* process is jetsammed (MB).
     /// Scoped to us; WebContent has its own independent budget we cannot read.
     private static func appAvailableMemoryMB() -> Int {
-        Int(os_proc_available_memory()) / (1024 * 1024)
+        DeviceInfo.availableMemory / (1024 * 1024)
     }
 
     /// Sum of per-thread CPU for this process (%). 100.0 == one saturated core.
@@ -452,7 +444,49 @@ final class BrowserResourceMonitor {
     /// so a pegged WebContent will NOT show up here — a low number alongside a
     /// stuck action is itself evidence that we're blocked on another process
     /// rather than spinning.
-    private static func appCPUPercent() -> Double {
+    /// [T-perf-cpu-probe] Shared, nonisolated CPU reading, CACHED.
+    ///
+    /// `appCPUPercent()` below is `private` and this type is `@MainActor`, but
+    /// sub agents and tool calls run off the main actor and need the same
+    /// number. Rather than duplicate the thread walk, expose it — one
+    /// implementation, one definition of the metric, so `[SubAgentPerf]` and
+    /// `[ToolCallPerf]` lines are directly comparable with the `app_cpu` field
+    /// this monitor already emits.
+    ///
+    /// The cache is not an optimisation, it is a correctness requirement for
+    /// the callers. `appCPUPercent()` walks every thread with `task_threads` +
+    /// per-thread `thread_info` — both MIG RPCs, and `task_threads` returns a
+    /// send right per thread. Calling that twice per tool call, with several
+    /// sub agents running, is precisely the MIG-in-a-hot-path pattern that
+    /// caused the PORT_SPACE kills this diagnostic exists to investigate.
+    ///
+    /// 2s TTL: short enough that a before/after pair around anything slower
+    /// than that still shows real movement, long enough that a burst of quick
+    /// tool calls shares one reading instead of issuing dozens of walks.
+    private static let cpuCacheTTL: TimeInterval = 2.0
+    nonisolated(unsafe) private static var cpuCacheValue: Double = -1
+    nonisolated(unsafe) private static var cpuCacheStamp: TimeInterval = 0
+    private static let cpuCacheLock = NSLock()
+
+    nonisolated static func currentAppCPUPercent() -> Double {
+        let now = Date().timeIntervalSince1970
+        cpuCacheLock.lock()
+        if cpuCacheStamp != 0, now - cpuCacheStamp < cpuCacheTTL {
+            defer { cpuCacheLock.unlock() }
+            return cpuCacheValue
+        }
+        cpuCacheLock.unlock()
+
+        let fresh = appCPUPercent()
+
+        cpuCacheLock.lock()
+        cpuCacheValue = fresh
+        cpuCacheStamp = now
+        cpuCacheLock.unlock()
+        return fresh
+    }
+
+    nonisolated private static func appCPUPercent() -> Double {
         var threadList: thread_act_array_t?
         var threadCount: mach_msg_type_number_t = 0
         guard task_threads(mach_task_self_, &threadList, &threadCount) == KERN_SUCCESS,

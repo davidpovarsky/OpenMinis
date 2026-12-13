@@ -29,6 +29,19 @@ struct EnhancedBackgroundSettingsView: View {
                 Text("Keeps agent tasks running when the app is in the background. Shows progress via Live Activity on the Lock Screen and Dynamic Island. Also turns on Background Speak so text-to-speech narration keeps playing.")
             }
 
+            // [T-bka-continued-setting] iOS 26+ only (BGContinuedProcessingTask).
+            // Shown whatever Enhanced Background says: the task is the
+            // fallback keep-alive exactly when that (or Background Speak) is
+            // off, so the switch must be reachable then too.
+            if #available(iOS 26.0, *) {
+                Section {
+                    Toggle("Prefer Continued Background Processing (iOS 26+)", isOn: $keepAlive.continuedProcessingPreferred)
+                        .focusHighlight(shouldFocus("continuedProcessingPreferred", current: keepAlive.continuedProcessingPreferred))
+                } footer: {
+                    Text("Shows a Minis task status on screen so the task keeps processing in the background.")
+                }
+            }
+
             // [T-ipad16-liveactivity-restore-crash] Hidden on devices where
             // Live Activities don't exist (iPad < iPadOS 17, iOS-on-Mac,
             // failed runtime probe) — the switch would do nothing there, and
@@ -43,7 +56,7 @@ struct EnhancedBackgroundSettingsView: View {
                     // leg the app suspends ~30s after backgrounding and the
                     // Live Activity freezes; the location heartbeat is what
                     // keeps it refreshing.
-                    Text("Show agent task progress on the Lock Screen and in the Dynamic Island. Turning this off also removes the currently displayed Live Activity. Tip: enable Location Tracking below so the Live Activity keeps refreshing while the app stays in the background — without it, updates pause about 30 seconds after you leave the app.")
+                    Text("Show agent task progress on the Lock Screen and in the Dynamic Island. Turning this off also removes the currently displayed Live Activity. Tip: allow Minis to use your location so the Live Activity keeps refreshing while the app stays in the background — without it, updates pause about 30 seconds after you leave the app.")
                 }
             }
 
@@ -108,7 +121,9 @@ struct EnhancedBackgroundSettingsView: View {
                             .foregroundColor(.secondary)
                             .monospacedDigit()
                     }
-                    Slider(value: $keepAlive.speechVolume, in: 0.0...1.0, step: 0.1)
+                    // [T-readaloud-boost] The same value as the read-aloud
+                    // capsule's slider, which goes to 200%.
+                    Slider(value: $keepAlive.speechVolume, in: 0.0...ReadAloudVolume.maxValue, step: 0.1)
                 }
             } header: {
                 Text("Speech")
@@ -144,7 +159,15 @@ struct EnhancedBackgroundSettingsView: View {
                         }
                     }
             } footer: {
-                Text("Lets the agent keep working in the background and keeps the task Live Activity refreshing in real time. Uses coarse, low-accuracy location only as a background heartbeat — it does not track or store your precise location.")
+                // [FIX-261106-08] Says what the switch does. It only adds the
+                // 5 s location requests of the continuous mode
+                // (evaluateLocationUpdates); the background location session
+                // that keeps tasks alive runs with Enhanced Background +
+                // permission whatever it says (BackgroundKeepAliveManager).
+                // Gating that session on this switch would be one condition,
+                // but the switch is off by default, so it would silently stop
+                // the Live Activity refresh for every user who never touched it.
+                Text("Adds a location request every few seconds while a task runs in the background. It does not decide whether Minis uses location to stay alive: with Enhanced Background Execution on and location access allowed, Minis keeps a coarse background location session while a task runs (you see the location arrow), whatever this switch says. To stop that, set Location to Never for Minis in iPhone Settings. Location is used only as a heartbeat; it is not tracked or stored.")
             }
 
             Section {
@@ -221,8 +244,8 @@ struct EnhancedBackgroundSettingsView: View {
         // into a String, so localize here rather than relying on Text lookup.
         let quality: String
         switch voice.quality {
-        case .enhanced: quality = String(localized: "Enhanced", comment: "Speech voice quality")
-        case .premium: quality = String(localized: "Premium", comment: "Speech voice quality")
+        case .enhanced: quality = AppLocalized("Enhanced", comment: "Speech voice quality")
+        case .premium: quality = AppLocalized("Premium", comment: "Speech voice quality")
         default: quality = ""
         }
         let suffix = quality.isEmpty ? "" : " (\(quality))"
@@ -246,7 +269,7 @@ struct EnhancedBackgroundSettingsView: View {
         utterance.voice = keepAlive.voiceForLanguage(lang)
         utterance.rate = keepAlive.speechRate
         utterance.pitchMultiplier = keepAlive.speechPitch
-        utterance.volume = keepAlive.speechVolume
+        utterance.volume = ReadAloudVolume.playerVolume(keepAlive.speechVolume)
         // Audio-session intent is declared through AudioSessionCoordinator inside
         // the player (begin on speak, end on didFinish/didCancel), matching the
         // real read-replies path instead of poking AVAudioSession directly.
@@ -259,9 +282,9 @@ struct EnhancedBackgroundSettingsView: View {
     /// enabled keep-alive legs.
     private func extendedTierLabel(location: Bool, audio: Bool) -> String {
         switch (location, audio) {
-        case (true, true): return String(localized: "Extended (Location + Audio)", comment: "Keep-alive tier")
-        case (true, false): return String(localized: "Extended (Location)", comment: "Keep-alive tier")
-        default: return String(localized: "Extended (Audio)", comment: "Keep-alive tier")
+        case (true, true): return AppLocalized("Extended (Location + Audio)", comment: "Keep-alive tier")
+        case (true, false): return AppLocalized("Extended (Location)", comment: "Keep-alive tier")
+        default: return AppLocalized("Extended (Audio)", comment: "Keep-alive tier")
         }
     }
 
@@ -272,12 +295,12 @@ struct EnhancedBackgroundSettingsView: View {
     /// this row English in every language.
     private var locationStatusText: String {
         switch keepAlive.locationAuthStatus {
-        case .notDetermined: return String(localized: "Not Requested", comment: "Location permission status")
-        case .restricted: return String(localized: "Restricted", comment: "Location permission status")
-        case .denied: return String(localized: "Denied", comment: "Location permission status")
-        case .authorizedWhenInUse: return String(localized: "When In Use", comment: "Location permission status")
-        case .authorizedAlways: return String(localized: "Always", comment: "Location permission status")
-        @unknown default: return String(localized: "Unknown", comment: "Location permission status")
+        case .notDetermined: return AppLocalized("Not Requested", comment: "Location permission status")
+        case .restricted: return AppLocalized("Restricted", comment: "Location permission status")
+        case .denied: return AppLocalized("Denied", comment: "Location permission status")
+        case .authorizedWhenInUse: return AppLocalized("When In Use", comment: "Location permission status")
+        case .authorizedAlways: return AppLocalized("Always", comment: "Location permission status")
+        @unknown default: return AppLocalized("Unknown", comment: "Location permission status")
         }
     }
 

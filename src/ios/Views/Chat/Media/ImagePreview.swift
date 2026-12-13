@@ -131,6 +131,10 @@ struct ImagePreviewContent: UIViewRepresentable {
     var dismissThreshold: CGFloat = 80
     /// Maximum zoom scale for pinch / double-tap.
     var maximumScale: CGFloat = 3.0
+    /// [FEAT-261108-03] Set when the preview can shrink into a floating
+    /// window: a long pull-down calls it instead of `onDismiss`
+    /// (FloatingPullRules). nil keeps the old pull-to-dismiss.
+    var onFloat: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> ImagePreviewContentView {
         let view = ImagePreviewContentView(image: image)
@@ -139,6 +143,7 @@ struct ImagePreviewContent: UIViewRepresentable {
         view.horizontalDragLocked = horizontalDragLocked
         view.dismissThreshold = dismissThreshold
         view.maximumScale = maximumScale
+        view.onFloat = onFloat
         return view
     }
 
@@ -148,6 +153,7 @@ struct ImagePreviewContent: UIViewRepresentable {
         view.horizontalDragLocked = horizontalDragLocked
         view.dismissThreshold = dismissThreshold
         view.maximumScale = maximumScale
+        view.onFloat = onFloat
     }
 }
 
@@ -155,6 +161,8 @@ struct ImagePreviewContent: UIViewRepresentable {
 final class ImagePreviewContentView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     var onDismiss: (() -> Void)?
     var onSingleTap: (() -> Void)?
+    /// [FEAT-261108-03] See ImagePreviewContent.onFloat.
+    var onFloat: (() -> Void)?
     var horizontalDragLocked: Bool = false
     var dismissThreshold: CGFloat = 80
     var maximumScale: CGFloat = 3.0 {
@@ -175,6 +183,10 @@ final class ImagePreviewContentView: UIView, UIScrollViewDelegate, UIGestureReco
     private let lateralDriftFactor: CGFloat = 0.5
 
     private var singleFingerDismissPan: UIPanGestureRecognizer!
+    /// [FEAT-261108-03] "Keep pulling / Release for a floating window",
+    /// drawn here in UIKit: a gallery page must not push state up through
+    /// its TabView mid-drag (that resets the drag).
+    private let floatHint = FloatingPullHintPill()
     private var doubleTap: UITapGestureRecognizer!
     private var singleTap: UITapGestureRecognizer!
 
@@ -230,6 +242,13 @@ final class ImagePreviewContentView: UIView, UIScrollViewDelegate, UIGestureReco
         pan.delegate = self
         singleFingerDismissPan = pan
         addGestureRecognizer(pan)
+
+        floatHint.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(floatHint)
+        NSLayoutConstraint.activate([
+            floatHint.centerXAnchor.constraint(equalTo: centerXAnchor),
+            floatHint.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor, constant: 64),
+        ])
 
         let double = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         double.numberOfTapsRequired = 2
@@ -309,11 +328,25 @@ final class ImagePreviewContentView: UIView, UIScrollViewDelegate, UIGestureReco
             let t = gr.translation(in: self)
             dismissTranslation = CGPoint(x: t.x * lateralDriftFactor, y: t.y)
             applyDismissTransform()
+            floatHint.show(FloatingPullRules.hint(pulled: t.y, dismissThreshold: dismissThreshold,
+                                                  containerHeight: bounds.height, floatAllowed: onFloat != nil))
         case .ended, .cancelled, .failed:
             let pulled = dismissTranslation.y
-            if pulled >= dismissThreshold {
+            floatHint.show(.none)
+            // [FEAT-261108-03] A cancelled pull never floats or closes.
+            let outcome: FloatingPullRules.Outcome = gr.state == .ended
+                ? FloatingPullRules.outcome(pulled: pulled, dismissThreshold: dismissThreshold,
+                                            containerHeight: bounds.height, floatAllowed: onFloat != nil)
+                : (pulled >= dismissThreshold ? .dismiss : .stay)
+            switch outcome {
+            case .float:
+                onFloat?()
+                return
+            case .dismiss:
                 onDismiss?()
                 return
+            case .stay:
+                break
             }
             UIView.animate(
                 withDuration: 0.3,
@@ -385,11 +418,17 @@ final class ImagePreviewContentView: UIView, UIScrollViewDelegate, UIGestureReco
 // MARK: - Fullscreen Image Preview (single image + chrome)
 
 struct ImagePreviewView: View {
+    /// Decoded for DISPLAY (callers downsample). Exported only when `source`
+    /// is nil or its file cannot be read.
     let image: UIImage
+    /// [T-image-save-original] Where the original file is, for Save / Copy /
+    /// Share / Print.
+    var source: ImageExport.Source? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var saveStatus: SaveStatus = .idle
     @State private var copyDone = false
     @State private var showShareSheet = false
+    @State private var shareURL: URL?
 
     private enum SaveStatus {
         case idle, saving, saved, failed
@@ -408,7 +447,8 @@ struct ImagePreviewView: View {
             Color.black.ignoresSafeArea()
             ImagePreviewContent(
                 image: image,
-                onDismiss: { dismiss() }
+                onDismiss: { dismiss() },
+                onFloat: FloatingWindowStore.shared.canFloatInActiveChat ? { floatImage() } : nil
             )
             .ignoresSafeArea()
 
@@ -430,11 +470,29 @@ struct ImagePreviewView: View {
 
                     Spacer()
 
+                    // [FEAT-261108-03] Shrink into a floating window.
+                    if FloatingWindowStore.shared.canFloatInActiveChat {
+                        Button {
+                            floatImage()
+                        } label: {
+                            Image(systemName: "pip.enter")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(ChatColors.primaryText)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                        .accessibilityLabel(AppLocalized("Floating Window"))
+                    }
+
                     // Copy button
                     Button {
-                        UIPasteboard.general.image = image
                         copyDone = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copyDone = false }
+                        Task {
+                            await ImageExport.copy(source: source, displayed: image)
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            copyDone = false
+                        }
                     } label: {
                         Image(systemName: copyDone ? "checkmark" : "doc.on.doc")
                             .font(.body.weight(.semibold))
@@ -474,7 +532,10 @@ struct ImagePreviewView: View {
 
                     // Print button
                     Button {
-                        PrintHelper.printImage(image, jobName: String(localized: "Image"))
+                        Task {
+                            guard let printable = await ImageExport.printableImage(source: source, displayed: image) else { return }
+                            PrintHelper.printImage(printable, jobName: AppLocalized("Image"))
+                        }
                     } label: {
                         Image(systemName: "printer")
                             .font(.body.weight(.semibold))
@@ -486,7 +547,10 @@ struct ImagePreviewView: View {
 
                     // Share button
                     Button {
-                        showShareSheet = true
+                        Task {
+                            shareURL = await ImageExport.shareFile(source: source, displayed: image)
+                            showShareSheet = shareURL != nil
+                        }
                     } label: {
                         Image(systemName: "square.and.arrow.up")
                             .offset(y: -1)
@@ -504,39 +568,40 @@ struct ImagePreviewView: View {
             .zIndex(10)
         }
         .sheet(isPresented: $showShareSheet) {
-            if let data = image.pngData(), let tmpURL = Self.writeTempImageFile(data: data) {
-                MinisShareSheet(url: tmpURL)
+            if let shareURL {
+                MinisShareSheet(url: shareURL)
             }
         }
         .statusBar(hidden: true)
     }
 
+    private func floatImage() {
+        let shown = image
+        let title: String = {
+            switch source {
+            case .file(let url): return url.lastPathComponent
+            case .remote(let url): return url.lastPathComponent
+            case .markdown(let s): return (s as NSString).lastPathComponent
+            case nil: return AppLocalized("Image")
+            }
+        }()
+        let item = GalleryItem(id: UUID().uuidString, title: title, load: { shown }, source: source)
+        let content = FloatingImageContent(items: [item], startIndex: 0,
+                                           aspect: shown.size.width / max(shown.size.height, 1))
+        if FloatingWindowStore.shared.openInActiveChat(content, after: 0.3) { dismiss() }
+    }
+
     private func saveImageToPhotos() {
         saveStatus = .saving
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-            guard status == .authorized || status == .limited else {
-                DispatchQueue.main.async { saveStatus = .failed }
-                return
-            }
-            PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.creationRequestForAsset(from: image)
-            } completionHandler: { success, _ in
-                DispatchQueue.main.async {
-                    saveStatus = success ? .saved : .failed
-                    if success {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                            saveStatus = .idle
-                        }
-                    }
+        // [T-image-save-original] The original file, not the display bitmap.
+        ImageExport.saveToPhotos(source: source, displayed: image) { success in
+            saveStatus = success ? .saved : .failed
+            if success {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    saveStatus = .idle
                 }
             }
         }
-    }
-
-    fileprivate static func writeTempImageFile(data: Data) -> URL? {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("share_image_\(UUID().uuidString).png")
-        try? data.write(to: tmp)
-        return tmp
     }
 }
 
@@ -549,7 +614,7 @@ struct AsyncImagePreviewView: View {
 
     var body: some View {
         if let image = loadedImage {
-            ImagePreviewView(image: image)
+            ImagePreviewView(image: image, source: .remote(url))
         } else {
             ZStack {
                 Color.black.ignoresSafeArea()
@@ -571,7 +636,7 @@ struct AsyncImagePreviewView: View {
                 .padding(.top, 2)
             }
             .task {
-                if let (data, _) = try? await URLSession.shared.data(from: url),
+                if let (data, _) = try? await NetworkSessionFactory.plain().data(from: url),
                    let img = UIImage(data: data) {
                     loadedImage = img
                 }

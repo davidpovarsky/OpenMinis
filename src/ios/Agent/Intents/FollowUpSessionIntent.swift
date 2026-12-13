@@ -27,9 +27,12 @@ struct FollowUpSessionIntent: AppIntent {
     @Parameter(title: "Send Notifications", description: "When enabled, posts a system notification when the task starts and again when it finishes. Turn this off for automations that run silently. The app's global task-notification setting still applies.", default: true)
     var sendCompletionNotification: Bool
 
+    @Parameter(title: "Read Replies", description: "Automatic follows the app's Read replies setting. On reads this run aloud even when that setting is off. Off keeps this run silent.", default: .auto)
+    var speechMode: ShortcutSpeechMode
+
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<SendPromptResult> & ProvidesDialog {
-        BackgroundKeepAliveManager.shared.setup()
+        KeepAlive.setup()
 
         // [T-shortcuts-eager-keepalive] AppIntent-woken processes get very
         // little wall-clock time before iOS suspends them. The normal
@@ -38,7 +41,7 @@ struct FollowUpSessionIntent: AppIntent {
         // publisher never fires before suspend and silent-audio keep-alive
         // never starts. Arm it HERE, synchronously, before any await —
         // strictly no-op unless the user has enhancedBackgroundEffective on.
-        let eagerResult = BackgroundKeepAliveManager.shared.armEagerlyForShortcut(
+        let eagerResult = KeepAlive.armEagerlyForShortcut(
             sessionId: session.id, caller: "FollowUpSessionIntent")
         // [T-shortcuts-diag-and-pending] Snapshot everything relevant to a
         // future post-mortem AND write a persistent pending-run marker that
@@ -54,6 +57,7 @@ struct FollowUpSessionIntent: AppIntent {
         let pendingId = ShortcutRunTracker.markPending(
             intent: "FollowUpSessionIntent",
             sessionId: session.id,
+            waitForResult: waitForResult,
             eagerKeepAliveArmed: eagerResult.armed,
             eagerKeepAliveSkippedReason: eagerResult.skipReason
         )
@@ -62,6 +66,27 @@ struct FollowUpSessionIntent: AppIntent {
         // [T-shortcut-duplicate-completion-notification] See SendPromptIntent.
         // Deliberately not `sessionSource = "shortcut"` — see RetryRunIntent.
         vm.suppressGeneralCompletionNotification = true
+        // [T-headless-mount-activation] Resolve external folder mounts and
+        // WAIT for them before any agent work (issue #335).
+        //
+        // `activateAll()` runs from the root view's `.onAppear`, which a headless
+        // intent (`openAppWhenRun = false`) never builds — so on a cold or
+        // force-quit launch nothing acquired the security scopes, `activeURLs`
+        // stayed empty, and the external-mount snapshot the agent reads was
+        // empty too. `/var/minis/mounts/<name>` was simply absent until the user
+        // opened the app once.
+        //
+        // Bounded so a slow FileProvider cannot stall the Shortcut: on expiry the
+        // pass keeps running and publishes late (the mount becomes usable
+        // mid-run) instead of being abandoned. 12s because a cold iCloud
+        // FileProvider takes ~5s per bookmark on device and the resolves run
+        // concurrently, so this clears a realistic mount set with headroom
+        // without ever being the thing that hangs a Shortcut.
+        //
+        // Placed OUTSIDE the branch below: the VM may already be cached (isNew
+        // false) while this process still never activated mounts, which is exactly
+        // the force-quit case this fixes.
+        await MountedFoldersManager.shared.ensureActivated(timeout: 12)
         if isNew {
             await vm.loadSession()
         }
@@ -75,18 +100,24 @@ struct FollowUpSessionIntent: AppIntent {
 
         // Add file attachments if provided
         logger.info("📎 FollowUp files param: \(files == nil ? "nil" : "\(files!.count) files")")
+        // The files travel with the prompt, not through the composer, whose
+        // staged files are the user's (FIX-261018-07).
+        var promptFiles: [InputAttachment] = []
         if let intentFiles = files {
             for (i, file) in intentFiles.enumerated() {
                 let name = SendPromptIntent.resolvedFileName(for: file)
                 let dataSize = file.data.count
                 logger.info("📎 FollowUp file[\(i)]: name=\(name) dataSize=\(dataSize) type=\(file.type?.identifier ?? "nil")")
-                vm.addDataAttachment(data: file.data, fileName: name)
+                if let a = vm.makeDataAttachment(data: file.data, fileName: name) { promptFiles.append(a) }
             }
         }
-        logger.info("📎 FollowUp vm.attachments after add: \(vm.attachments.count)")
+        logger.info("📎 FollowUp prompt files: \(promptFiles.count)")
 
-        vm.inputText = prompt
-        vm.send()
+        // [T-programmatic-prompt-no-composer] Carry the prompt as an
+        // argument: this is the user's live session vm, and assigning
+        // `inputText` would overwrite (then clear) a draft they are in the
+        // middle of typing.
+        vm.send(overrideText: prompt, attachments: promptFiles, speech: speechMode.turnOverride)
         logger.info("📎 FollowUp send() called, isProcessing=\(vm.isProcessing)")
 
         let sid = vm.sessionId ?? session.id
@@ -112,7 +143,7 @@ struct FollowUpSessionIntent: AppIntent {
             let promptPreview = String(prompt.prefix(50))
             ShortcutNotification.post(
                 id: "shortcut-followup-\(sid)",
-                title: String(localized: "Minis: Follow-up Sent"),
+                title: AppLocalized("Minis: Follow-up Sent"),
                 body: "\(modelName): \(promptPreview)\(prompt.count > 50 ? "…" : "")",
                 sessionId: sid
             )
@@ -135,7 +166,7 @@ struct FollowUpSessionIntent: AppIntent {
             if sendCompletionNotification {
                 ShortcutNotification.post(
                     id: "shortcut-followup-done-\(sid)",
-                    title: String(localized: "Minis: Follow-up Done"),
+                    title: AppLocalized("Minis: Follow-up Done"),
                     body: "\(modelName): \(String(responseText.prefix(200)))",
                     sessionId: sid
                 )
@@ -174,7 +205,7 @@ struct FollowUpSessionIntent: AppIntent {
             if capturedSendCompletionNotification {
                 ShortcutNotification.post(
                     id: "shortcut-followup-done-\(capturedSid)",
-                    title: String(localized: "Minis: Follow-up Done"),
+                    title: AppLocalized("Minis: Follow-up Done"),
                     body: "\(capturedModelName): \(summary)",
                     sessionId: capturedSid
                 )
@@ -189,7 +220,7 @@ struct FollowUpSessionIntent: AppIntent {
             prompt: prompt
         )
 
-        return .result(value: result, dialog: IntentDialog(stringLiteral: String(localized: "Follow-up sent to \(session.displayName) with \(modelName).")))
+        return .result(value: result, dialog: IntentDialog(stringLiteral: AppLocalized("Follow-up sent to \(session.displayName) with \(modelName).")))
     }
 
     // See the note in QuickTaskIntent: without a `parameterSummary` the action
@@ -201,6 +232,7 @@ struct FollowUpSessionIntent: AppIntent {
             \.$files
             \.$waitForResult
             \.$sendCompletionNotification
+            \.$speechMode
         }
     }
 }

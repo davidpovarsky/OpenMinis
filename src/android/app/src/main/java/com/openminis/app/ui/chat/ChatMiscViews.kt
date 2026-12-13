@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.PictureAsPdf
@@ -91,6 +92,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -134,14 +138,12 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.RadioButtonChecked
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import com.openminis.app.BuildConfig
 import com.openminis.app.R
 import com.openminis.app.data.FileMentionIndex
 import com.openminis.app.logging.AppLogger
 import com.openminis.app.ui.components.MinisAlertDialog
-import com.openminis.app.ui.components.MinisMenu
 import com.openminis.app.ui.components.MinisMenuDivider
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
@@ -275,6 +277,18 @@ import com.openminis.app.ui.components.MinisTextButton
 
 // ─── Bordered Markdown Table (iOS style: bordered cells with grid lines) ─────
 
+/**
+ * [T-android-longsession-regex-hoist / GH#326] Markdown table separator row
+ * (`|---|:--:|`), compiled once for this file.
+ *
+ * Character-identical to `tableSeparatorRegex` in StreamingMarkdownText.kt;
+ * duplicated rather than shared because that one is `private` (file-scoped in
+ * Kotlin), and widening its visibility would touch the streaming renderer for
+ * no benefit. What matters is only that it is hoisted out of the per-line loop
+ * in the table fallback below.
+ */
+private val tableSeparatorLineRegex = Regex("^\\|?[\\s\\-:|]+\\|?$")
+
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun BorderedMarkdownTable(
@@ -337,8 +351,17 @@ private fun BorderedMarkdownTable(
             .filter { it.isNotBlank() }
         for ((index, line) in lines.withIndex()) {
             val trimmed = line.trim()
-            // Skip separator lines (e.g., |---|---|)
-            if (trimmed.matches(Regex("^\\|?[\\s\\-:|]+\\|?$"))) continue
+            // Skip separator lines (e.g., |---|---|).
+            // [T-android-longsession-regex-hoist / GH#326] Reuse the hoisted
+            // `tableSeparatorRegex` (StreamingMarkdownText.kt, same package)
+            // instead of compiling this identical pattern inside the loop. A
+            // fresh Regex per LINE per render allocates a Pattern and an ICU
+            // Matcher each time, and a long session re-renders wide tables
+            // often — the field crash for this class of bug is a self-abort
+            // inside `Matcher.usePattern` when the native allocator cannot map
+            // more memory. The pattern is character-identical, so behaviour is
+            // unchanged.
+            if (trimmed.matches(tableSeparatorLineRegex)) continue
             val cells = trimmed.split("|")
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
@@ -424,7 +447,7 @@ private fun BorderedMarkdownTable(
                 }
             }
         }
-        DropdownMenu(
+        com.openminis.app.ui.components.GlassOrMaterialMenu(
             expanded = menuExpanded,
             onDismissRequest = { menuExpanded = false },
         ) {
@@ -520,8 +543,19 @@ private fun BorderedMarkdownTable(
 // Same treatment iOS uses for compact-summary dividers, slash-command
 // notices, and model-switch fallback notices — no card, no attribution.
 
+/**
+ * [FEAT-261121-05] Retry on a failed compaction's notice. [busy]: a
+ * compaction is running (a small spinner, no tap); [enabled]: false also
+ * while a turn is running.
+ */
+internal class CompactRetryAction(val busy: Boolean, val enabled: Boolean, val onClick: () -> Unit)
+
 @Composable
-internal fun FallbackInfoBlock(block: AssistantBlock, onRevert: (() -> Unit)? = null) {
+internal fun FallbackInfoBlock(block: AssistantBlock, onRevert: (() -> Unit)? = null, retry: CompactRetryAction? = null) {
+    if (isModelSwitchNotice(block)) {
+        ModelSwitchNoticeCard(block)
+        return
+    }
     val divider = ChatColors.separator
     val fg = ChatColors.secondaryText
     val icon = when (block.toolName) {
@@ -532,6 +566,8 @@ internal fun FallbackInfoBlock(block: AssistantBlock, onRevert: (() -> Unit)? = 
         // pre-date the dedicated compactor) keep the squeeze for backward
         // visual continuity if any old sessions still hold them.
         "compact" -> Icons.Default.CloseFullscreen
+        // [FIX-261029-04] Fewer images sent after a too-large refusal.
+        "image" -> Icons.Default.Image
         "memory" -> Icons.Default.Psychology
         "thinking" -> Icons.Default.Lightbulb
         else -> Icons.Default.Info
@@ -577,11 +613,16 @@ internal fun FallbackInfoBlock(block: AssistantBlock, onRevert: (() -> Unit)? = 
                     modifier = Modifier.size(10.dp),
                 )
                 Text(
-                    text = block.content,
+                    // [T-in-chat-search] matches painted in place
+                    text = com.openminis.app.ui.chat.search.rememberChatSearchHighlighted(block.content, com.openminis.app.ui.chat.search.ChatSearchUnits.BODY),
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Medium,
                     color = fg,
-                    maxLines = 1,
+                    // [FIX-261029-04] The fewer-images notice is a sentence the
+                    // user needs whole (which limit, that the chat keeps the
+                    // images); one line cut it to "…之后发给模型的…" on device.
+                    maxLines = if (block.toolName == "image") 4 else 1,
+                    textAlign = if (block.toolName == "image") androidx.compose.ui.text.style.TextAlign.Center else null,
                     overflow = TextOverflow.Ellipsis,
                     // weight(1f, fill=false) lets the text take just what it
                     // needs but lose space first when the row gets tight,
@@ -598,6 +639,7 @@ internal fun FallbackInfoBlock(block: AssistantBlock, onRevert: (() -> Unit)? = 
                             .clickable { showDetail = true },
                     )
                 }
+                if (retry != null) CompactRetryChip(retry)
             }
         }.map { it.measure(androidx.compose.ui.unit.Constraints(maxWidth = labelMax)) }
 
@@ -641,6 +683,147 @@ internal fun FallbackInfoBlock(block: AssistantBlock, onRevert: (() -> Unit)? = 
 }
 
 /**
+ * [FEAT-261121-05] The Retry at the end of a failed compaction's notice: one
+ * small round button holding only the refresh icon - no word, no capsule -
+ * so it stays as quiet as the line it sits on. Screen readers get "Retry" as
+ * its name. While a compaction runs it shows a spinner and takes no tap;
+ * while a turn runs it is dimmed.
+ */
+@Composable
+private fun CompactRetryChip(retry: CompactRetryAction) {
+    val label = stringResource(R.string.chat_longpress_retry)
+    val active = retry.enabled && !retry.busy
+    val tint = MaterialTheme.colorScheme.primary.copy(alpha = if (retry.enabled || retry.busy) 1f else 0.4f)
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .padding(start = 4.dp)
+            .size(22.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+            .clickable(
+                enabled = active,
+                role = androidx.compose.ui.semantics.Role.Button,
+                onClickLabel = label,
+                onClick = retry.onClick,
+            )
+            .semantics { contentDescription = label }
+            .testTag("compact_retry"),
+    ) {
+        if (retry.busy) {
+            CircularProgressIndicator(modifier = Modifier.size(11.dp), strokeWidth = 1.5.dp, color = tint)
+        } else {
+            Icon(Icons.Default.Refresh, contentDescription = null, tint = tint, modifier = Modifier.size(13.dp))
+        }
+    }
+}
+
+/**
+ * A group fallback's notice: the models that failed (one "⚠️ model: reason"
+ * line each) and the one the turn switched to. Written by the agent loop as
+ * an `info` block titled "Switched model"; a notice synced from iOS has the
+ * same reason lines and a plain "Switched to …" line.
+ */
+internal fun isModelSwitchNotice(block: AssistantBlock): Boolean =
+    block.kind == "info" && block.toolName.isEmpty() &&
+        (block.toolTitle == "Switched model" || block.content.lineSequence().any { it.startsWith("⚠️") })
+
+/**
+ * iOS `AssistantBlockView` `.info` case: the reason lines (middle elided past
+ * nine), then the switched line behind an orange swap icon, all on a faint
+ * orange card. Every line is shown, two rows at most each — the divider this
+ * replaces held one line, so the failure read "GPT-5.6 Terra: Invalid API
+ * key…" with the switch cut off. Long-press copies the whole notice.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ModelSwitchNoticeCard(block: AssistantBlock) {
+    val context = LocalContext.current
+    val lines = remember(block.content) { block.content.lines().filter { it.isNotBlank() } }
+    val reasons = remember(lines) {
+        val all = lines.filter { it.startsWith("⚠️") }
+        if (all.size <= 9) all else all.take(4) + "⋯ +${all.size - 8}" + all.takeLast(4)
+    }
+    // Android writes "🔄 Switched to …"; the icon is drawn, so the emoji goes.
+    val switched = remember(lines) {
+        lines.firstOrNull { !it.startsWith("⚠️") }?.removePrefix("🔄")?.trim()
+    }
+    val orange = Color(0xFFFF9500)
+    val shape = RoundedCornerShape(8.dp)
+    // No font padding and no half-leading above the first / below the last
+    // line, so the card's padding alone sets its top and bottom spacing.
+    val noticeLineStyle = androidx.compose.material3.LocalTextStyle.current.copy(
+        lineHeightStyle = androidx.compose.ui.text.style.LineHeightStyle(
+            alignment = androidx.compose.ui.text.style.LineHeightStyle.Alignment.Center,
+            trim = androidx.compose.ui.text.style.LineHeightStyle.Trim.Both,
+        ),
+        platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false),
+    )
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .clip(shape)
+            .background(orange.copy(alpha = 0.08f))
+            .border(0.5.dp, orange.copy(alpha = 0.14f), shape)
+            .combinedClickable(
+                onClick = {},
+                onLongClick = {
+                    val cb = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                        as android.content.ClipboardManager
+                    cb.setPrimaryClip(android.content.ClipData.newPlainText("error", block.content))
+                    android.widget.Toast.makeText(
+                        context,
+                        context.getString(R.string.image_copied_toast),
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                },
+            )
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        for (line in reasons) {
+            Text(
+                text = line,
+                fontSize = 10.sp,
+                // [UI-261108-10] A plain Text inherits the theme's 24sp line
+                // height, so each 10sp row stood in a 24sp box and three
+                // rows read as widely spaced. Explicit tight line boxes keep
+                // the card at the natural height of its text, as on iOS.
+                lineHeight = 13.sp,
+                style = noticeLineStyle,
+                color = ChatColors.primaryText.copy(alpha = 0.45f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (!switched.isNullOrEmpty()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Sync,
+                    contentDescription = null,
+                    tint = orange.copy(alpha = 0.8f),
+                    modifier = Modifier.size(11.dp),
+                )
+                Text(
+                    text = switched,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
+                    style = noticeLineStyle,
+                    fontWeight = FontWeight.Medium,
+                    color = ChatColors.primaryText.copy(alpha = 0.75f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/**
  * Bottom sheet showing the full compact summary. Mirrors iOS
  * `CompactSummarySheet`: scrollable, copy-to-clipboard, dismiss button.
  */
@@ -670,7 +853,7 @@ private fun CompactSummarySheet(
             }) {
                 Icon(
                     imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
-                    contentDescription = "Copy",
+                    contentDescription = stringResource(R.string.common_copy),
                     tint = if (copied) Color(0xFF34C759) else ChatColors.secondaryText,
                 )
             }
@@ -853,6 +1036,9 @@ private fun parseInlineMarkdown(
 internal val LocalBrowserTabPool = compositionLocalOf<com.openminis.app.browser.BrowserTabPool?> { null }
 internal val LocalToolPreviewEnabled = compositionLocalOf { true }
 
+/** [PAR-261101-09] The tool status bar's preview sits on the trailing side. */
+internal val LocalToolPreviewTrailing = compositionLocalOf { false }
+
 @Composable
 internal fun rememberBrowserLiveSnapshot(
     block: AssistantBlock,
@@ -937,6 +1123,17 @@ internal fun ResumeBanner(onResume: () -> Unit) {
                     stringResource(R.string.resume_banner_title)
                 },
                 fontSize = 11.sp,
+                // [UI-261101-04] A plain Text inherits the theme's 24sp line
+                // height, more than twice this size, which spread the crash
+                // warning's two lines apart.
+                lineHeight = 14.sp,
+                style = androidx.compose.material3.LocalTextStyle.current.copy(
+                    lineHeightStyle = androidx.compose.ui.text.style.LineHeightStyle(
+                        alignment = androidx.compose.ui.text.style.LineHeightStyle.Alignment.Center,
+                        trim = androidx.compose.ui.text.style.LineHeightStyle.Trim.Both,
+                    ),
+                    platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false),
+                ),
                 color = if (showCrashWarning) MaterialTheme.colorScheme.error else ChatColors.secondaryText,
             )
         }

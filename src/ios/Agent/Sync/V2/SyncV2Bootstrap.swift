@@ -43,6 +43,14 @@ enum SyncV2Bootstrap {
     /// during development.
     static var isEnabled: Bool {
         let key = "cloudSync.v2.enabled"
+        // [FIX-261019-19] Before the first unlock both keys read as unset, and
+        // the bootstrap below would persist "fresh install, OFF" over the
+        // user's choice - sync then stayed off for good. Answer off for now
+        // and write nothing; this is asked again after the unlock.
+        if !ProtectedDataGate.isAvailable {
+            logger.info("[SyncCore] v2 isEnabled asked before the first unlock - answering off, writing nothing")
+            return false
+        }
         if UserDefaults.standard.object(forKey: key) == nil {
             // Inherit from v1 if the user ever interacted with that
             // toggle (object(forKey:) returns non-nil once any write
@@ -96,6 +104,22 @@ enum SyncV2Bootstrap {
         }
     }
 
+    /// [FIX-261107-24] The iCloud Sync master switch, shared by the Settings
+    /// toggle (CloudSyncSettingsV2View) and `minis-config set sync.enabled`, so
+    /// the two can never pick different engines again. `true` enables v2 (the
+    /// engine current builds run). `false` disables v2 and also stops the
+    /// legacy v1 engine, which MinisApp still boots when v2 is off or its
+    /// migration failed - "off" means off for whichever engine is live.
+    @available(iOS 17.0, *)
+    @MainActor
+    static func applyMasterSwitch(_ on: Bool) {
+        setEnabled(on)
+        guard !on, CloudSyncEngine.shared.isEnabled else { return }
+        logger.info("[SyncCore] master switch off - stopping the legacy v1 engine too")
+        // The property's didSet persists cloudSync.enabled and tears v1 down.
+        CloudSyncEngine.shared.isEnabled = false
+    }
+
     /// Has the user explicitly requested migration of their pre-v2 history?
     /// Default OFF: only newly-created sessions/messages sync to v2 by
     /// default. The user must tap "Request Migration" in the Sync sheet
@@ -107,6 +131,7 @@ enum SyncV2Bootstrap {
     static var isMigrationRequested: Bool {
         UserDefaults.standard.bool(forKey: migrationRequestedKey)
     }
+    private static var provisionalRetryTask: Task<Void, Never>?
     static func setMigrationRequested(_ requested: Bool) {
         UserDefaults.standard.set(requested, forKey: migrationRequestedKey)
         logger.info("[SyncCore] migration requested=\(requested)")
@@ -142,6 +167,39 @@ enum SyncV2Bootstrap {
         }
         guard #available(iOS 17.0, *) else {
             logger.warning("[SyncCore] v2 requires iOS 17+ — disabling")
+            return
+        }
+
+        // [T-ios-reboot-keychain-identity-rotation] Same guard as
+        // CloudSyncEngine.start, for the same reason: this runs from
+        // scenePhase→.active, which iOS can deliver on a background relaunch
+        // BEFORE first unlock after a reboot. The Keychain is unreadable then, so
+        // `DeviceIdentity.deviceId` returns a throwaway id — and both
+        // `setSyncZoneName` below and the `registerDevice(recordId:)` call further
+        // down would bake it in, tagging every dirty row for a zone that is not
+        // this device's. Bail and let the post-unlock activation start v2 for real.
+        guard !DeviceIdentity.isProvisional else {
+            // [T-icloud-device-provisional-retry] On iOS a later scenePhase →
+            // .active retries this. On an iPad app running on macOS Apple does
+            // not document which scene-phase transitions fire on window close
+            // vs quit, so the retry is not guaranteed — and a device that never
+            // registers is invisible to peers AND blind to them. Arm a timed
+            // retry as well; idempotent (one pending at a time).
+            logger.warning("[SyncCore] v2 startup deferred — device identity is provisional (keychain locked after reboot); retrying in 30s and on next activation")
+            if provisionalRetryTask == nil {
+                provisionalRetryTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 30 * 1_000_000_000)
+                    provisionalRetryTask = nil
+                    if !DeviceIdentity.isProvisional {
+                        logger.info("[SyncCore] device identity now available — starting v2 (timed retry)")
+                        await startIfEnabled()
+                    } else {
+                        logger.warning("[SyncCore] device identity still provisional after 30s; will retry again")
+                        // re-enter to re-arm
+                        await startIfEnabled()
+                    }
+                }
+            }
             return
         }
 
@@ -227,8 +285,39 @@ enum SyncV2Bootstrap {
                         recordType: "SyncDeviceV2",
                         recordId: DeviceIdentity.deviceId
                     )
+                    // [T-icloud-device-retire-old-id] If this install just
+                    // re-minted its id, retire the previous one: tombstone it
+                    // locally (so a stale echo cannot resurrect it) and queue
+                    // op=delete so peers drop the ghost row. Older peers ignore
+                    // a delete for a type they never delete — harmless.
+                    if let old = DeviceIdentity.takeRetiredDeviceId() {
+                        await ChatStore.shared.recordDeletedRecordTombstone(type: "SyncDeviceV2", id: old)
+                        await ChatStore.shared.markDirty(recordType: "SyncDeviceV2", recordId: old, operation: "delete")
+                        logger.info("[SyncCore] retiring previous device id \(old.prefix(8)) (op=delete queued)")
+                    }
                 }
                 logger.info("[SyncCore] v2 startup STEP=device registered (deviceId=\(DeviceIdentity.deviceId.prefix(8)))")
+                // [T-icloud-dirty-table-fresh-install] This database ran with a
+                // dirty table that could neither queue nor read uploads (see
+                // ChatStore.createTables), so everything written then is local
+                // only. Request the history push once — it re-marks every
+                // local record — rather than leave those chats off iCloud.
+                //
+                // [T-icloud-dirty-repair-force] Re-mark directly, with force.
+                // Requesting the history migration was not enough: a database
+                // that went through the broken launch usually already has the
+                // migration `.completed` (it ran then, queued nothing because
+                // every INSERT failed, drained an empty queue) and
+                // `initialBacklogMarked` set, so runIfNeeded returned at once
+                // and a non-forced re-mark skipped too - those chats never
+                // uploaded. The flag is only ever set on such a database, so
+                // the full re-mark runs once, there.
+                let defaults = UserDefaults.standard
+                if defaults.bool(forKey: ChatStore.dirtyTableRepairPendingKey) {
+                    defaults.removeObject(forKey: ChatStore.dirtyTableRepairPendingKey)
+                    logger.warning("[SyncCore] v2 startup: dirty table was repaired — re-marking every local record so what was written while it was broken is uploaded")
+                    await ChatStore.shared.markAllLocalForReupload(force: true)
+                }
                 logger.info("[SyncCore] v2 startup STEP=migration begin")
                 await runGuarded("migration") {
                     await MigrationEngine.shared.runIfNeeded()
@@ -241,6 +330,10 @@ enum SyncV2Bootstrap {
                 // memory files) silently stopped detecting on-disk edits.
                 // Scanner is idempotent and safe to start regardless of v1
                 // state.
+                // [FIX-261107-02] (INV-261107-01 RC4) One-time memory backfill
+                // before the scanner's first pass, so that pass can treat the
+                // folder as already queued.
+                await ForceSyncHelper.markAllMemoryForBackfillIfNeeded()
                 SyncDirtyScanner.shared.start()
                 logger.info("[SyncCore] v2 startup STEP=dirtyScanner started")
                 // Flush whatever ended up in the dirty queue during launch /

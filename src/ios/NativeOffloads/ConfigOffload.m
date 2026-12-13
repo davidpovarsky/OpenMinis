@@ -30,7 +30,7 @@
                                        filter:(NSString * _Nullable)filter
                                          page:(NSInteger)page
                                      pageSize:(NSInteger)pageSize;
-+ (NSDictionary * _Nonnull)writeFieldsWithItems:(NSArray<NSDictionary *> * _Nonnull)items
++ (NSDictionary * _Nonnull)writeFieldsWithItems:(NSArray * _Nonnull)items
                                         caption:(NSString * _Nullable)caption
                                        actorRaw:(NSString * _Nonnull)actorRaw
                                       sessionId:(NSString * _Nullable)sessionId;
@@ -65,6 +65,11 @@ static NSString *const HELP_TEXT =
      "DISCOVERY:\n"
      "  list-topics                  Show all configurable topics.\n"
      "  topic-help <topic>           Show fields under one topic.\n"
+     "\n"
+     "PATHS:\n"
+     "  <topic>.<field> or <topic>.<entry_id>.<field>. Use entry_id exactly as\n"
+     "  `get <topic>` prints it — dots and slashes are fine, no escaping, e.g.\n"
+     "    get models.<uuid>/glm-5.1.contextWindow\n"
      "\n"
      "FIELD I/O:\n"
      "  get <path> [--filter <kw>] [--page N] [--page-size N]\n"
@@ -177,8 +182,11 @@ static int cmd_topic_help(int argc, char **argv, int stdout_fd, int stderr_fd,
         return EXIT_PERMISSION_DENIED;
     }
     NSArray *fields = [ConfigOffloadBridge fieldsForTopic:topic];
-    NSDictionary *result = noff_json_envelope(TOOL_NAME, @"topic-help",
-                                              @{@"topic": topic, @"fields": fields});
+    NSMutableDictionary *payload = [@{@"topic": topic, @"fields": fields} mutableCopy];
+    // [T-config-path-dotted-id] Collections say how to spell a child path.
+    NSString *pathNote = [ConfigOffloadBridge pathNoteForTopic:topic];
+    if (pathNote) payload[@"path_note"] = pathNote;
+    NSDictionary *result = noff_json_envelope(TOOL_NAME, @"topic-help", payload);
     noff_emit_json(stdout_fd, result, compact, quiet);
     return NOFF_EXIT_SUCCESS;
 }
@@ -405,6 +413,18 @@ static int cmd_audit_revert(int argc, char **argv, int stdout_fd,
 
 // ── Main handler ──
 
+// BEGIN KnownOptions
+/// [FEAT-261030-05] Every option this tool reads, from its noff_find_arg /
+/// noff_has_flag call sites (helper wrappers and option tables included); "="
+/// marks one that takes a value. The handler rejects anything else
+/// (noff_reject_unknown_options): add an option here when the tool starts
+/// reading one.
+static NSArray<NSString *> *known_options(void) {
+    return @[@"--actor=", @"--caption=", @"--file=", @"--filter=", @"--limit=", @"--page=",
+        @"--page-size=", @"--scope=", @"--session=", @"-f=", @"-p=", @"-s="];
+}
+// END KnownOptions
+
 static int config_handler(int argc, char **argv,
                           int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
@@ -414,6 +434,12 @@ static int config_handler(int argc, char **argv,
 
     BOOL compact = noff_has_flag(argc, argv, "--compact");
     BOOL quiet = noff_has_flag(argc, argv, "-q") || noff_has_flag(argc, argv, "--quiet");
+    // [FEAT-261030-05] An option this tool does not read is an error, not ignored.
+    {
+        int bad = noff_reject_unknown_options(argc, argv, TOOL_NAME, noff_get_subcommand(argc, argv) ?: @"unknown",
+                                              known_options(), stdout_fd, compact, quiet);
+        if (bad >= 0) return bad;
+    }
 
     NSString *subcmd = noff_get_subcommand(argc, argv);
     if (!subcmd) {

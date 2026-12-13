@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -49,6 +50,7 @@ import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -72,7 +74,9 @@ import com.openminis.app.R
 import com.openminis.app.data.MountedFoldersStore
 import com.openminis.app.data.SafMountHelper
 import com.openminis.app.ui.components.DialogTextField
+import com.openminis.app.ui.components.safeLaunchPicker
 import kotlinx.coroutines.launch
+import com.openminis.app.i18n.uppercaseForDisplay
 
 /**
  * Settings → Mount External Folders. Mirrors iOS MountedFoldersSettingsView.
@@ -92,6 +96,10 @@ fun MountedFoldersScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val entries by store.entries.collectAsState()
+    // [PAR-261028-06] Mounts whose folder must be picked again.
+    val needsReauthIds by store.needsReauthIds.collectAsState()
+    LaunchedEffect(Unit) { store.refreshWritability() }
+    var reselectId by remember { mutableStateOf<String?>(null) }
     val isAtCapacity = entries.size >= MountedFoldersStore.MAX_MOUNTS
 
     var pendingPickedUri by remember { mutableStateOf<Uri?>(null) }
@@ -156,13 +164,34 @@ fun MountedFoldersScreen(
         pendingDefaultName = defaultMountName(uri)
     }
 
+    // [PAR-261028-06] Re-select Folder: the same picker, but the pick replaces
+    // the folder of the mount being re-authorized instead of adding one.
+    val reselectLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        val id = reselectId
+        reselectId = null
+        if (uri == null || id == null) return@rememberLauncherForActivityResult
+        if (uri.authority != "com.android.externalstorage.documents") {
+            Toast.makeText(context, context.getString(R.string.mount_only_on_device_supported), Toast.LENGTH_LONG).show()
+            return@rememberLauncherForActivityResult
+        }
+        if (!SafMountHelper.handlePickerResult(context, uri)) return@rememberLauncherForActivityResult
+        scope.launch {
+            if (store.reauthorize(id, uri) == null) addError = context.getString(R.string.mount_add_failed)
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.settings_mount_external_folders)) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
+                    // [FEAT-261103-01] Not beside the settings list on a pad.
+                    if (com.openminis.app.ui.navigation.settingsBackShown()) {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
+                        }
                     }
                 },
                 actions = {
@@ -202,6 +231,10 @@ fun MountedFoldersScreen(
                 .padding(padding),
         ) {
             InfoBanner()
+
+            if (needsReauthIds.isNotEmpty()) {
+                ReauthBanner(count = needsReauthIds.size)
+            }
 
             if (!hasAllFilesAccess) {
                 AllFilesAccessBanner(onClick = {
@@ -280,7 +313,20 @@ fun MountedFoldersScreen(
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                MountRow(entry = entry, onClick = { onMountClick(entry.id) })
+                                MountRow(
+                                    entry = entry,
+                                    onClick = { onMountClick(entry.id) },
+                                    needsReauth = entry.id in needsReauthIds,
+                                    onReselect = {
+                                        reselectId = entry.id
+                                        reselectLauncher.safeLaunchPicker(
+                                            initialPickerUri(),
+                                            context,
+                                            "MountedFolders",
+                                            R.string.mount_picker_unavailable,
+                                        )
+                                    },
+                                )
                             }
                         }
                     }
@@ -348,7 +394,19 @@ fun MountedFoldersScreen(
             confirmButton = {
                 MinisTextButton(onClick = {
                     showPickerIntro = false
-                    pickerLauncher.launch(initialPickerUri())
+                    // [T-android-mount-picker-anf] OpenDocumentTree fires
+                    // ACTION_OPEN_DOCUMENT_TREE, and some OEM ROMs ship without a
+                    // resolvable DocumentsUI (field crash: OnePlus 8T / ColorOS,
+                    // ActivityNotFoundException straight out of
+                    // startActivityForResult). safeLaunchPicker catches it and
+                    // tells the user instead of dying; it deliberately does NOT
+                    // pre-check with resolveActivity (see its doc).
+                    pickerLauncher.safeLaunchPicker(
+                        initialPickerUri(),
+                        context,
+                        "MountedFolders",
+                        R.string.mount_picker_unavailable,
+                    )
                 }) {
                     Text(stringResource(R.string.mount_picker_intro_continue))
                 }
@@ -497,7 +555,7 @@ private fun ListHeader(count: Int, atCapacity: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = stringResource(R.string.mount_folders_title).uppercase(),
+            text = stringResource(R.string.mount_folders_title).uppercaseForDisplay(),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             fontWeight = FontWeight.Medium,
@@ -512,10 +570,38 @@ private fun ListHeader(count: Int, atCapacity: Boolean) {
     }
 }
 
+/** [PAR-261028-06] Why some mounts need their folder picked again. */
+@Composable
+private fun ReauthBanner(count: Int) {
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(
+                text = pluralStringResource(R.plurals.mount_reauth_banner_title, count, count),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.mount_reauth_banner_message),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+}
+
 @Composable
 private fun MountRow(
     entry: MountedFoldersStore.Entry,
     onClick: () -> Unit,
+    needsReauth: Boolean = false,
+    onReselect: () -> Unit = {},
 ) {
     Row(
         modifier = Modifier
@@ -542,7 +628,7 @@ private fun MountRow(
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 Spacer(Modifier.width(8.dp))
-                AccessBadge(entry = entry)
+                if (needsReauth) ReauthBadge() else AccessBadge(entry = entry)
             }
             Text(
                 text = "/var/minis/mounts/${entry.name}",
@@ -563,7 +649,26 @@ private fun MountRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (needsReauth) {
+                MinisTextButton(onClick = onReselect, contentPadding = PaddingValues(0.dp)) {
+                    Text(stringResource(R.string.mount_reselect_folder))
+                }
+            }
         }
+    }
+}
+
+/** [PAR-261028-06] Shown in place of the access pill while the folder must be picked again. */
+@Composable
+private fun ReauthBadge() {
+    val color = MaterialTheme.colorScheme.error
+    Surface(shape = RoundedCornerShape(8.dp), color = color.copy(alpha = 0.12f), contentColor = color) {
+        Text(
+            text = stringResource(R.string.mount_needs_reauth),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
     }
 }
 
@@ -666,7 +771,7 @@ private fun AddMountSheet(
                     )
                 }
                 Spacer(Modifier.width(12.dp))
-                Switch(checked = allowWrite, onCheckedChange = { allowWrite = it })
+                SettingsSwitch(checked = allowWrite, onCheckedChange = { allowWrite = it })
             }
 
             Spacer(Modifier.height(20.dp))

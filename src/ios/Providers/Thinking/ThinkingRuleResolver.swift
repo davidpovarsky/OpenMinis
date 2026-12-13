@@ -46,6 +46,24 @@ struct ThinkingResolveContext {
     var isOpenRouter: Bool
     var usesUnifiedReasoningEffort: Bool
     var isMistral: Bool
+    /// [T-ios-qwen-extra-body-400] Endpoint is Alibaba DashScope itself, not a relay that
+    /// merely serves qwen-named models. Selects the `extra_body` envelope, which is
+    /// DashScope-specific and a hard 400 on strict-schema gateways.
+    ///
+    /// Defaults false so an unknown endpoint gets the root-only shape: omitting the
+    /// envelope costs at most a thinking toggle that doesn't take, while sending it to a
+    /// vendor that doesn't know the field fails the whole request.
+    var isDashScope: Bool = false
+    /// [T-ios-cerebras-reasoning-400] Endpoint is Cerebras (OpenMinis#361).
+    ///
+    /// Same shape of problem as `isDashScope` and for the same reason: the
+    /// `*qwen*` rule matches on the model NAME, and Cerebras re-hosts
+    /// `qwen-3.8-27b`. Qwen's native `enable_thinking` is not accepted there —
+    /// their control is root `reasoning_effort`, which the bundled models-dev
+    /// catalog already declares for both Cerebras models.
+    ///
+    /// Defaults false so every other endpoint resolves exactly as before.
+    var isCerebras: Bool = false
     /// The vendor's documented off tier, or nil to omit the field when thinking is off.
     /// Already an ALLOWLIST decision made by `explicitOffEffort` (ff60c818).
     var offEffort: String?
@@ -197,8 +215,7 @@ enum ThinkingRuleResolver {
 
     // MARK: - Built-in registry
 
-    /// The vendor rules, in priority order. Each entry names the evidence it encodes;
-    /// see `/tmp/thinking_rules_evidence.md` §A for the full chain.
+    /// The vendor rules, in priority order. Each entry names the evidence it encodes.
     ///
     /// Order matters and is not alphabetical — the most specific predicate must be
     /// consulted first. Mistral leads because its rule is a total prohibition that
@@ -216,6 +233,41 @@ enum ThinkingRuleResolver {
                 wireFormat: .omitEverything,
                 reasoningEcho: ReasoningEchoPolicy(fieldName: "reasoning_content", timing: .never),
                 label: "mistral-official"
+            ))
+        }
+
+        // Cerebras — OpenMinis#361. Endpoint-scoped, and it must sit ABOVE the
+        // `*qwen*` rule further down: stage A stops at the first scope match,
+        // and Cerebras re-hosts `qwen-3.8-27b`, which would otherwise be handed
+        // Qwen's native `enable_thinking` (a field Cerebras does not accept).
+        // Their documented control is root `reasoning_effort` — and the bundled
+        // models-dev catalog already declares exactly that for both Cerebras
+        // models (`gpt-oss-120b`, `qwen-3.8-27b`), so this rule makes the app
+        // agree with data it already ships rather than inventing a shape.
+        //
+        // This is the same class of fix as [T-ios-qwen-extra-body-400], which
+        // split the qwen rule by endpoint after a strict relay rejected
+        // `extra_body`: a model-NAME pattern cannot answer a question about the
+        // ENDPOINT, so the endpoint gets its own rule above it.
+        //
+        // ORDER: registered here (after Mistral, before OpenRouter) as a NEW
+        // rule — no existing rule is moved. The note below about order being
+        // load-bearing describes a real regression caused by hoisting an
+        // existing rule; adding a narrowly-scoped one that only exists when
+        // `ctx.isCerebras` leaves every other endpoint's resolution untouched.
+        //
+        // `reasoningEcho: .never` records the intent and matches Mistral's
+        // entry. Note it is NOT what suppresses the echo today — no consumer
+        // reads the policy yet; `OpenAIAgentProvider`'s `forbidReasoningField`
+        // does that. Written here so the rule states the whole contract, and so
+        // it starts working for free if/when the policy is wired up.
+        if ctx.isCerebras {
+            rules.append(ThinkingRule(
+                kind: .officialVendor,
+                scope: .allModels,
+                wireFormat: .reasoningEffort(offValue: ctx.offEffort),
+                reasoningEcho: ReasoningEchoPolicy(fieldName: "reasoning_content", timing: .never),
+                label: "cerebras-official"
             ))
         }
 
@@ -271,11 +323,23 @@ enum ThinkingRuleResolver {
         // Also ahead of the gateway rule: the old qwen branch carried no unified guard,
         // so a qwen model keeps its native enable_thinking mechanism even when the
         // endpoint is Ark/Azure/Venice.
+        //
+        // [T-ios-qwen-extra-body-400] Split by ENDPOINT, because this scope matches on the
+        // model NAME alone and a qwen-named model is served by plenty of things that are
+        // not DashScope. The `extra_body` envelope is DashScope-specific; a strict-schema
+        // relay answers `400 UNKNOWN_FIELD: 未知请求字段：extra_body` and the whole request
+        // fails (reproduced on tokenrhythm.studio with qwen3.8-max / qwen3.7-max, where
+        // the same endpoint serves deepseek models fine — the trigger is the model name,
+        // not the gateway).
+        //
+        // The gate lives HERE, at registration, and never inside the `.qwenDual` emitter:
+        // that shape is user-selectable in the rule editor, so rewriting it at emit time
+        // would silently contradict a choice the user made explicitly and can see.
         rules.append(ThinkingRule(
             kind: .officialVendor,
             scope: .modelPattern("*qwen*"),
-            wireFormat: .qwenDual,
-            label: "qwen-dashscope"
+            wireFormat: ctx.isDashScope ? .qwenDual : .qwenRootOnly,
+            label: ctx.isDashScope ? "qwen-dashscope" : "qwen-root-only"
         ))
 
         // Unified gateways (Volcengine Ark / Azure / Venice) — ba055121 + 84f5c9e1.
@@ -304,6 +368,31 @@ enum ThinkingRuleResolver {
             wireFormat: .deepSeekSibling,
             reasoningEcho: ReasoningEchoPolicy(fieldName: "reasoning_content", timing: .afterToolUseOnly),
             label: "deepseek-v4-official"
+        ))
+        // [T-deepseek-flash-scope] GH#356. DeepSeek now recommends the bare
+        // `deepseek-flash`; `deepseek-v4-flash` is kept only as a legacy alias
+        // and both are served by the same DeepSeek-V4.1-Flash. The pattern
+        // above needs the literal "deepseek-v4", so the new id matched NOTHING
+        // and fell through to the generic `reasoning_effort` default — the
+        // wrong wire shape for this vendor.
+        //
+        // `ThinkingRule.scope` is a single pattern with no OR, and the house
+        // style is to register a sibling rule rather than widen one; this one
+        // carries the same wireFormat / echo policy / label family as its
+        // neighbour so the two are obviously one decision.
+        //
+        // `deepseek-flash*` rather than `*deepseek-flash*` or `*deepseek*`:
+        // anchored at the start it still picks up future sub-variants like
+        // `deepseek-flash-lite`, without claiming a future DeepSeek model whose
+        // wire format may differ (`deepseek-chat`, `deepseek-reasoner` and
+        // `deepseek-v4-pro` all correctly stay out — verified against the glob
+        // implementation, not assumed).
+        rules.append(ThinkingRule(
+            kind: .officialVendor,
+            scope: .modelPattern("deepseek-flash*"),
+            wireFormat: .deepSeekSibling,
+            reasoningEcho: ReasoningEchoPolicy(fieldName: "reasoning_content", timing: .afterToolUseOnly),
+            label: "deepseek-flash-official"
         ))
 
         // Fallback for the providerType: generic root reasoning_effort, subject to the
@@ -575,28 +664,22 @@ enum ThinkingRuleResolver {
 
         case .qwenDual:
             let enabled = ctx.level.isEnabled
-            var budget: Int = switch ctx.level {
-            case .off: 0
-            case .low: 4096
-            case .medium: 16384
-            case .high: 32768
-            case .xhigh, .max, .ultra: 65536
-            }
-            if budget > 0 && ctx.maxTokens > 0 {
-                if ctx.maxTokens < 2 {
-                    budget = 0
-                } else {
-                    let margin = max(2048, ctx.maxTokens / 8)
-                    let ceiling = max(1, min(ctx.maxTokens - margin, ctx.maxTokens - 1))
-                    if budget >= ceiling { budget = ceiling }
-                }
-            }
+            let budget = Self.qwenThinkingBudget(for: ctx)
             body["enable_thinking"] = enabled
             if budget > 0 { body["thinking_budget"] = budget }
             body["extra_body"] = [
                 "enable_thinking": enabled,
                 "thinking_budget": budget > 0 ? budget : NSNull(),
             ] as [String: Any]
+            return (nil, nil)
+
+        case .qwenRootOnly:
+            // [T-ios-qwen-extra-body-400] `enable_thinking` ONLY — no `extra_body`
+            // envelope and no `thinking_budget`. Device probing against a real
+            // relay showed it accepts `enable_thinking` but 400s on
+            // `thinking_budget` just as it does on `extra_body`; see the
+            // wire-format doc comment for the per-field measurements.
+            body["enable_thinking"] = ctx.level.isEnabled
             return (nil, nil)
 
         case .booleanToggle(let path):
@@ -653,72 +736,41 @@ enum ThinkingRuleResolver {
 
     /// The `generationConfig.thinkingConfig` dictionary for a Gemini request.
     ///
-    /// Model-family rules, all load-bearing:
+    /// Model-family rules, all load-bearing (checked in this order):
+    ///   • specialized (-tts/-image/-embedding/-vision) — no thinking parameter AT ALL,
+    ///               at any level. Checked FIRST: these ids also match a family pattern
+    ///               (`gemini-3.1-flash-tts-preview` contains "gemini-3"), so anything
+    ///               later in the chain would shadow it (OpenMinis#226).
+    ///   • 3+      — [OpenMinis#470] any id whose FIRST `gemini-<major>` is >= 3
+    ///               (Gemini 4 rejects every thinkingBudget with 400). Rules and
+    ///               the version parse live in GeminiThinkingFamily, below.
     ///   • 3.x     — `thinkingLevel` string, not a numeric budget. Pro cannot disable
-    ///               (floor "low"); Flash's "minimal" effectively disables.
+    ///               (floor "low"); Flash's "minimal" effectively disables — EXCEPT
+    ///               3.7+ Flash, which rejects "minimal" with 400 INVALID_ARGUMENT
+    ///               ("Thinking level MINIMAL is not supported for this model.") and
+    ///               floors at "low" like Pro. [T-gemini37-flash-minimal-400]
     ///   • 2.5 Pro — `thinkingBudget`, cannot disable, minimum 128. `thinkingBudget: 0`
     ///               is rejected with 400 INVALID_ARGUMENT (df8a823d).
     ///   • 2.5 Flash — `thinkingBudget: 0` disables.
-    ///   • 2.5 Flash Lite / specialized (-tts/-image/-embedding/-vision) — no thinking.
+    ///   • 2.5 Flash Lite — no thinking.
     ///   • unknown — conservative table with a 128 floor when enabled, so a new model id
     ///               never gets the invalid 0 (the df8a823d fallback).
-    static func geminiThinkingConfig(modelId: String, level: ThinkingLevel) -> [String: Any] {
-        let id = modelId.lowercased()
+    static func geminiThinkingConfig(modelId: String, level: ThinkingLevel,
+                                     preferred: GeminiThinkingFormat? = nil) -> [String: Any] {
+        GeminiThinkingFamily.config(modelId: modelId, level: level, preferred: preferred)
+    }
 
-        if level.isEnabled {
-            if id.contains("gemini-3") {
-                let geminiLevel: String = switch level {
-                case .off: "minimal"
-                case .low: "low"
-                case .medium: "medium"
-                case .high, .xhigh, .max, .ultra: "high"
-                }
-                return ["thinkingLevel": geminiLevel, "includeThoughts": true]
-            }
-            if id.contains("2.5-pro") {
-                let budget: Int = switch level {
-                case .off: 128
-                case .low: 2048
-                case .medium: 8192
-                case .high: 16384
-                case .xhigh, .max, .ultra: 32768
-                }
-                return ["thinkingBudget": budget, "includeThoughts": true]
-            }
-            if id.contains("2.5-flash") && !id.contains("lite") {
-                let budget: Int = switch level {
-                case .off: 0
-                case .low: 1024
-                case .medium: 4096
-                case .high: 8192
-                case .xhigh, .max, .ultra: 16384
-                }
-                return ["thinkingBudget": budget, "includeThoughts": true]
-            }
-            // Unknown model with thinking enabled — conservative budgets. 0 is invalid on
-            // models that require thinking (2.5 Pro variants with non-standard ids), so
-            // the floor is 128 rather than 0.
-            let budget: Int = switch level {
-            case .off: 128
-            case .low: 1024
-            case .medium: 4096
-            case .high: 8192
-            case .xhigh, .max, .ultra: 16384
-            }
-            return ["thinkingBudget": budget, "includeThoughts": true]
+    /// [FIX-261031-07, GH #311] MiniMax M3 and later take `{"type":"adaptive"}`
+    /// as their thinking switch (MiniMax Anthropic API docs). M2.x always thinks
+    /// and keeps the old request shape, as does an id whose version cannot be
+    /// read. Same rule as Android `AnthropicProvider.miniMaxUsesAdaptiveSwitch`.
+    static func miniMaxUsesAdaptiveSwitch(_ modelId: String) -> Bool {
+        let lower = modelId.lowercased()
+        guard let range = lower.range(of: #"minimax[-_/ .]?m[0-9]+"#, options: .regularExpression) else {
+            return false
         }
-
-        // Thinking off.
-        if id.contains("gemini-3") {
-            return id.contains("flash") ? ["thinkingLevel": "minimal"] : ["thinkingLevel": "low"]
-        }
-        if id.contains("2.5-pro") { return ["thinkingBudget": 128] }
-        if id.contains("2.5-flash-lite") { return [:] }
-        let noThinkingSuffixes = ["-tts", "-image", "-embedding", "-vision"]
-        if noThinkingSuffixes.contains(where: { id.hasSuffix($0) || id.contains("\($0)-") }) {
-            return [:]
-        }
-        return ["thinkingBudget": 0]
+        let digits = lower[range].reversed().prefix(while: \.isNumber).reversed()
+        return (Int(String(digits)) ?? 0) >= 3
     }
 
     /// The abstract thinking shape for an Anthropic request, as a small dictionary the
@@ -726,13 +778,15 @@ enum ThinkingRuleResolver {
     ///
     ///   `["effort": "<tier>"]`      → adaptive thinking (Claude 4.6+)
     ///   `["budget_tokens": N]`      → legacy budget thinking (≤4.5)
-    ///   `["disabled": true]`        → adaptive model with thinking OFF; must be sent
-    ///                                 explicitly because those models think by DEFAULT
-    ///                                 when no thinking field is present, which burns a
-    ///                                 small max_tokens entirely on thinking and returns
-    ///                                 empty text.
-    ///   `[:]`                       → send nothing (legacy model at OFF defaults to no
-    ///                                 thinking, so absence is correct).
+    ///   `["disabled": true]`        → thinking OFF on an adaptive model (4.6+); must be
+    ///                                 stated because an absent field lets those models
+    ///                                 think (on Claude 5 at the model's default effort),
+    ///                                 which burns a small max_tokens on thinking or blows
+    ///                                 a latency budget. This is the INTENT only: the wire
+    ///                                 encoding differs per model (disabled / between_tools
+    ///                                 / adaptive + low) — see `AnthropicProvider.offThinking`.
+    ///   `[:]`                       → send nothing. Legacy models only (<= 4.5), where
+    ///                                 OFF is already the default.
     static func anthropicThinkingShape(
         modelId: String,
         supportsReasoning: Bool?,
@@ -740,9 +794,18 @@ enum ThinkingRuleResolver {
         maxTokens: Int
     ) -> [String: Any] {
         let adaptive = AnthropicProvider.modelUsesAdaptiveThinking(modelId)
+        // [FIX-261031-07, GH #311] MiniMax M3+ has one on/off switch. Any enable
+        // intent works: RequestBodyPatcher turns it into `{"type":"adaptive"}`.
+        // A custom Anthropic-compatible endpoint usually leaves the capability
+        // unknown (nil), which the Claude branch below treats as "no thinking";
+        // the user turned thinking on, so only an explicit `false` blocks it.
+        if level.isEnabled, supportsReasoning != false,
+           miniMaxUsesAdaptiveSwitch(modelId) {
+            return ["effort": "medium"]
+        }
         if level.isEnabled, supportsReasoning ?? false {
             if adaptive {
-                return ["effort": AnthropicAgentProvider.thinkingEffort(for: level)]
+                return ["effort": AnthropicAgentProvider.thinkingEffort(for: level, modelId: modelId)]
             }
             let budget = AnthropicAgentProvider.thinkingBudget(
                 for: LLMModel(id: modelId, displayName: modelId, provider: "resolver",
@@ -751,7 +814,38 @@ enum ThinkingRuleResolver {
             )
             return budget > 0 ? ["budget_tokens": budget] : [:]
         }
-        return adaptive ? ["disabled": true] : [:]
+        // [T-claude5-thinking-off] Every adaptive model gets the intent, Claude 5+
+        // included: an absent field is NOT off there (it thinks at the default
+        // effort). Which literal reaches the wire is decided per model in
+        // RequestBodyPatcher.injectThinkingConfig via AnthropicProvider.offThinking,
+        // so Claude 5+ never receives the `disabled` value it 400s on.
+        return AnthropicProvider.offThinking(for: modelId) == .omit
+            ? [:]
+            : ["disabled": true]
+    }
+
+    /// [T-ios-qwen-extra-body-400] The Qwen thinking budget for this level, already
+    /// clamped against `maxTokens`.
+    ///
+    /// Shared by `.qwenDual` and `.qwenRootOnly` so the two shapes cannot drift on the
+    /// inequality rule: the budget must be STRICTLY below `max_completion_tokens` —
+    /// equal values are rejected too ("[16384] must be greater than [16384]",
+    /// issues #35/#641) — and the ceiling varies per model, so it is computed relative
+    /// to maxTokens rather than against a fixed threshold (a5a0de20).
+    private static func qwenThinkingBudget(for ctx: ThinkingResolveContext) -> Int {
+        var budget: Int = switch ctx.level {
+        case .off: 0
+        case .low: 4096
+        case .medium: 16384
+        case .high: 32768
+        case .xhigh, .max, .ultra: 65536
+        }
+        guard budget > 0, ctx.maxTokens > 0 else { return budget }
+        if ctx.maxTokens < 2 { return 0 }
+        let margin = max(2048, ctx.maxTokens / 8)
+        let ceiling = max(1, min(ctx.maxTokens - margin, ctx.maxTokens - 1))
+        if budget >= ceiling { budget = ceiling }
+        return budget
     }
 
     /// Write `value` at a dotted `path` inside `body`, creating intermediate objects.
@@ -838,6 +932,12 @@ enum ThinkingRuleResolver {
             usesUnifiedReasoningEffort: base.contains("volces") || base.contains("ark.")
                 || base.contains("api.venice.ai"),
             isMistral: base.contains("mistral.ai"),
+            // [FEAT-261104-08] The template endpoint's flag, else the URL rule.
+            isDashScope: ProviderEndpointTraits.isDashScope(baseURL: base),
+            // [T-ios-cerebras-reasoning-400] Same host test the request path
+            // uses, so a Cerebras provider's settings page lists the rule that
+            // actually governs it.
+            isCerebras: base.contains("cerebras.ai"),
             offEffort: nil, userRules: []
         )
         let all = builtInRules(for: ctx)
@@ -858,3 +958,195 @@ enum ThinkingRuleResolver {
     }
 
 }
+
+// BEGIN GeminiThinkingFamily
+/// [OpenMinis#470] Which thinkingConfig shape a Gemini request carries.
+/// `level` / `levelNoMinimal` force thinkingLevel (the latter never "minimal");
+/// `budget` forces thinkingBudget. Nil lets the model id decide.
+enum GeminiThinkingFormat: String, Equatable {
+    case level, levelNoMinimal, budget
+}
+
+/// [OpenMinis#470] Gemini thinking rules, keyed on the model's MAJOR version.
+///
+/// The family test used to be `contains("gemini-3")`, so `gemini-4-argon` fell
+/// into the unknown-model branch and got `thinkingBudget` - which Gemini 4
+/// rejects with 400 INVALID_ARGUMENT on every request, 0 included. Google's
+/// rule is by generation: 3 and later take `thinkingLevel`, 2.5 and earlier
+/// `thinkingBudget`, never both. Gemini 4 also rejects MINIMAL and cannot turn
+/// thinking off, so Off floors at "low" there.
+enum GeminiThinkingFamily {
+
+    /// `(major, minor)` of the FIRST `gemini-<major>[.-<minor>]` in the id,
+    /// lowercased. Handles routing prefixes (`google/`, `models/`) and dashed
+    /// versions (`gemini-3-8-flash`). Nil when the id carries no version
+    /// (`gemini-flash-latest`, `gemini-exp-1206`).
+    static func version(of modelId: String) -> (major: Int, minor: Int?)? {
+        let id = modelId.lowercased()
+        guard let re = try? NSRegularExpression(pattern: #"gemini-(\d+)(?:[.-](\d+))?"#),
+              let m = re.firstMatch(in: id, range: NSRange(id.startIndex..., in: id)),
+              let majorRange = Range(m.range(at: 1), in: id),
+              let major = Int(id[majorRange]) else { return nil }
+        let minor = Range(m.range(at: 2), in: id).flatMap { Int(id[$0]) }
+        return (major, minor)
+    }
+
+    /// Gemini 3 and later: `thinkingLevel`. Unversioned ids keep the old rules.
+    static func usesThinkingLevel(_ modelId: String) -> Bool {
+        (version(of: modelId)?.major ?? 0) >= 3
+    }
+
+    /// "minimal" is accepted only by 3.0-3.6 Flash. 3.7+ Flash rejects it
+    /// [T-gemini37-flash-minimal-400], Pro never had it, and Gemini 4 rejects it.
+    static func acceptsMinimal(_ modelId: String) -> Bool {
+        guard let v = version(of: modelId), v.major == 3 else { return false }
+        return modelId.lowercased().contains("flash") && (v.minor.map { $0 < 7 } ?? true)
+    }
+
+    /// `gemini-3-pro(-preview)` offers only low and high, so Medium goes to high.
+    static func offersOnlyLowAndHigh(_ modelId: String) -> Bool {
+        guard let v = version(of: modelId), v.major == 3, v.minor == nil else { return false }
+        return modelId.lowercased().contains("pro")
+    }
+
+    /// Models with no thinking parameter at all (OpenMinis#226), checked
+    /// before any family rule and any requested level.
+    static func rejectsThinking(_ modelId: String) -> Bool {
+        let id = modelId.lowercased()
+        let noThinkingSuffixes = ["-tts", "-image", "-embedding", "-vision"]
+        return noThinkingSuffixes.contains(where: { id.hasSuffix($0) || id.contains("\($0)-") })
+    }
+
+    static func config(modelId: String, level: ThinkingLevel,
+                       preferred: GeminiThinkingFormat? = nil) -> [String: Any] {
+        if rejectsThinking(modelId) { return [:] }
+        switch preferred ?? (usesThinkingLevel(modelId) ? .level : .budget) {
+        case .level: return levelConfig(modelId: modelId, level: level, allowMinimal: true)
+        case .levelNoMinimal: return levelConfig(modelId: modelId, level: level, allowMinimal: false)
+        case .budget: return budgetConfig(modelId: modelId, level: level)
+        }
+    }
+
+    /// thinkingLevel shape. Off sends the lowest level the model accepts and no
+    /// includeThoughts: Gemini 3+ cannot fully disable thinking ("minimal" is
+    /// the near-off level on the Flash models that have it).
+    static func levelConfig(modelId: String, level: ThinkingLevel, allowMinimal: Bool) -> [String: Any] {
+        guard level.isEnabled else {
+            return ["thinkingLevel": allowMinimal && acceptsMinimal(modelId) ? "minimal" : "low"]
+        }
+        var geminiLevel: String = switch level {
+        case .off, .low: "low"
+        case .medium: "medium"
+        case .high, .xhigh, .max, .ultra: "high"
+        }
+        if geminiLevel == "medium" && offersOnlyLowAndHigh(modelId) { geminiLevel = "high" }
+        return ["thinkingLevel": geminiLevel, "includeThoughts": true]
+    }
+
+    /// thinkingBudget shape: the 2.5 / unknown-model rules, unchanged.
+    ///   • 2.5 Pro — cannot disable, minimum 128 (`thinkingBudget: 0` is a 400, df8a823d).
+    ///   • 2.5 Flash — `thinkingBudget: 0` disables.
+    ///   • 2.5 Flash Lite — no thinking when off.
+    ///   • unknown — 128 floor when enabled, so a new id never gets the invalid 0.
+    static func budgetConfig(modelId: String, level: ThinkingLevel) -> [String: Any] {
+        let id = modelId.lowercased()
+        if level.isEnabled {
+            if id.contains("2.5-pro") {
+                let budget: Int = switch level {
+                case .off: 128
+                case .low: 2048
+                case .medium: 8192
+                case .high: 16384
+                case .xhigh, .max, .ultra: 32768
+                }
+                return ["thinkingBudget": budget, "includeThoughts": true]
+            }
+            if id.contains("2.5-flash") && !id.contains("lite") {
+                let budget: Int = switch level {
+                case .off: 0
+                case .low: 1024
+                case .medium: 4096
+                case .high: 8192
+                case .xhigh, .max, .ultra: 16384
+                }
+                return ["thinkingBudget": budget, "includeThoughts": true]
+            }
+            let budget: Int = switch level {
+            case .off: 128
+            case .low: 1024
+            case .medium: 4096
+            case .high: 8192
+            case .xhigh, .max, .ultra: 16384
+            }
+            return ["thinkingBudget": budget, "includeThoughts": true]
+        }
+        if id.contains("2.5-pro") { return ["thinkingBudget": 128] }
+        if id.contains("2.5-flash-lite") { return [:] }
+        return ["thinkingBudget": 0]
+    }
+
+    /// [OpenMinis#470] The user's level, recovered from a sent config (level or
+    /// budget), so a retry asks for the same intensity in the other format.
+    /// No includeThoughts means thinking was off.
+    static func level(fromSent sent: [String: Any]) -> ThinkingLevel {
+        guard sent["includeThoughts"] != nil else { return .off }
+        if let l = sent["thinkingLevel"] as? String {
+            switch l {
+            case "medium": return .medium
+            case "high": return .high
+            default: return .low
+            }
+        }
+        let budget = (sent["thinkingBudget"] as? Int) ?? 0
+        if budget >= 16384 { return .xhigh }
+        if budget >= 8192 { return .high }
+        if budget >= 4096 { return .medium }
+        return .low
+    }
+
+    /// [OpenMinis#470] The format to retry with after an HTTP 400 that names
+    /// the thinking parameter, or nil when the 400 is about something else (or
+    /// the sent config does not carry the field the error is about). The
+    /// caller retries at most once.
+    static func retryFormat(status: Int, errorText: String, sentConfig: [String: Any]) -> GeminiThinkingFormat? {
+        guard status == 400 else { return nil }
+        let t = errorText.lowercased().replacingOccurrences(of: "_", with: " ")
+        let sentLevel = sentConfig["thinkingLevel"] as? String
+        let sentBudget = sentConfig["thinkingBudget"] != nil
+        if sentLevel == "minimal",
+           t.contains("thinking level minimal") || t.contains("minimal is not supported") {
+            return .levelNoMinimal
+        }
+        if sentBudget, t.contains("thinking budget"),
+           t.contains("not supported") || t.contains("use thinking level") || t.contains("deprecated") {
+            return .levelNoMinimal
+        }
+        if sentLevel != nil, t.contains("thinking level"),
+           t.contains("not supported") || t.contains("unsupported") {
+            return .budget
+        }
+        return nil
+    }
+}
+
+/// [OpenMinis#470] The format that worked after a retry, per (provider
+/// instance, model), for the rest of this process. Not persisted: a model
+/// that changes its rules is re-learned after a relaunch.
+final class GeminiThinkingFormatCache {
+    static let shared = GeminiThinkingFormatCache()
+    private let lock = NSLock()
+    private var formats: [String: GeminiThinkingFormat] = [:]
+
+    private func key(_ scope: String, _ modelId: String) -> String { "\(scope)|\(modelId.lowercased())" }
+
+    func format(scope: String, modelId: String) -> GeminiThinkingFormat? {
+        lock.lock(); defer { lock.unlock() }
+        return formats[key(scope, modelId)]
+    }
+
+    func remember(_ format: GeminiThinkingFormat, scope: String, modelId: String) {
+        lock.lock(); defer { lock.unlock() }
+        formats[key(scope, modelId)] = format
+    }
+}
+// END GeminiThinkingFamily

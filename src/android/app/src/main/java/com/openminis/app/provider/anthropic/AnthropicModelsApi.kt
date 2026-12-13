@@ -2,6 +2,9 @@ package com.openminis.app.provider.anthropic
 
 import android.content.Context
 import com.openminis.app.data.model.LLMModel
+import com.openminis.app.data.repository.ModelListReconcile
+import com.openminis.app.data.repository.ModelListReport
+import com.openminis.app.provider.openai.OpenAIModelsApi
 import com.openminis.app.provider.ModelsDevApi
 import com.openminis.app.provider.applyUserAgentOverride
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +38,12 @@ object AnthropicModelsApi {
         // [T-provider-custom-user-agent] Per-provider UA override; null/blank
         // keeps the default UA. Threaded from ProviderRepository.refreshModels.
         customUserAgent: String? = null,
+        // [FEAT-261021-16] The instance's Settings > Network tag (prov:<id>);
+        // null follows the default route.
+        netTag: String? = null,
+        // [FIX-261103-01] Told when the answer is partial or the built-in list
+        // is standing in for it.
+        report: ModelListReport? = null,
     ): List<LLMModel> = withContext(Dispatchers.IO) {
         // Cache key: base URL included so the same API key across proxies doesn't
         // share cached model lists (vLLM vs api.anthropic.com can differ).
@@ -92,10 +101,11 @@ object AnthropicModelsApi {
             }
 
             val request = requestBuilder.build()
-            android.util.Log.d("AnthropicModels", "Fetching models (level=$idx): ${request.url} isOAuth=$isOAuth headers=${request.headers}")
+            // [FIX-261103-02] Header names only: the values hold the API key.
+            android.util.Log.d("AnthropicModels", "Fetching models (level=$idx): ${request.url} isOAuth=$isOAuth headers=${request.headers.names()}")
 
             val response: Response = try {
-                client.newCall(request).execute()
+                com.openminis.app.network.NetworkHttp.client(netTag, client).newCall(request).execute()
             } catch (e: Exception) {
                 android.util.Log.e("AnthropicModels", "Fetch error (level=$idx): ${e.message}")
                 continue
@@ -121,11 +131,21 @@ object AnthropicModelsApi {
                 android.util.Log.i("AnthropicModels", "Parent-path fallback succeeded at level=$idx base=$candidate")
             }
             android.util.Log.d("AnthropicModels", "Response ${response.code}, body length: ${body.length}")
-            return@withContext parseAndCache(body, isCustomEndpoint, context, cacheKey)
+            // [FIX-261103-01] A climbed parent path is a guess at where the list
+            // lives, so what it leaves out proves nothing.
+            if (idx > 0) report?.incomplete("the list came from a parent path")
+            return@withContext parseAndCache(body, isCustomEndpoint, context, cacheKey, report)
         }
 
         // All candidate bases failed.
         android.util.Log.e("AnthropicModels", "All ${candidateBases.size} fallback levels failed; lastCode=$lastFailureCode")
+        report?.failed(
+            if (lastFailureCode > 0) {
+                "HTTP $lastFailureCode: ${OpenAIModelsApi.errorSnippet(lastFailureBody)}"
+            } else {
+                "could not reach the provider"
+            },
+        )
         return@withContext if (isCustomEndpoint) emptyList() else LLMModel.allAnthropic
     }
 
@@ -134,16 +154,21 @@ object AnthropicModelsApi {
         isCustomEndpoint: Boolean,
         context: Context?,
         cacheKey: String,
+        report: ModelListReport? = null,
     ): List<LLMModel> {
         val fallback: List<LLMModel> = if (isCustomEndpoint) emptyList() else LLMModel.allAnthropic
         val models = try {
             val json = JSONObject(body)
-            val data = json.optJSONArray("data") ?: return fallback
+            val data = json.optJSONArray("data") ?: run {
+                report?.failed("the response is not a model list: ${OpenAIModelsApi.errorSnippet(body)}")
+                return fallback
+            }
+            if (ModelListReconcile.hasMorePages(json)) report?.incomplete("the provider says more pages exist")
             val parsed = mutableListOf<LLMModel>()
             for (i in 0 until data.length()) {
                 val obj = data.getJSONObject(i)
                 val id = obj.getString("id")
-                val displayName = obj.optString("display_name", id)
+                val displayName = obj.optString("display_name", "").ifBlank { LLMModel.modelDisplayName(id) }
                 // [T-android-claude-opus48-thinking-toggle] (Sow Sow 38845/38850)
                 // /v1/models returns no capability metadata, so without this the
                 // model lands with supportsReasoning=null and ChatViewModel hides
@@ -155,12 +180,33 @@ object AnthropicModelsApi {
                 // catalogued yet (e.g. Opus 4.8). Both OAuth and API-key direct
                 // Anthropic instances flow through here.
                 val reasoning = if (AnthropicProvider.supportsThinking(id)) true else null
-                parsed.add(LLMModel(id, displayName, "Anthropic", supportsReasoning = reasoning))
+                // [T-anthropic-list-reported-limits] An Anthropic-compatible
+                // relay that reports `context_length` / `max_output_tokens`
+                // (or any spelling OpenAIModelsApi.reportedLimits reads) is
+                // the authority on them, as on the OpenAI-compatible path
+                // ([OpenMinis#438]). This list read none: a relay serving
+                // `cn:deepseek-v4-pro` with a 1M window landed with no window
+                // and the model fell to its family's 128K guess (Windows reads
+                // them here too, minis-providers models_api.rs).
+                val (reportedContext, reportedOutput) = OpenAIModelsApi.reportedLimits(obj)
+                parsed.add(
+                    LLMModel(
+                        id, displayName, "Anthropic",
+                        contextWindow = reportedContext,
+                        maxOutputTokens = reportedOutput,
+                        limitsReportedByEndpoint = if (reportedContext != null || reportedOutput != null) true else null,
+                        supportsReasoning = reasoning,
+                    ),
+                )
             }
             android.util.Log.i("AnthropicModels", "Parsed ${parsed.size} models: ${parsed.map { it.id }.joinToString()}")
-            if (parsed.isEmpty()) return fallback
+            if (parsed.isEmpty()) {
+                report?.failed("the provider listed no models")
+                return fallback
+            }
             ModelsDevApi.enrichModels(parsed)
         } catch (_: Exception) {
+            report?.failed("the response is not a model list: ${OpenAIModelsApi.errorSnippet(body)}")
             return fallback
         }
 

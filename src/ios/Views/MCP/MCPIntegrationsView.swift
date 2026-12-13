@@ -27,7 +27,10 @@ struct MCPIntegrationsView: View {
 
     var body: some View {
         List {
-            if store.servers.isEmpty {
+            // [FIX-261019-19] Not "no servers": servers.json was not readable yet.
+            if store.waitingForProtectedData {
+                ProtectedDataWaitingNotice()
+            } else if store.servers.isEmpty {
                 emptyState
             } else {
                 ForEach(store.servers) { server in
@@ -43,14 +46,14 @@ struct MCPIntegrationsView: View {
                         Button {
                             toolsServer = server
                         } label: {
-                            Label(String(localized: "Refresh Tools"), systemImage: "arrow.clockwise")
+                            Label(AppLocalized("Refresh Tools"), systemImage: "arrow.clockwise")
                         }
                     }
                     .swipeActions(edge: .leading, allowsFullSwipe: false) {
                         Button {
                             toolsServer = server
                         } label: {
-                            Label(String(localized: "Tools"), systemImage: "arrow.clockwise")
+                            Label(AppLocalized("Tools"), systemImage: "arrow.clockwise")
                         }
                         .tint(.blue)
                     }
@@ -88,16 +91,17 @@ struct MCPIntegrationsView: View {
                     Button {
                         showAddForm = true
                     } label: {
-                        Label(String(localized: "Add Server"), systemImage: "plus")
+                        Label(AppLocalized("Add Server"), systemImage: "plus")
                     }
                     Button {
                         showJSONImport = true
                     } label: {
-                        Label(String(localized: "Import JSON"), systemImage: "doc.text")
+                        Label(AppLocalized("Import JSON"), systemImage: "doc.text")
                     }
                 } label: {
                     Image(systemName: "plus")
                 }
+                .disabled(store.waitingForProtectedData)
             }
         }
         .sheet(isPresented: $showAddForm) {
@@ -121,7 +125,14 @@ struct MCPIntegrationsView: View {
                 .foregroundStyle(.secondary)
             Text("No MCP Servers")
                 .font(.headline)
-            Text("Add an MCP server to give the agent extra tools. Tap + to add one manually or import a JSON config.")
+            Group {
+                // The Mac's + is clicked, not tapped.
+                #if os(macOS)
+                Text("Add an MCP server to give the agent extra tools. Click + to add one manually or import a JSON config.")
+                #else
+                Text("Add an MCP server to give the agent extra tools. Tap + to add one manually or import a JSON config.")
+                #endif
+            }
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -225,7 +236,7 @@ struct MCPToolsSheet: View {
                     .accessibilityLabel(Text("Refresh tools"))
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(String(localized: "Done")) { dismiss() }
+                    Button(AppLocalized("Done")) { dismiss() }
                 }
             }
             .task { await refresh() }

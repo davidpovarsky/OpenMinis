@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.outlined.AddCircleOutline
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -28,8 +29,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.openminis.app.R
 import com.openminis.app.data.model.ModelEntry
-import com.openminis.app.data.model.hasAudioInput
-import com.openminis.app.data.model.hasAudioOutput
+import com.openminis.app.data.model.isVoiceInputCandidate
+import com.openminis.app.data.model.isVoiceOutputCandidate
 import com.openminis.app.data.repository.ProviderRepository
 
 /**
@@ -43,6 +44,8 @@ fun ShadowVoiceDetailScreen(
     instanceId: String,
     providerRepository: ProviderRepository,
     onBack: () -> Unit,
+    /** [PAR-261111-03] Opens Add Custom Voice for this instance; null hides the row. */
+    onAddCustomVoice: ((instanceId: String) -> Unit)? = null,
 ) {
     val config by providerRepository.config.collectAsState()
     val instance = config.instances.find { it.id == instanceId }
@@ -51,8 +54,8 @@ fun ShadowVoiceDetailScreen(
         return
     }
     val entries = config.modelEntries.filter { it.providerInstanceId == instanceId }
-    val inputModels = entries.filter { it.model.hasAudioInput }
-    val outputModels = entries.filter { it.model.hasAudioOutput }
+    val inputModels = entries.filter { it.model.isVoiceInputCandidate }
+    val outputModels = entries.filter { it.model.isVoiceOutputCandidate }
     val shadowDisabled = providerRepository.isVoiceShadowDisabled(instanceId)
     // Tap a voice model row → modality-matched Quick Test (mirrors iOS Voice
     // Services Quick Test).
@@ -81,9 +84,25 @@ fun ShadowVoiceDetailScreen(
                 inputModels.forEach { VoiceModelRow(it, isInput = true, onClick = { quickTestEntry = it }) }
             }
         }
-        if (outputModels.isNotEmpty()) {
-            SettingsSection(header = stringResource(R.string.voice_service_text_to_speech)) {
+        // [PAR-261111-03] For a vendor with custom voices the Text to Speech
+        // section always shows (even with no TTS entry yet), ends with "Add
+        // Custom Voice", and its footer is the vendor's hint (iOS d330dba8e).
+        val customVoiceVendor = com.openminis.app.provider.voice.VoiceProviderFactory.customVoiceVendor(instance)
+            .takeIf { onAddCustomVoice != null }
+        if (outputModels.isNotEmpty() || customVoiceVendor != null) {
+            SettingsSection(
+                header = stringResource(R.string.voice_service_text_to_speech),
+                footer = customVoiceVendor?.let { stringResource(customVoiceHintRes(it)) },
+            ) {
                 outputModels.forEach { VoiceModelRow(it, isInput = false, onClick = { quickTestEntry = it }) }
+                if (customVoiceVendor != null && onAddCustomVoice != null) {
+                    SettingsRow(
+                        title = stringResource(R.string.custom_voice_add),
+                        icon = Icons.Outlined.AddCircleOutline,
+                        onClick = { onAddCustomVoice(instanceId) },
+                        showDivider = false,
+                    )
+                }
             }
         }
 
@@ -99,7 +118,7 @@ fun ShadowVoiceDetailScreen(
                     style = MaterialTheme.typography.bodyLarge,
                     modifier = Modifier.weight(1f),
                 )
-                Switch(
+                SettingsSwitch(
                     checked = !shadowDisabled,
                     onCheckedChange = { shown ->
                         providerRepository.setVoiceShadowDisabled(instanceId, !shown)

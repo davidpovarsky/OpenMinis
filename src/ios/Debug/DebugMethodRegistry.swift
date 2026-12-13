@@ -175,6 +175,18 @@ enum DebugMethodRegistry {
             example: ["command": "ls /var/minis/workspace", "timeout": 30, "stdinScript": true, "sessionId": "ABC123..."]
         ),
         MethodSpec(
+            name: "debug.chatSearch",
+            description: "[T-in-chat-search] Drive \"Search in Chat\" on the chat on screen (or sessionId): open the bar (optionally with a query), set the query, step to the next/previous result, close it, or read its state. action=spike renders every assistant text block and compares the text the cell highlights with the text the search computed from markdown.",
+            params: [
+                ParamSpec(name: "action", type: "string", required: false, default: "state", description: "open | query | next | previous | done | state | spike"),
+                ParamSpec(name: "query", type: "string", required: false, default: nil, description: "open: prefill; query: the new query; spike: also compare occurrence counts of this query."),
+                ParamSpec(name: "sessionId", type: "string", required: false, default: nil, description: "Defaults to the chat on screen."),
+                ParamSpec(name: "waitMs", type: "int", required: false, default: nil, description: "Wait before reading back the state (default 600 after open/query, 150 otherwise)."),
+            ],
+            returns: "{active, query, count, truncated, counter, currentIndex, current{messageId, blockId, field, ordinal}, notice} or, for spike, {textBlocks, identical, different, queryCountMismatches, blocksWith, examples}",
+            example: ["action": "open", "query": "table"]
+        ),
+        MethodSpec(
             name: "debug.scrollMetrics",
             description: "In-memory scroll diagnostics ring buffer (DEBUG builds only, OFF by default). Call with enabled=true to arm recording, then scroll, then call without 'enabled' to dump: every cell self-size (measure), layout height correction (inv), settle flush (flush), settle anchor shift (settle), full re-flow (prepare) and per-frame offset sample (scroll). No thresholds — complete data.",
             params: [
@@ -190,6 +202,91 @@ enum DebugMethodRegistry {
             params: [],
             returns: "{app, version, build, buildDate, paths, diskUsage}",
             example: [:]
+        ),
+        MethodSpec(
+            name: "debug.backup.export",
+            description: "Build a .minisbak package (export only; unencrypted, stage 1).",
+            params: [
+                ParamSpec(name: "categories", type: "array", required: false, default: nil,
+                          description: "Category raw values; default = all. Known: chats, shared_files, skills, memory, providers, mcp_servers, voice_corrections"),
+                ParamSpec(name: "maxFileBytes", type: "int", required: false, default: nil,
+                          description: "Per-file size cap; omit for unlimited (the default)"),
+                ParamSpec(name: "keep", type: "boolean", required: false, default: false,
+                          description: "Move the package into Documents so it survives tmp cleanup"),
+                ParamSpec(name: "includeCredentials", type: "boolean", required: false, default: true,
+                          description: "Include Keychain credentials in secrets.json. false = share copy."),
+                ParamSpec(name: "passphrase", type: "string", required: false, default: nil,
+                          description: "Encrypt the package (minisbak-enc/1). REQUIRED when credentials are included."),
+                ParamSpec(name: "deliver", type: "boolean", required: false, default: false,
+                          description: "Move the package into Files-visible shared storage (Minis ▸ Backups), the path the Backup UI uses."),
+            ],
+            returns: "{backupId, path, bytes, durationMs, categories, skippedFiles, skippedBytes, skippedPaths}",
+            example: ["keep": true]
+        ),
+        MethodSpec(
+            name: "debug.backup.restore",
+            description: "Import a .minisbak package (stage 2: Merge mode, unencrypted).",
+            params: [
+                ParamSpec(name: "path", type: "string", required: true, default: nil,
+                          description: "Path to the .minisbak file"),
+                ParamSpec(name: "categories", type: "array", required: false, default: nil,
+                          description: "Category raw values; default = all present in the package"),
+                ParamSpec(name: "skipIntegrityCheck", type: "boolean", required: false, default: false,
+                          description: "Diagnostics only — skip the SHA-256 verification pass"),
+                ParamSpec(name: "passphrase", type: "string", required: false, default: nil,
+                          description: "Required to restore an encrypted package"),
+            ],
+            returns: "{backupId, durationMs, integrityChecked, integrityFailed, rolledBack, totals, categories, warnings}",
+            example: ["path": "/…/backup.minisbak"]
+        ),
+        MethodSpec(
+            name: "debug.backup.cleanup",
+            description: "Delete .minisbak packages left in Documents by export {keep:true}.",
+            params: [],
+            returns: "{removed, count, freedBytes}",
+            example: [:]
+        ),
+        MethodSpec(
+            name: "debug.backup.rescue",
+            description: "Salvage what can be read from a damaged .minisbak: rescue.json, manifest.json, its tail copy, and the surviving member list.",
+            params: [
+                ParamSpec(name: "path", type: "string", required: true, default: nil,
+                          description: "Path to the (possibly damaged) .minisbak file"),
+            ],
+            returns: "{stages, backupId, blobCount, sessionCount, sessions, blobs, categories, missingMembers, notImplemented}",
+            example: [:]
+        ),
+        MethodSpec(
+            name: "debug.backup.destinations",
+            description: "Inspect/set backup destination mounted folders (§6.2 path 2), and optionally deliver a package to them.",
+            params: [
+                ParamSpec(name: "select", type: "array", required: false, default: nil,
+                          description: "Mount ids to set as destinations"),
+                ParamSpec(name: "deliver", type: "string", required: false, default: nil,
+                          description: "Path to a .minisbak to copy to every destination"),
+            ],
+            returns: "{mounts, selectedIds, eligibleCount, packagesInDestinations, delivered?}",
+            example: [:]
+        ),
+        MethodSpec(
+            name: "debug.backup.open",
+            description: "Drive the 'opened a .minisbak from Files' entry point (BackupOpenRouter.handle) and report whether the root restore sheet would present.",
+            params: [
+                ParamSpec(name: "path", type: "string", required: true, default: nil,
+                          description: "Path to the .minisbak file to open"),
+            ],
+            returns: "{recognisedAsPackage, handled, pendingPackage, hasPendingPackage, appIsLocked, sheetWouldPresent}",
+            example: ["path": "/…/backup-20260814-0230.minisbak"]
+        ),
+        MethodSpec(
+            name: "debug.backup.inspect",
+            description: "List a .minisbak package's entries and read back its manifest.",
+            params: [
+                ParamSpec(name: "path", type: "string", required: true, default: nil,
+                          description: "Path to the .minisbak file"),
+            ],
+            returns: "{path, entryCount, entries, manifest, lineCounts}",
+            example: ["path": "/…/backup-20260814-0230.minisbak"]
         ),
         MethodSpec(
             name: "debug.auth.list",
@@ -335,6 +432,83 @@ enum DebugMethodRegistry {
             example: ["last": 5, "includeAudio": false]
         ),
         MethodSpec(
+            name: "debug.voiceCorrection.traceList",
+            description: "Every REAL voice-correction run with its full evidence chain: segmented tokens, retrieved candidates (per source, with fused scores), the hotwords mined from the conversation (rare-term digest WITH per-term rarity scores, plus the message excerpts), which vocab/confusion terms actually survived budget clamping into the prompt, and the model's verdict. This is the tuning view — unlike dryRunCorrection it reports what happened on-device rather than on text you supply. In-memory ring (last 40 runs), DEBUG only.",
+            params: [
+                ParamSpec(name: "limit", type: "int", required: false, default: 10, description: "Most recent N runs."),
+                ParamSpec(name: "sinceID", type: "int", required: false, default: nil, description: "Only runs with id greater than this — poll for new runs without re-reading."),
+                ParamSpec(name: "includePrompt", type: "bool", required: false, default: false, description: "Include the full assembled prompt per run (~2.5k chars each; off by default so a listing stays readable)."),
+            ],
+            returns: "{count, totalRetained, runs:[{id, at, trigger, locale, transcript, segmentedTokens, phoneticKeys, retrieval:{ms,cacheHit,candidateCount,candidates:[{token,phoneticKey,term,source,confidence,fusedScore,evidence}]}, contextMining:{scannedMessages,buildMs,digestChars,digestTerms:[{term,score,count,backgroundRank}],excerptChars,excerpts:[{role,newestIndex,kind,chars,text}]}, viewportContext:{available,centerY,viewportHeight,window,candidateRows,selectedRows:[{kind,messageId,blockId,distance,chars,cut}],viewportChars,viewportBudget,lines,latestReply,latestReplyDedup,latestReplyBlocksDropped,latestReplyChars,latestReplyBudget,latestReplyTruncated}, promptEvidence:{vocabTerms,confusionLines,blockChars}, verdict:{corrected,changed,appliedPairs,rejectedReason,modelGroup,totalMs}, prompt?}]}",
+            example: ["limit": 5, "includePrompt": false]
+        ),
+        MethodSpec(
+            name: "debug.voiceCorrection.viewportContext",
+            description: "[T-voice-viewport-context] Build voice correction's ON-SCREEN context for a session exactly as tapping the correction button would right now, without running a correction: the visible part of the message list plus half a screen above and below, rows taken nearest-to-screen-centre first up to 2000 chars (user text, assistant text, tool-call titles), rendered top→bottom; and the newest AI reply minus any block already on screen (≤2000 chars, tail kept). Scroll the chat, call this, and compare `lines` with the screen. The session must be loaded (debug.openSession). DEBUG only.",
+            params: [
+                ParamSpec(name: "sessionId", type: "string", required: true, default: nil, description: "Session whose chat list is on screen."),
+                ParamSpec(name: "includePrompt", type: "bool", required: false, default: false, description: "Also return the full correction prompt this context would produce (no candidates)."),
+                ParamSpec(name: "transcript", type: "string", required: false, default: nil, description: "Transcript to place in the returned prompt (with includePrompt)."),
+                ParamSpec(name: "locale", type: "string", required: false, default: "zh", description: "Recognizer locale that, with the transcript's script, picks the language profile (with includePrompt)."),
+            ],
+            returns: "{listOnScreen, snapshotRows, available, centerY, viewportHeight, window:[minY,maxY], candidateRows, selectedRows:[{kind,messageId,blockId,distance,chars,cut}], viewportChars, viewportBudget, lines:[string], latestReply, latestReplyDedup:'none'|'not_on_screen'|'partially_on_screen'|'fully_on_screen', latestReplyBlocksDropped, latestReplyChars, latestReplyBudget, latestReplyTruncated, recentExcerpts:[string], languageProfile?, systemPrompt?, prompt?}",
+            example: ["sessionId": "<uuid>", "includePrompt": true]
+        ),
+        MethodSpec(
+            name: "debug.chatShare.openPicker",
+            description: "[T-multi-select-share] Open the Share Chat picker on the session currently on screen, exactly as long-pressing a message and choosing \"Share Chat…\" would (its round preselected). Anchors on the last user message unless messageId is given. The session must be the one displayed. DEBUG only.",
+            params: [
+                ParamSpec(name: "sessionId", type: "string", required: true, default: nil, description: "The session on screen (debug.openSession)."),
+                ParamSpec(name: "messageId", type: "string", required: false, default: nil, description: "Message to anchor the preselected round on."),
+            ],
+            returns: "{ok, messageId}",
+            example: ["sessionId": "<uuid>"]
+        ),
+        MethodSpec(
+            name: "debug.chatExport.render",
+            description: "[T-multi-select-share] Export a loaded session's messages exactly as the share picker's Create does (long image or PDF), without the UI. Units follow the picker: one per user message, callback card or whole reply. The file is copied to Library/Caches/ChatExportDebug/ — fetch it with debug.readFile (base64). PDF results include the text PDFKit extracts, to confirm text stayed vector. DEBUG only.",
+            params: [
+                ParamSpec(name: "sessionId", type: "string", required: true, default: nil, description: "A loaded session (debug.openSession)."),
+                ParamSpec(name: "format", type: "string", required: false, default: "image", description: "image | pdf"),
+                ParamSpec(name: "wideLayout", type: "bool", required: false, default: false, description: "Lay the chat out at iPad width (1024pt) instead of the phone's."),
+                ParamSpec(name: "dark", type: "bool", required: false, default: false, description: "Render in dark appearance."),
+                ParamSpec(name: "adaptiveTables", type: "bool", required: false, default: false, description: "Tables at natural width; the page widens to fit (capped)."),
+                ParamSpec(name: "includeToolCalls", type: "bool", required: false, default: false, description: "Also select the tool-call cells of the chosen units (the picker leaves them unselected by default)."),
+                ParamSpec(name: "includeThinking", type: "bool", required: false, default: false, description: "Also select the thinking cells of the chosen units."),
+                ParamSpec(name: "lastUnits", type: "int", required: false, default: nil, description: "Export only the last N units (default: all)."),
+                ParamSpec(name: "unitIndexes", type: "array", required: false, default: nil, description: "Export these unit indexes (overrides lastUnits)."),
+                ParamSpec(name: "title", type: "string", required: false, default: "Debug Export", description: "Header title and file name."),
+            ],
+            returns: "{path, bytes, width, height, pages, units, totalUnits, cells:[kind], ms, pdfText?}",
+            example: ["sessionId": "<uuid>", "format": "pdf", "wideLayout": true, "lastUnits": 4]
+        ),
+        MethodSpec(
+            name: "debug.voiceCorrection.traceManualEdits",
+            description: "Transcript spans the user fixed BY HAND — i.e. the cases the corrector MISSED. Includes spans that CorrectionAdmission rejected as 'rewrite' (admitted:false), which are invisible everywhere else because nothing is written to the DB and the log carries lengths only. A genuine ASR fix appearing with admitted:false means the admission thresholds need tuning. 'precedingRunID' links a miss back to the traceList run whose prompt failed to catch it. DEBUG only.",
+            params: [
+                ParamSpec(name: "limit", type: "int", required: false, default: 30, description: "Most recent N edits."),
+                ParamSpec(name: "admittedOnly", type: "bool", required: false, default: nil, description: "true = only edits learned into confusion_dictionary; false = only rejected ones (the tuning-relevant set); omit for both."),
+            ],
+            returns: "{count, edits:[{id, at, source, locale, from, to, fromPhoneticKey, toPhoneticKey, phoneticKeyMatch, admitted, reason, sentenceLen, before, after, precedingRunID}]}",
+            example: ["limit": 20, "admittedOnly": false]
+        ),
+        MethodSpec(
+            name: "debug.voiceCorrection.vocabularyStats",
+            description: "Aggregate health of typed_vocabulary (the table filling the prompt's largest evidence block): frequency histogram, single-occurrence share, out-of-background-vocabulary share, and noise classes (hexLike UUID fragments / urlEncoded residue / pathFragment terms that entered via attachment markup) with example terms. Answers 'how much of this table is noise?' without paging thousands of rows over RPC. DEBUG only.",
+            params: [
+                ParamSpec(name: "sample", type: "int", required: false, default: 5000, description: "Rows to sample, highest-frequency first."),
+            ],
+            returns: "{totalRows, sampled, frequencyHistogram, singleOccurrence, outOfBackgroundVocabulary, noiseClasses, noiseExamples, backgroundListVersion}",
+            example: ["sample": 5000]
+        ),
+        MethodSpec(
+            name: "debug.voiceCorrection.traceClear",
+            description: "Clear the in-memory correction trace and manual-edit ring. Affects DEBUG capture only — never touches voice-correction.db.",
+            params: [],
+            returns: "{ok}",
+            example: [:]
+        ),
+        MethodSpec(
             name: "debug.voice.panel",
             description: "Drive the inline voice-input panel for on-device e2e audio tests (synthetic debug.tap cannot press SwiftUI buttons). open/close toggles voice mode; mic acts as the panel's main mic button (start recording / pause+flush / cancel).",
             params: [
@@ -355,8 +529,9 @@ enum DebugMethodRegistry {
             description: "Create a session folder (same ChatStore path as the UI picker's New Folder). Posts the session-list refresh notification.",
             params: [
                 ParamSpec(name: "name", type: "string", required: true, default: nil, description: "Folder display name (duplicates allowed by design)"),
+                ParamSpec(name: "autoAssign", type: "bool", required: false, default: "false", description: "Deprecated (FEAT-261108-19): stored for compatibility only; auto-grouping offers every group when the global switch (debug.folders.setAutoGrouping) is on"),
             ],
-            returns: "{id, name}",
+            returns: "{id, name, desc, autoAssign}",
             example: ["name": "Work"]
         ),
         MethodSpec(
@@ -398,6 +573,16 @@ enum DebugMethodRegistry {
             example: ["folderId": "<fid>", "name": "Work"]
         ),
         MethodSpec(
+            name: "debug.folders.importFiles",
+            description: "The chain after a file drop on a folder card: copy files into the shared container and open a new chat in the folder with them in its composer (nothing is sent).",
+            params: [
+                ParamSpec(name: "folder", type: "string", required: true, default: nil, description: "Folder id"),
+                ParamSpec(name: "paths", type: "[string]", required: true, default: nil, description: "Files: absolute, or relative to the app's home directory (e.g. \"tmp/notes.md\")"),
+            ],
+            returns: "{folder, fileNames, missing}",
+            example: ["folder": "<fid>", "paths": ["tmp/notes.md"]]
+        ),
+        MethodSpec(
             name: "debug.sessions.badge",
             description: "Inject a session badge (paused/…) with a back-dated entry stamp — exercises the group-card 24h freshness filter.",
             params: [
@@ -407,6 +592,235 @@ enum DebugMethodRegistry {
             ],
             returns: "{sessionId, state, ageHours}",
             example: ["sessionId": "<sid>", "state": "paused", "ageHours": 25]
+        ),
+        MethodSpec(
+            name: "debug.unread.list",
+            description: "[FEAT-261024-04] The Unread section: unread chats (with unreadAt; each is mirrored in the section and keeps its own row), the snapshot the list shows, and the section's settings. [FEAT-261028-02] aboveFold: pinned chats + group cards the list counted (the section shows only when count > enableAbove), and the count of the applied batch. [FIX-261028-10] visibleUnread: marked sessions that are home-list chats (what the list shows); hiddenUnread: marked sub agents' or missing sessions (should be empty); appBadge: the number last put on the icon and the unread conversations it counted.",
+            params: [],
+            returns: "{unread:[{sessionId,unreadAt}], read:[{sessionId,readAt}], applied:{unread,read}, retentionSeconds, enabled, maxVisible, collapsed, showAll, listOnScreen, aboveFold:{pinned,groups,count,enableAbove,allowed,applied,appliedAllowed,showing}, visibleUnread:{count,ids}, hiddenUnread:[{sessionId,reason,parentSessionId?}], appBadge:{shown,unreadCounted}}",
+            example: [:]
+        ),
+        MethodSpec(
+            name: "debug.unread.mark",
+            description: "[FEAT-261024-04] Mark a chat unread (as if a reply finished while away; unreadAt = now; its mirror row enters the Unread section) or read (both red dots go; the mirror row stays, read, until a return to the foreground past the retention). [FIX-261028-10] A sub agent's conversation (parent_session_id set) is never marked unread: refused=true.",
+            params: [
+                ParamSpec(name: "sessionId", type: "string", required: true, default: nil, description: "Session id"),
+                ParamSpec(name: "unread", type: "bool", required: false, default: "true", description: "true = unread, false = read"),
+            ],
+            returns: "{sessionId, unread (the state now), refused, subAgent}",
+            example: ["sessionId": "<sid>", "unread": true]
+        ),
+        MethodSpec(
+            name: "debug.unread.markAll",
+            description: "[FEAT-261024-04] Mark All as Read (the header button, without its Undo toast). Returns the ids that were unread.",
+            params: [],
+            returns: "{marked:[sessionId]}",
+            example: [:]
+        ),
+        MethodSpec(
+            name: "debug.unread.setRetention",
+            description: "[FEAT-261025-01] How long a read chat keeps its row in the Unread section, as judged at a return to the foreground. For this run only; seconds <= 0 restores the default (1800). [FEAT-261107-09] Also sets the Recent section's window (default 3600).",
+            params: [
+                ParamSpec(name: "seconds", type: "number", required: false, default: "0", description: "Retention in seconds; 0 = default 30 minutes"),
+            ],
+            returns: "{retentionSeconds, recentWindowSeconds}",
+            example: ["seconds": 20]
+        ),
+        MethodSpec(
+            name: "debug.unread.simulateForeground",
+            description: "[FEAT-261025-01] Run the return-to-foreground check now: read rows older than the retention leave the Unread section (animated if the list is on screen).",
+            params: [],
+            returns: "{readBefore, readAfter, retentionSeconds}",
+            example: [:]
+        ),
+        MethodSpec(
+            name: "debug.unread.simulateRun",
+            description: "[FEAT-261107-09] Put a chat into or out of SessionActivityTracker.activeSessions as a loop starting / ending would (row spinner, Recent run start / end activity, normal colour while running) without a model. Remember to end it with running=false.",
+            params: [
+                ParamSpec(name: "sessionId", type: "string", required: true, default: nil, description: "Session id"),
+                ParamSpec(name: "running", type: "bool", required: false, default: "true", description: "true = start, false = end"),
+            ],
+            returns: "{sessionId, running, storeRunning}",
+            example: ["sessionId": "<sid>", "running": true]
+        ),
+        MethodSpec(
+            name: "debug.unread.setSettings",
+            description: "[FEAT-261024-04] Unread section settings: enabled, maxVisible (3/5/10), collapsed, showAll. Omitted keys are left as they are.",
+            params: [
+                ParamSpec(name: "enabled", type: "bool", required: false, default: nil, description: "Show Unread Section"),
+                ParamSpec(name: "maxVisible", type: "number", required: false, default: nil, description: "3, 5 or 10"),
+                ParamSpec(name: "collapsed", type: "bool", required: false, default: nil, description: "Header folded"),
+                ParamSpec(name: "showAll", type: "bool", required: false, default: nil, description: "Show N More expanded"),
+                ParamSpec(name: "aboveFoldOverride", type: "number", required: false, default: nil, description: "[FEAT-261107-09] Use this pinned + group card count for the enableAbove gate instead of the list's (negative = real count again). This run only."),
+            ],
+            returns: "{enabled, maxVisible, collapsed, showAll, aboveFoldOverride}",
+            example: ["enabled": true, "collapsed": false]
+        ),
+        MethodSpec(
+            name: "debug.userAsk.begin",
+            description: "[FEAT-261030-08] DEBUG ONLY: start a user_ask in a session as the tool would, without the model. In memory only (never saved, never recovered after a kill) and dropped once answered, dismissed or timed out - nothing reaches the conversation or the model. Shows the card in that chat, the in-app ask banner elsewhere, the notification in the background.",
+            params: [
+                ParamSpec(name: "sessionId", type: "string", required: true, default: nil, description: "Session the ask belongs to"),
+                ParamSpec(name: "question", type: "string", required: false, default: "Which one?", description: "One options question (ignored with `questions`)"),
+                ParamSpec(name: "options", type: "array", required: false, default: "[Option A, Option B]", description: "Option labels for `question`"),
+                ParamSpec(name: "questions", type: "array", required: false, default: nil, description: "Full user_ask `questions` array (options / confirm, 1-4)"),
+                ParamSpec(name: "timeoutMinutes", type: "number", required: false, default: "10", description: "0 = no timeout"),
+                ParamSpec(name: "card", type: "bool", required: false, default: "false", description: "[FEAT-261030-09] Also put the card in the chat (that chat must be loaded): an in-memory assistant message, dropped on reload"),
+                ParamSpec(name: "atMessage", type: "number", required: false, default: "end", description: "Message index for the card"),
+            ],
+            returns: "{requestId, sessionId, questions, timeoutMinutes, cardAtMessage}",
+            example: ["sessionId": "<sid>", "question": "Deploy now?", "options": ["Yes", "Later"]]
+        ),
+        MethodSpec(
+            name: "debug.userAsk.banner",
+            description: "[FEAT-261030-08] The in-app ask banner: the ask on screen and its phase (showing with seconds left, expanded with the paused seconds), the FIFO queue behind it (+N), asks already bannered once, and the context (chats on screen, keyboard, background).",
+            params: [],
+            returns: "{current, phase:{name,secondsLeft}, waiting:[...], waitingCount, done, context:{viewing,keyboardUp,background}, activeSessionId}",
+            example: [:]
+        ),
+        MethodSpec(
+            name: "debug.location.setAutoRetract",
+            description: "[T-bka-orphan-retract-exp] Turn the automatic orphaned-location-session retracts (launch, setup, foreground) on or off, so a leaked CLBackgroundActivitySession can be tested in isolation. Persists; turn back on after the experiment.",
+            params: [
+                ParamSpec(name: "enabled", type: "bool", required: true, default: nil, description: "true = automatic retracts run (default)"),
+            ],
+            returns: "{autoRetract}",
+            example: ["enabled": false]
+        ),
+        MethodSpec(
+            name: "debug.loadtest.getLimits",
+            description: "[T-loadtest-limits] DEBUG only. Effective concurrency limits (sessions / childJobs / queuedDelegations / tools), what each counts (scope: childJobs and queuedDelegations are PER PARENT conversation; sub agent runs take no session slot), the shipping values and which are overridden.",
+            params: [],
+            returns: "{sessions, childJobs, queuedDelegations, tools, scope, shipping, overridden}",
+            example: [:]
+        ),
+        MethodSpec(
+            name: "debug.loadtest.setLimits",
+            description: "[T-loadtest-limits] DEBUG only, for the on-device load test. Override any subset of the hard concurrency limits; 0 restores the shipping value (6 sessions / 3 sub agents per parent / 10 queued per parent / 10 tools). In memory only - a relaunch restores the defaults. Raising the session limit does not wake already-suspended sessions; they start as slots free up.",
+            params: [
+                ParamSpec(name: "sessions", type: "int", required: false, default: nil, description: "ConcurrencyLimits.sessionSlots - agent loops of conversations at once (sub agents exempt)"),
+                ParamSpec(name: "childJobs", type: "int", required: false, default: nil, description: "ConcurrencyLimits.childJobsPerParent - sub agents running at once PER PARENT (alias: childJobsPerParent)"),
+                ParamSpec(name: "queuedDelegations", type: "int", required: false, default: nil, description: "ConcurrencyLimits.queuedDelegationsPerParent - queued delegations PER PARENT (alias: queuedDelegationsPerParent)"),
+                ParamSpec(name: "tools", type: "int", required: false, default: nil, description: "AIChatViewModel.maxConcurrentTools"),
+            ],
+            returns: "getLimits",
+            example: ["sessions": 10, "childJobs": 10]
+        ),
+        MethodSpec(
+            name: "debug.loadtest.sample",
+            description: "[T-loadtest-limits] DEBUG only. One resource snapshot: phys_footprint, os_proc_available_memory, threads, iSH guest processes and anon memory, thermal state, battery, app state, running / suspended sessions, running child jobs, limits.",
+            params: [],
+            returns: "{t, footprintMB, availMB, threads, guestProcs, guestAnonMB, thermal, battery, ...}",
+            example: [:]
+        ),
+        MethodSpec(
+            name: "debug.net.tsStart",
+            description: "Start the embedded Tailscale node (tsnet in Rclone.xcframework). Without authKey the node waits for an interactive login and the status carries authURL. Returns the status.",
+            params: [
+                ParamSpec(name: "authKey", type: "string", required: false, default: nil, description: "Tailscale auth key (never logged)"),
+                ParamSpec(name: "hostname", type: "string", required: false, default: "minis-ios", description: "Node name shown in the tailnet"),
+            ],
+            returns: "{running, backendState, authURL?, tailscaleIPs, dnsName, tailnet, magicDNSSuffix, peers[], error?}",
+            example: ["hostname": "minis-ios"]
+        ),
+        MethodSpec(name: "debug.net.tsStatus", description: "Embedded Tailscale node status.", params: [],
+                   returns: "{running, backendState, authURL?, tailscaleIPs, peers[], ...}", example: [:]),
+        MethodSpec(name: "debug.net.tsRoutes", description: "Prefixes reachable through the tailnet now (peers, accepted subnet routes, 0.0.0.0/0 with an exit node) and the MagicDNS suffix.", params: [],
+                   returns: "{prefixes[], magicDNSSuffix, exitNode}", example: [:]),
+        MethodSpec(name: "debug.net.tsSetAcceptRoutes", description: "Accept (or ignore) subnet routes peers advertise; persisted, default off. Returns the routes.",
+                   params: [ParamSpec(name: "on", type: "bool", required: true, default: nil, description: "accept subnet routes")],
+                   returns: "{prefixes[], acceptRoutes, ...}", example: ["on": false]),
+        MethodSpec(name: "debug.net.settings", description: "Settings > Network: read, or merge a partial NetworkSettings JSON and apply it (tailscaleEnabled, hostname, acceptRoutes, exitNodeIP, defaultRoute, scopes, proxies). proxyId + proxyPassword stores a proxy password in the Keychain.",
+                   params: [ParamSpec(name: "settings", type: "object", required: false, default: nil, description: "partial NetworkSettings"),
+                            ParamSpec(name: "proxyId", type: "string", required: false, default: nil, description: "proxy whose password to set"),
+                            ParamSpec(name: "proxyPassword", type: "string", required: false, default: nil, description: "never logged")],
+                   returns: "{settings, entryPort, lastError, tailscale}", example: [:]),
+        MethodSpec(name: "debug.net.probe", description: "Dial address for a policy tag exactly as a client of the local SOCKS5 entry would be routed; reports the decision (direct / tailscale / proxy) and time.",
+                   params: [ParamSpec(name: "tag", type: "string", required: false, default: "default", description: "default | shell | browser | mcp | backup | prov:<id>"),
+                            ParamSpec(name: "address", type: "string", required: true, default: nil, description: "host:port")],
+                   returns: "{kind, route, ms}", example: ["tag": "shell", "address": "example.com:443"]),
+        MethodSpec(name: "debug.net.diagnose", description: "Network diagnose (same as Settings > Network > Diagnose): settings, platform, OS path, entry runtime, entry self-test, each upstream proxy, DNS, direct probe, Tailscale state / MagicDNS / ping, then the shell's transparent forwarding (hook, tcp counters, udp and dns: not supported yet). Redacted.",
+                   params: [], returns: "{items:[{name,status,detail,ms}], runtime, text}", example: [:]),
+        MethodSpec(name: "debug.net.killSwitch", description: "Emergency direct: on=true turns Network Routing OFF (node + entry stopped, sessions / shell / browser / rclone back to direct, no restart); on=false turns it back on.",
+                   params: [ParamSpec(name: "on", type: "bool", required: true, default: nil, description: "true = everything direct")],
+                   returns: "{routingEnabled, entryPort, generation, shellVariables}", example: ["on": true]),
+        MethodSpec(name: "debug.net.entryStop", description: "Fault injection: stop the local SOCKS5 entry (and its HTTP front) behind NetworkHub's back (as if iOS reclaimed the socket). http=true stops only the HTTP front. heal=true runs the health check right away.",
+                   params: [ParamSpec(name: "heal", type: "bool", required: false, default: false, description: "run the health check now"),
+                            ParamSpec(name: "http", type: "bool", required: false, default: false, description: "stop only the HTTP front")],
+                   returns: "{health, runtimePort, generation}", example: ["heal": true]),
+        MethodSpec(name: "debug.net.xparent", description: "The iSH shell's transparent TCP forwarding (deps/ish fs/xnet.h): kernel counters, the prefixes the app pushed (hook / exempt / self / local networks) and the switch. on / off force the switch, auto follows the local entry again. No port or password in the result.",
+                   params: [ParamSpec(name: "action", type: "string", required: false, default: "stats", description: "stats | on | off | auto")],
+                   returns: "{action, stats, describe, app:{configured, enabled, override, generation, route, tailnet, everything, hook, exempt, self, localNetworks, lastError}}", example: ["action": "stats"]),
+        MethodSpec(name: "debug.net.tsStop", description: "Stop the node; the login is kept.", params: [],
+                   returns: "{stopped}", example: [:]),
+        MethodSpec(name: "debug.ish.listenFault", description: "Fault injection: replace every guest TCP listener's host socket with a dead endpoint, leaving it as iOS leaves a socket it reclaimed during a suspension (port freed, readable, accept fails). The [ListenSpin] backstop or the resume rebuild should restore it; see [ListenRestart] in the log.", params: [],
+                   returns: "{listeners}", example: [:]),
+        MethodSpec(name: "debug.net.tsLogout", description: "Sign the node out of the tailnet and stop it.", params: [],
+                   returns: "{loggedOut}", example: [:]),
+        MethodSpec(name: "debug.net.tsLoginPresenter", description: "DEBUG builds: which browser view Settings > Tailscale > Log In with Browser opens - web-auth-session (ASWebAuthenticationSession, the default; shares Safari's cookies) or safari (SFSafariViewController). No params = read.",
+                   params: [ParamSpec(name: "mode", type: "string", required: false, default: nil, description: "web-auth-session | safari")],
+                   returns: "{mode}", example: ["mode": "safari"]),
+        MethodSpec(
+            name: "debug.net.tsDialTest",
+            description: "Open a TCP connection through the tailnet and close it.",
+            params: [
+                ParamSpec(name: "address", type: "string", required: true, default: nil, description: "host:port (100.x IP or MagicDNS name)"),
+                ParamSpec(name: "timeoutMs", type: "number", required: false, default: 8000, description: "Dial timeout"),
+            ],
+            returns: "{address, ms}",
+            example: ["address": "100.64.0.1:22"]
+        ),
+        MethodSpec(
+            name: "debug.bka.getProfile",
+            description: "[T-bka-debug-profile] Every background-behaviour knob (settings + DEBUG modes) and the live runtime state: app in background, run active, continued task running/released, location session open, silent audio playing.",
+            params: [],
+            returns: "{settings, debug, runtime}",
+            example: [:]
+        ),
+        MethodSpec(
+            name: "debug.bka.setProfile",
+            description: "[T-bka-debug-profile] Set any subset of the background knobs at once, applied live (settings go through the running manager, so no relaunch). Optional preset first: legacy (the default: no continued task, continuous location) / bgtask (the opt-in switch on: continued task, location only when it is not running) / bgtask-only (bgtask + location off + Background Speak off) / audio-only (no continued task, location off, Background Speak on). Explicit keys override the preset. Returns getProfile.",
+            params: [
+                ParamSpec(name: "preset", type: "string", required: false, default: nil, description: "legacy | bgtask | bgtask-only | audio-only"),
+                ParamSpec(name: "enhancedBackground", type: "bool", required: false, default: nil, description: "Settings: Enhanced Background"),
+                ParamSpec(name: "backgroundSpeak", type: "bool", required: false, default: nil, description: "Settings: Background Speak (silent-audio keep-alive)"),
+                ParamSpec(name: "locationTracking", type: "bool", required: false, default: nil, description: "Settings: Location Tracking"),
+                ParamSpec(name: "liveActivity", type: "bool", required: false, default: nil, description: "Settings: Live Activity"),
+                ParamSpec(name: "continuedPreferred", type: "bool", required: false, default: nil, description: "Settings: Prefer Continued Background Processing"),
+                ParamSpec(name: "continuedMode", type: "string", required: false, default: nil, description: "preferred | fallback | off | default"),
+                ParamSpec(name: "locationMode", type: "string", required: false, default: nil, description: "continuous | off | default"),
+                ParamSpec(name: "laRestartAfterTask", type: "string", required: false, default: nil, description: "off | taskStart | resignActive - re-create the Live Activity after the continued task is up (Dynamic Island priority experiment)"),
+                ParamSpec(name: "liveActivityRelevance", type: "number", required: false, default: nil, description: "relevanceScore on our Live Activity (default 100); decides which of an app's activities holds the Dynamic Island"),
+            ],
+            returns: "{settings, debug, runtime}",
+            example: ["preset": "bgtask"]
+        ),
+        MethodSpec(
+            name: "debug.bka.setLocationMode",
+            description: "[T-bka-loc-pulse] How location keeps the Live Activity refreshing in the background: continuous (one session the whole time; default) / off (none, experiment) / default (clear the override). Takes effect at the next background arming.",
+            params: [
+                ParamSpec(name: "mode", type: "string", required: true, default: nil, description: "continuous | off | default"),
+            ],
+            returns: "{mode}",
+            example: ["mode": "continuous"]
+        ),
+        MethodSpec(
+            name: "debug.bka.setContinuedMode",
+            description: "[T-bka-continued-preferred-switch] iOS 26+ BGContinuedProcessingTask, only while the settings switch background.continuedProcessing is on (default off): preferred (default: every run started in the foreground; location stands down while the task runs) / fallback (only runs without the silent-audio keep-alive; location unchanged) / off. Applies from the next run.",
+            params: [
+                ParamSpec(name: "mode", type: "string", required: true, default: nil, description: "preferred | fallback | off"),
+            ],
+            returns: "{mode}",
+            example: ["mode": "preferred"]
+        ),
+        MethodSpec(
+            name: "debug.location.retractExperiment",
+            description: "[T-bka-orphan-retract-exp] Run one retract strategy on a leaked background location session and log each step ([BKA][RetractExp]).",
+            params: [
+                ParamSpec(name: "strategy", type: "string", required: true, default: nil, description: "probe | delayed1 | delayed5 | liveUpdates"),
+            ],
+            returns: "{ok, strategy, steps}",
+            example: ["strategy": "probe"]
         ),
         MethodSpec(
             name: "debug.appearance.set",
@@ -436,6 +850,16 @@ enum DebugMethodRegistry {
             example: ["folderId": "<fid>"]
         ),
         MethodSpec(
+            name: "debug.folders.setAutoAssign",
+            description: "Deprecated (FEAT-261108-19): writes a folder's legacy auto_assign column, kept only for compatibility with older builds. Auto-grouping no longer reads it - use debug.folders.setAutoGrouping (the one global switch).",
+            params: [
+                ParamSpec(name: "folderId", type: "string", required: true, default: nil, description: "Folder id"),
+                ParamSpec(name: "autoAssign", type: "bool", required: true, default: nil, description: "true = new chats may be filed here automatically"),
+            ],
+            returns: "{folderId, autoAssign}",
+            example: ["folderId": "<fid>", "autoAssign": true]
+        ),
+        MethodSpec(
             name: "debug.folders.setAutoGrouping",
             description: "Toggle the auto-grouping setting (title generation files new chats into matching existing folders). Test hook — the real toggle is in Settings → Appearance.",
             params: [
@@ -452,6 +876,13 @@ enum DebugMethodRegistry {
             ],
             returns: "{reset, keepUserData, backupPath?, relaunchRequired, note}",
             example: ["keepUserData": false]
+        ),
+        MethodSpec(
+            name: "soul.cache",
+            description: "[T-soul-diag] Read-only: the Soul metadata the chat UI is showing (SoulStore.cachedMetadata) against what SOUL.md on disk parses to, plus the last cache refresh and the recent [Soul] diagnostic lines from memory (a line marked ~ has not reached minis-*.log: logging is off, or capture has not started yet). Does not refresh the cache.",
+            params: [],
+            returns: "{cacheName, cacheIcon, cacheIsDefault, filePath, fileExists, fileBytes, diskName?, diskIcon, diskProblem?, agree, protectedDataAvailable, lastRefreshSource?, lastRefreshAt?, loggingEnabled, logCaptureActive, recentLines:[string]}",
+            example: [:]
         ),
         MethodSpec(
             name: "debug.logs.list",
@@ -495,6 +926,39 @@ enum DebugMethodRegistry {
             ],
             returns: "{enabled, path, exists, size, maxBytes, modified}",
             example: ["enabled": true]
+        ),
+        MethodSpec(
+            name: "debug.crashDiag.list",
+            description: "Crash diagnostics on the device: this run's and earlier runs' breadcrumbs, archived crash contexts (fault address / registers) and MetricKit JSON. Read one with debug.crashDiag.read.",
+            params: [],
+            returns: "{items: [{id, kind, title, size, modified}]}",
+            example: [:]
+        ),
+        MethodSpec(
+            name: "debug.crashDiag.read",
+            description: "One crash-diagnostics item as text, sanitised exactly like the Settings export (keys, tokens, Authorization, URL query parameters, e-mail addresses removed).",
+            params: [
+                ParamSpec(name: "id", type: "string", required: true, default: nil, description: "An id from debug.crashDiag.list."),
+                ParamSpec(name: "limit", type: "int", required: false, default: 524288, description: "Maximum bytes returned (<= 1 MB)."),
+            ],
+            returns: "{id, text, bytes, truncated}",
+            example: ["id": "current:current.bin"]
+        ),
+        MethodSpec(
+            name: "debug.crashDiag.guardSelfTest",
+            description: "DEBUG: crash the app on purpose with a write into an armed guard page (0.3 s after the reply), to check the [guard] hit record and the guard page fail-safe at the next launch.",
+            params: [
+                ParamSpec(name: "page", type: "int", required: false, default: 0, description: "Which armed guard page (0-based, registration order)."),
+            ],
+            returns: "{ok, page, note} or {ok:false, error, mode}",
+            example: ["page": 0]
+        ),
+        MethodSpec(
+            name: "debug.crashDiag.mainStackOverflow",
+            description: "DEBUG: crash the app on purpose by running the main thread off its stack (unbounded recursion), 0.3 s after the reply, to check that the crash handler runs on the main thread's altstack and the next launch files a signal crash.",
+            params: [],
+            returns: "{ok, kernelBooted, mainAltstackState (1 installed, 2 already present, 0 failed), note}",
+            example: [:]
         ),
         MethodSpec(
             name: "debug.toolExec.getStatus",
@@ -632,6 +1096,19 @@ enum DebugMethodRegistry {
             ],
             returns: "{ok, strategy?, via:'accessibilityActivate'|'coordinate', point?, view?}",
             example: ["identifier": "provider.model.row.gpt-5"]
+        ),
+        MethodSpec(
+            name: "debug.composer",
+            description: "Read or stage a session's unsent draft (composer text, staged attachments, edit in progress). The session needs a live view model.",
+            params: [
+                ParamSpec(name: "sessionId", type: "string", required: true, default: nil, description: "Session whose composer to use."),
+                ParamSpec(name: "action", type: "string", required: false, default: "state", description: "state | stage"),
+                ParamSpec(name: "text", type: "string", required: false, default: nil, description: "stage: composer text."),
+                ParamSpec(name: "image", type: "bool", required: false, default: false, description: "stage: add a generated PNG as a staged attachment."),
+                ParamSpec(name: "editLastUser", type: "bool", required: false, default: false, description: "stage: enter edit mode on the last user message."),
+            ],
+            returns: "{inputText, attachments:[{name, ready}], editingMessageIndex, isProcessing, messageCount, queued}",
+            example: ["sessionId": "<id>", "action": "stage", "text": "draft", "image": true]
         ),
         MethodSpec(
             name: "debug.inputText",
@@ -912,7 +1389,7 @@ enum DebugMethodRegistry {
             params: [
                 ParamSpec(name: "instanceId", type: "string", required: true, default: nil, description: "Target instance UUID."),
             ],
-            returns: "{instanceId, added, updated, disappeared, total, durationMs}",
+            returns: "{instanceId, source (vendor|built-in|models.dev|kept), vendorError (string|null), listed, added, removed, listIncomplete, updated, disappeared, total, durationMs}",
             example: ["instanceId": "pi_xyz"]
         ),
         MethodSpec(
@@ -1109,13 +1586,24 @@ enum DebugMethodRegistry {
                 ParamSpec(name: "sessionId", type: "string", required: false, default: nil, description: "Existing session to continue. Omit to create a new session."),
                 ParamSpec(name: "attachments", type: "[object]", required: false, default: nil, description: "Array of {name, data, mime?} where data is base64."),
                 ParamSpec(name: "thinkingLevel", type: "string", required: false, default: nil, description: "off | low | medium | high | xhigh."),
+                ParamSpec(name: "clockOffsetSeconds", type: "number", required: false, default: nil, description: "Debug builds: shift the clock the [Current time] stamp decision uses by this many seconds, for this and every later prompt until set again (0 = real clock)."),
                 ParamSpec(name: "modelEntryId", type: "string", required: false, default: nil, description: "Pin to a specific entry from chat.models.list. Mutually exclusive with modelGroupId."),
                 ParamSpec(name: "modelGroupId", type: "string", required: false, default: nil, description: "Pin to a specific group. Mutually exclusive with modelEntryId."),
                 ParamSpec(name: "wait", type: "bool", required: false, default: false, description: "Block until completion."),
                 ParamSpec(name: "waitTimeout", type: "int", required: false, default: 600, description: "Seconds when wait=true. Clamped to [1, 1800]."),
+                ParamSpec(name: "pastedTexts", type: "[string]", required: false, default: nil, description: "Stash each string as a long-paste placeholder before sending; its [Pasted#N] literal replaces a {{PASTE<i>}} token in prompt, or is appended."),
             ],
             returns: "{sessionId, isNewSession, modelName, status, prompt, responseText, userMessageId, tokenUsage?}",
             example: ["prompt": "Say hi", "wait": true]
+        ),
+        MethodSpec(
+            name: "chat.title.regenerate",
+            description: "Regenerate a session's title (manual long-press action equivalent). With auto-grouping ON and the session unfiled, may also file it into a matching existing folder.",
+            params: [
+                ParamSpec(name: "sessionId", type: "string", required: true, default: nil, description: "Target session ID."),
+            ],
+            returns: "{sessionId, title, folderId}",
+            example: ["sessionId": "6D0F…"]
         ),
         MethodSpec(
             name: "chat.session.status",
@@ -1186,6 +1674,21 @@ enum DebugMethodRegistry {
             example: ["sessionId": "6D0F…", "messageId": "ABCD-…"]
         ),
         MethodSpec(
+            name: "chat.perf.seedSession",
+            description: "PERF-261020-03: create a NEW session holding a synthetic tool-heavy agent history (thinking + toolUse + toolResult iterations) of about targetTokens estimated tokens, for send-latency measurements. Content is generated filler marked SYNTHETIC.",
+            params: [
+                ParamSpec(name: "targetTokens", type: "int", required: false, default: 100_000, description: "Approximate estimated tokens of history to generate."),
+                ParamSpec(name: "toolResultChars", type: "int", required: false, default: 6_000, description: "Characters per tool result."),
+                ParamSpec(name: "thinkingChars", type: "int", required: false, default: 1_200, description: "Characters of reasoning per assistant step (0 = none)."),
+                ParamSpec(name: "iterationsPerTurn", type: "int", required: false, default: 6, description: "Tool iterations per user text turn."),
+                ParamSpec(name: "modelId", type: "string", required: false, default: nil, description: "Session model id."),
+                ParamSpec(name: "modelEntryId", type: "string", required: false, default: nil, description: "Bind the session to this model entry (see chat.models.list)."),
+                ParamSpec(name: "title", type: "string", required: false, default: nil, description: "Session title."),
+            ],
+            returns: "{sessionId, messages, iterations, estimatedTokens, title}",
+            example: ["targetTokens": 200_000]
+        ),
+        MethodSpec(
             name: "chat.simulateLongMessage",
             description: "Inject a synthetic long markdown message into a session via the normal ChatStore.appendMessage path. Used to reproduce the TextKit1 main-thread hang in SelectableMarkdownView when CollectionViewMessageListV3 measures intrinsic size. WARNING: opening the resulting session in the UI may trigger a watchdog crash — use only for repro testing.",
             params: [
@@ -1197,6 +1700,26 @@ enum DebugMethodRegistry {
             ],
             returns: "{messageId, sortOrder, totalChars, blockCount, role}",
             example: ["sessionId": "6D0F…", "charCount": 200000, "blockChars": 800]
+        ),
+        MethodSpec(
+            name: "chat.debugRemoveMessages",
+            description: "TEST HOOK [T-msgidx-oob-repro]: remove N UI rows from the FRONT of the live view model's messages array (never the trailing assistant), simulating an external mid-loop mutation (iCloud rebuild / user delete). Mutates only the UI array — agentHistory and the DB are untouched. Time it into a stalled stream to reproduce the stale-msgIdx crash family.",
+            params: [
+                ParamSpec(name: "sessionId", type: "string", required: true, default: nil, description: "Target session ID (must be the live/open one)."),
+                ParamSpec(name: "count", type: "int", required: false, default: 2, description: "Rows to remove from the front. Clamped [1,10]."),
+            ],
+            returns: "{before, removed, after}",
+            example: ["sessionId": "6D0F…", "count": 2]
+        ),
+        MethodSpec(
+            name: "chat.deleteFromMessage",
+            description: "TEST HOOK [T-ios-delete-from-message]: delete the n-th user bubble and everything after it, exercising the same suffix-truncation rule as retry. Reports UI / agentHistory / trailing-entry state so a test can assert the surviving history never ends on a dangling tool_use.",
+            params: [
+                ParamSpec(name: "sessionId", type: "string", required: true, default: nil, description: "Target session ID (must be the live/open one)."),
+                ParamSpec(name: "index", type: "int", required: false, default: 0, description: "Which USER bubble to delete from, 0-based."),
+            ],
+            returns: "{userBubblesBefore, messagesBefore, messagesAfter, historyBefore, historyAfter, trailingHistoryRole, trailingHasToolUse}",
+            example: ["sessionId": "6D0F…", "index": 1]
         ),
         MethodSpec(
             name: "chat.compact.revert",

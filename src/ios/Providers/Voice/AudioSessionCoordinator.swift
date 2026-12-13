@@ -1,6 +1,5 @@
 import Foundation
 import AVFoundation
-import UIKit
 
 // MARK: - AudioSessionCoordinator
 //
@@ -124,6 +123,28 @@ final class AudioSessionCoordinator {
 
     private var sessionActive = false
 
+    /// [T-voice-mic-preempted] Error from the most recent `apply()`, or nil if it
+    /// succeeded. Lets a caller that just ran `beginAndWait` tell "the session
+    /// never activated" (another app owns the mic — FaceTime, a phone call, a
+    /// Bluetooth device) apart from "activated fine but the input node still
+    /// reported 0 channels", which have completely different user-facing causes.
+    ///
+    /// Written on `sessionQueue` inside apply()'s catch and read from the main
+    /// actor after `beginAndWait`'s barrier, so it needs the same lock as
+    /// `pendingApplies` rather than actor isolation. Cleared at the START of
+    /// every apply so a stale failure can never be attributed to a later attempt.
+    /// Annotated exactly like `pendingApplies`/`pendingLock` below: the lock,
+    /// not actor isolation, is what makes these safe across the main actor and
+    /// `sessionQueue`.
+    nonisolated private static let lastApplyLock = NSLock()
+    nonisolated(unsafe) private static var _lastApplyError: Error?
+
+    /// The most recent activation failure, or nil if the last apply succeeded.
+    /// Only meaningful immediately after `beginAndWait` returns.
+    nonisolated static var lastApplyError: Error? {
+        lastApplyLock.withLock { _lastApplyError }
+    }
+
     private var highest: Intent? { active.max(by: { $0.rawValue < $1.rawValue }) }
 
     private func profile(for intent: Intent) -> (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions) {
@@ -200,6 +221,9 @@ final class AudioSessionCoordinator {
         Self.pendingLock.withLock { Self.pendingApplies += 1 }
         let t0 = CFAbsoluteTimeGetCurrent()
         Self.sessionQueue.async {
+            // [T-voice-mic-preempted] Clear before attempting, so a success
+            // wipes any earlier failure and a reader can never see a stale one.
+            Self.lastApplyLock.withLock { Self._lastApplyError = nil }
             do {
                 if needsReconfig {
                     try session.setCategory(cat, mode: mode, options: opts)
@@ -212,6 +236,9 @@ final class AudioSessionCoordinator {
             } catch {
                 let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
                 log.error("[VoiceInputDebug][AudioSession] \(reason) apply FAILED after \(String(format: "%.0f", ms))ms: \(error.localizedDescription)")
+                // [T-voice-mic-preempted] Publish the reason so the capture path
+                // can report "mic busy" instead of a generic parse failure.
+                Self.lastApplyLock.withLock { Self._lastApplyError = error }
                 // Roll back the optimistic flag so the next begin() retries the
                 // activation instead of assuming the session is already live.
                 Task { @MainActor in self.sessionActive = false }
@@ -229,6 +256,34 @@ final class AudioSessionCoordinator {
     /// (interruption or secondary-audio-silence hint). Guards the resume so we
     /// never resume playback the USER paused.
     private var pausedByExternalAudio = false
+    /// Whether the latched pause came from an interruption (call, alarm) rather
+    /// than the secondary-audio hint. Only a hint-based pause can be re-checked
+    /// against the live hint; an interruption has no such property to poll.
+    private var externalPauseFromInterruption = false
+
+    /// What currently holds reply TTS from the outside, for logs:
+    /// "none", "hint" or "interruption".
+    var externalPauseKind: String {
+        guard pausedByExternalAudio else { return "none" }
+        return externalPauseFromInterruption ? "interruption" : "hint"
+    }
+
+    /// [T-tts-auto-read-silent] Lift a hint-based external-audio pause whose
+    /// cause is gone. The pause is latched by a single signal (route change,
+    /// hint BEGIN) and lifted only by a matching later one, which iOS does not
+    /// guarantee: a route change that read the hint as true while the app woke
+    /// in the background, with no route change after it, held every reply for
+    /// the rest of the process while the UI said "reading". Callers re-check at
+    /// the points where it matters (a new reading starts, held audio waits) and
+    /// this reads the live hint: if nothing should silence us any more, resume.
+    /// Returns whether the pause was lifted.
+    @discardableResult
+    func revalidateExternalPause(reason: String) -> Bool {
+        guard pausedByExternalAudio, !externalPauseFromInterruption else { return false }
+        guard !AVAudioSession.sharedInstance().secondaryAudioShouldBeSilencedHint else { return false }
+        resumeTTSAfterExternalAudio(reason: "\(reason)(hint clear)")
+        return true
+    }
 
     private func registerInterruptionObserver() {
         NotificationCenter.default.addObserver(
@@ -281,12 +336,19 @@ final class AudioSessionCoordinator {
     /// WE own the pause, or the matching `.end` won't resume. `pause()` now
     /// latches `isPaused` even with no live player and gates `pumpPlayback`, so
     /// the queue can't sneak a unit out under the recorder.
-    private func pauseTTSForExternalAudio(reason: String) {
+    private func pauseTTSForExternalAudio(reason: String, fromInterruption: Bool = false) {
         // Idempotent: repeated BEGIN signals (interruption + secondary-hint can
         // both fire) must not clear an already-recorded pause intent.
-        guard !pausedByExternalAudio else { return }
+        guard !pausedByExternalAudio else {
+            if fromInterruption { externalPauseFromInterruption = true }
+            return
+        }
         pausedByExternalAudio = true
+        externalPauseFromInterruption = fromInterruption
         VoiceOutputPlayer.shared.pause()
+        // [T-tts-external-pause-stuck] Show the pause in the UI. Without this the
+        // capsule kept spinning as "reading" while nothing could play.
+        VoiceOutputState.shared.reflectExternalPause(true)
         logger.info("[AudioSession] \(reason) → TTS paused (external audio)")
     }
 
@@ -294,8 +356,27 @@ final class AudioSessionCoordinator {
     private func resumeTTSAfterExternalAudio(reason: String) {
         guard pausedByExternalAudio else { return }
         pausedByExternalAudio = false
+        externalPauseFromInterruption = false
         VoiceOutputPlayer.shared.resume()
+        VoiceOutputState.shared.reflectExternalPause(false)
         logger.info("[AudioSession] \(reason) → TTS resumed")
+    }
+
+    /// [T-tts-external-pause-stuck] Forget an external-audio pause because the
+    /// user has explicitly asked for playback (read-aloud menu, resume button).
+    /// The matching `.end` / hint-clear signal is not guaranteed: the hint can
+    /// stay true for as long as another app keeps playing, which left the pause
+    /// latched for hours and silently swallowed every later read-aloud request.
+    /// Reply TTS runs under `.playback` + duckOthers, so playing over the other
+    /// app is the expected result of an explicit tap. Returns whether a latch
+    /// was cleared.
+    @discardableResult
+    func clearExternalPauseLatch(reason: String) -> Bool {
+        guard pausedByExternalAudio else { return false }
+        pausedByExternalAudio = false
+        externalPauseFromInterruption = false
+        logger.info("[AudioSession] \(reason) → external-audio pause overridden by user")
+        return true
     }
 
     @objc private func handleInterruption(_ note: Notification) {
@@ -308,7 +389,7 @@ final class AudioSessionCoordinator {
             // Previously we only flagged the session inactive; the TTS queue
             // kept "playing" into a dead session. Pause it so the queue
             // survives and can resume when the interruption ends.
-            pauseTTSForExternalAudio(reason: "interruption-began")
+            pauseTTSForExternalAudio(reason: "interruption-began", fromInterruption: true)
         case .ended:
             logger.info("[AudioSession] interruption ended → re-asserting")
             apply(reason: "interruption-ended")

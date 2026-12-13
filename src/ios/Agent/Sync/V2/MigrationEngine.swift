@@ -57,8 +57,7 @@ struct MigrationState: Codable {
 final class MigrationEngine {
     static let shared = MigrationEngine()
     private init() {
-        let dir = FileManager.default
-            .urls(for: .libraryDirectory, in: .userDomainMask)[0]
+        let dir = AppDirectories.library
             .appendingPathComponent("MinisChat/cloud-sync-v2", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.stateURL = dir.appendingPathComponent("migration-state.json")
@@ -73,6 +72,15 @@ final class MigrationEngine {
     /// [T-icloud-migration-suspended-ui] Set when a phase defers, cleared the
     /// moment one completes. Drives `ProgressSummary.isSuspended`.
     fileprivate static let suspendedKey = "cloudSync.v2.migrationSuspended"
+    /// [T-icloud-migration-keeps-going] When / why the migration last
+    /// suspended. Additive keys: older builds never read them, and a suspension
+    /// they wrote (no time recorded) is resumed at once.
+    fileprivate static let suspendedAtKey = "cloudSync.v2.migrationSuspendedAt"
+    fileprivate static let suspendedReasonKey = "cloudSync.v2.migrationSuspendedReason"
+
+    /// [T-icloud-migration-keeps-going] What the Phase 3 drain is doing right
+    /// now; nil whenever it is not running. In memory only.
+    private(set) var drainActivity: MigrationDrain.Activity?
 
     /// Re-entrancy guard. The migration can be kicked from two places that
     /// may overlap: the launch path (SyncV2Bootstrap.startIfEnabled) and the
@@ -126,6 +134,14 @@ final class MigrationEngine {
         /// screen said so, and the one action that would have resumed it
         /// (relaunching the app) was the one the user had no reason to take.
         let isSuspended: Bool
+        /// [T-icloud-migration-keeps-going] Why it suspended (phase + what was
+        /// left), when it did.
+        var suspendedReason: String? = nil
+        /// The engine is driving the state machine right now.
+        var isDriving: Bool = false
+        /// Live Phase 3 state: pushing, or waiting on throttling / the user's
+        /// pause / the network. nil outside the drain.
+        var activity: MigrationDrain.Activity? = nil
     }
 
     /// Cancel an in-progress migration. Drops the priority=1 backlog from
@@ -259,6 +275,8 @@ final class MigrationEngine {
         UserDefaults.standard.removeObject(forKey: "cloudSync.v2.estimatedExtraSessionFiles")
         UserDefaults.standard.removeObject(forKey: "cloudSync.v2.migrationCanceledRemaining")
         UserDefaults.standard.removeObject(forKey: Self.suspendedKey)
+        UserDefaults.standard.removeObject(forKey: Self.suspendedAtKey)
+        UserDefaults.standard.removeObject(forKey: Self.suspendedReasonKey)
         SyncV2Bootstrap.setMigrationRequested(false)
 
         logger.warning("[SyncMigration] migration progress RESET by user — droppedBacklog=\(clearedBacklog) clearedPushedLedger=\(clearedPushed); server-side data untouched")
@@ -396,7 +414,10 @@ final class MigrationEngine {
             v1Deleted: v1Deleted, v1DeletePending: v1Pending,
             v1ZoneTotalAtStart: v1Total, v1ZoneRemaining: v1Remaining,
             lastError: state?.lastError,
-            isSuspended: UserDefaults.standard.bool(forKey: Self.suspendedKey)
+            isSuspended: UserDefaults.standard.bool(forKey: Self.suspendedKey) && !isRunning,
+            suspendedReason: UserDefaults.standard.string(forKey: Self.suspendedReasonKey),
+            isDriving: isRunning,
+            activity: drainActivity
         )
     }
 
@@ -521,6 +542,13 @@ final class MigrationEngine {
         if state.startedAt == nil { state.startedAt = Date() }
         UserDefaults.standard.set(MigrationStatus.inProgress.rawValue, forKey: statusKey)
         saveState(state)
+        // [T-icloud-migration-keeps-going] Something is driving the migration
+        // again, so it is not suspended - including a suspension an older
+        // build left behind (the reporter's state after upgrading).
+        if UserDefaults.standard.bool(forKey: Self.suspendedKey) {
+            logger.info("[SyncMigration] resuming a suspended migration at phase=\(state.phase.rawValue) (was: \(UserDefaults.standard.string(forKey: Self.suspendedReasonKey) ?? "suspended by an older build"))")
+        }
+        Self.clearSuspended()
         logger.info("[SyncMigration] phase=detect: status=\(state.status.rawValue) startedAt=\(state.startedAt?.description ?? "?") deviceId=\(DeviceIdentity.deviceId.prefix(8))")
 
         // Drive the state machine forward.
@@ -531,7 +559,7 @@ final class MigrationEngine {
                 saveState(state)
                 // A phase completed — the migration is demonstrably moving
                 // again, so drop any stale suspended marker.
-                UserDefaults.standard.set(false, forKey: Self.suspendedKey)
+                Self.clearSuspended()
             } catch let mErr as MigrationError {
                 if case .deferredUntilNextLaunch(let n) = mErr {
                     // Not a failure — phase made progress but didn't
@@ -545,10 +573,15 @@ final class MigrationEngine {
                     // "suspended — reopen the app to continue" instead of
                     // showing an active-looking status over a frozen counter.
                     UserDefaults.standard.set(true, forKey: Self.suspendedKey)
-                    logger.info("[SyncMigration] phase=\(state.phase.rawValue) deferred: \(n) records remain — suspending until next launch")
+                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.suspendedAtKey)
+                    UserDefaults.standard.set("phase=\(state.phase.rawValue) remaining=\(n)", forKey: Self.suspendedReasonKey)
+                    logger.info("[SyncMigration] phase=\(state.phase.rawValue) deferred: \(n) records remain — suspended; resumes on the next foreground (after \(Int(MigrationDrain.autoResumeMinInterval))s), on opening the iCloud Sync page, on Continue, or on the next launch")
                     return
                 }
                 state.phaseFailureCount += 1
+                // [#475] A failure no retry can fix stops now with its cause
+                // shown, instead of burning the backoff attempts on it.
+                if mErr.isTerminal { state.phaseFailureCount = max(state.phaseFailureCount, maxConsecutiveFailures) }
                 state.lastError = mErr.errorDescription ?? mErr.localizedDescription
                 state.lastUpdatedAt = Date()
                 logger.error("[SyncMigration] phase=\(state.phase.rawValue) ERROR: \(state.lastError ?? "?") attempt=\(state.phaseFailureCount)/\(self.maxConsecutiveFailures)")
@@ -581,6 +614,39 @@ final class MigrationEngine {
         UserDefaults.standard.set(MigrationStatus.completed.rawValue, forKey: statusKey)
         let elapsed = Date().timeIntervalSince(state.startedAt ?? Date()) * 1000
         logger.info("[SyncMigration] migration=success totalElapsedMs=\(Int(elapsed)) finishedAt=\(Date().description)")
+    }
+
+    fileprivate static func clearSuspended() {
+        UserDefaults.standard.set(false, forKey: suspendedKey)
+        UserDefaults.standard.removeObject(forKey: suspendedAtKey)
+        UserDefaults.standard.removeObject(forKey: suspendedReasonKey)
+    }
+
+    /// [T-icloud-migration-keeps-going] Pick a suspended migration back up
+    /// without a relaunch.
+    ///
+    /// Called on every foreground and when the iCloud Sync page opens
+    /// (`force: false`), and by its Continue button (`force: true`). An
+    /// automatic resume waits `MigrationDrain.autoResumeMinInterval` after the
+    /// suspension so a still-active cause (a throttled CloudKit query) is not
+    /// re-hit on every app switch; a suspension written by an older build has
+    /// no time and resumes at once. No-op unless the migration was requested,
+    /// is still pending / in progress, is suspended, and nothing is driving it.
+    func resumeIfSuspended(trigger: String, force: Bool = false) async {
+        guard SyncV2Bootstrap.isMigrationRequested, !isRunning else { return }
+        let status = currentStatus()
+        guard status == .inProgress || status == .pending else { return }
+        let suspended = UserDefaults.standard.bool(forKey: Self.suspendedKey)
+        let atRaw = UserDefaults.standard.double(forKey: Self.suspendedAtKey)
+        let at: Date? = atRaw > 0 ? Date(timeIntervalSince1970: atRaw) : nil
+        guard force ? suspended : MigrationDrain.mayAutoResume(suspended: suspended, suspendedAt: at, now: Date()) else {
+            if suspended {
+                logger.info("[SyncMigration] resume (\(trigger)) skipped — suspended \(Int(Date().timeIntervalSince(at ?? Date())))s ago, auto-resume waits \(Int(MigrationDrain.autoResumeMinInterval))s")
+            }
+            return
+        }
+        logger.info("[SyncMigration] resume requested (\(trigger)\(force ? ", manual" : ""))")
+        await runIfNeeded()
     }
 
     /// Reset state — used in dev to re-run migration. Not exposed in UI.
@@ -667,29 +733,66 @@ final class MigrationEngine {
         // Trigger the send (transport-agnostic; broadcasts to whatever
         // is registered — ICloudSharedZoneTransport in this case).
         await SyncCore.shared.sendNow(trigger: .migration)
-        // Wait until dirty drains. We poll in the simplest possible way
-        // (every 2s up to 30 minutes); real production would expose a
-        // semaphore from SyncCore.
-        let deadline = Date().addingTimeInterval(30 * 60)
-        while Date() < deadline {
-            let summary = await SyncCore.shared.dirtySummary()
-            if summary.total == 0 { break }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-        }
+        // [T-icloud-migration-keeps-going] Wait for the queue to drain, window
+        // after window, for as long as each window makes progress - see
+        // MigrationDrain. It used to give up after ONE 30-minute window and
+        // suspend until the next cold launch however much that window pushed.
+        let outcome = await MigrationDrain.run(drainProbe())
+        drainActivity = nil
         let final = await SyncCore.shared.dirtySummary()
-        logger.info("[SyncMigration] phase=v2InitialPush end: dirtyRemaining=\(final.total) byType=\(final.byType)")
-        if final.total > 0 {
-            // Push didn't drain within the 30-min window. With 200k+
-            // legacy rows + iCloud throttling this is normal — pushes
-            // are still succeeding in the background. Throw a special
-            // sentinel that runIfNeeded recognizes as 'pause migration
-            // until next launch' instead of counting it toward the
-            // failure cap (which would permanently mark the migration
-            // .failed after 5 windows).
-            s.progress["v2InitialPush.dirtyRemaining"] = final.total
-            throw MigrationError.deferredUntilNextLaunch(remaining: final.total)
+        logger.info("[SyncMigration] phase=v2InitialPush end: outcome=\(outcome) dirtyRemaining=\(final.total) byType=\(final.byType)")
+        switch outcome {
+        case .drained(let windows):
+            s.progress["v2InitialPush.windows"] = windows
+        case .stalled(let remaining, let windows):
+            // A whole window of active time with nothing pushed. Still not a
+            // failure (CloudKit throttling with no retry-after, a stalled send
+            // chain): suspend without burning an attempt, as before - but it
+            // now resumes on the next foreground / sheet open / Continue, not
+            // only on a cold launch.
+            s.progress["v2InitialPush.windows"] = windows
+            s.progress["v2InitialPush.dirtyRemaining"] = remaining
+            throw MigrationError.deferredUntilNextLaunch(remaining: remaining)
         }
         s.phase = .v1ZoneDelete
+    }
+
+    /// [T-icloud-migration-keeps-going] The live wiring of `MigrationDrain`.
+    private func drainProbe() -> MigrationDrain.Probe {
+        MigrationDrain.Probe(
+            dirtyTotal: { await SyncCore.shared.dirtySummary().total },
+            pushedCount: { await ChatStore.shared.countPushedRecords() },
+            historicalBacklogPending: {
+                // Phase B (runHistoricalBacklogScan) still has older sessions to
+                // stage: its cursor is > 0 until it has walked all history.
+                UserDefaults.standard.double(forKey: "cloudSync.v2.backlogScanCursorAt") > 0
+                    && !UserDefaults.standard.bool(forKey: "cloudSync.v2.backlogScanCanceled")
+            },
+            externalBlock: {
+                let core = SyncCore.shared
+                if let until = core.pausedUntil { return .userPaused(until: until) }
+                if let gate = core.nextEarliestSendAt, gate > Date() { return .throttled(until: gate) }
+                if !core.isNetworkSatisfied { return .offline }
+                return nil
+            },
+            now: { Date() },
+            sleep: { seconds in try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) },
+            isCancelled: { Task.isCancelled },
+            nudgeSend: { await SyncCore.shared.sendNow(trigger: .migration) },
+            onActivity: { [weak self] activity in
+                guard let self, self.drainActivity != activity else { return }
+                self.drainActivity = activity
+                logger.info("[SyncMigration] phase=v2InitialPush drain: \(activity)")
+            },
+            onWindowEnd: { r in
+                let perHour = r.activeSeconds > 0 ? Int(Double(r.pushedDelta) / r.activeSeconds * 3600) : 0
+                if r.progressed {
+                    logger.info("[SyncMigration] phase=v2InitialPush window=\(r.window) end: pushed=\(r.pushedDelta) (~\(perHour)/h over \(Int(r.activeSeconds))s active) dirty \(r.dirtyStart)→\(r.dirtyEnd) — progress, starting window \(r.window + 1)")
+                } else {
+                    logger.warning("[SyncMigration] phase=v2InitialPush window=\(r.window) end: NO progress in \(Int(r.activeSeconds))s active (dirty \(r.dirtyStart)→\(r.dirtyEnd)) — suspending")
+                }
+            }
+        )
     }
 
     private func phaseV1ZoneDelete(_ s: inout MigrationState) async throws {
@@ -740,47 +843,38 @@ final class MigrationEngine {
             return
         }
 
-        // countCloudSessionsV2 now returns nil when the COUNT QUERY ITSELF
-        // failed (transient CloudKit error), as distinct from a confirmed
-        // low count. [T-ios-icloud-v1v2-migration-fails] Previously it
-        // returned 0 on error, which tripped the safeguard below and burned
-        // a failure attempt even when the v2 push had actually succeeded —
-        // a plausible "retry keeps failing" loop, since the retry re-pushes
-        // (already drained, fast) then re-hits the same flaky count and
-        // fails again. We now treat an UNKNOWN count as retryable-but-safe:
-        // throw a transient error (so we don't delete the v1 zone on
-        // incomplete info) without claiming the migration is broken.
-        let cloudCount: Int?
+        // [#475] The count's outcome decides, via CloudSessionCount.decide. Only
+        // a FULL count of at least half the local sessions deletes the v1 zone;
+        // a failed or partial count never does. [T-ios-icloud-v1v2-migration-fails]
+        // An unknown count is not a low one (the safeguard must not fail on a
+        // flaky query), and [T-icloud-v1delete-count-deadlock] a transient
+        // failure suspends without burning an attempt (five 2^n*2s retries fit
+        // inside one CloudKit throttle window — OpenMinis#154). What #475 adds:
+        // a failure that no retry can fix stops the migration with its cause
+        // instead of deferring forever.
+        let outcome: CloudSessionCount.Outcome
         if #available(iOS 17.0, *) {
-            cloudCount = await Self.countCloudSessionsV2()
+            outcome = await Self.countCloudSessionsV2()
         } else {
-            cloudCount = 0
+            outcome = .counted(0)
         }
-        guard let actualCloud = cloudCount else {
-            // [T-icloud-v1delete-count-deadlock] Deferral, NOT a failure.
-            //
-            // This throw used to be `v1FetchFailed`, which counts toward
-            // maxConsecutiveFailures. The retry backoff is 2^n*2s, so all five
-            // attempts burn in ~2 minutes — far inside a CloudKit throttle
-            // window, which runs minutes to hours. The migration therefore
-            // flipped to .failed while the only thing wrong was a transient
-            // throttle, and the user's "Retry" restarted the identical
-            // two-minute burn (OpenMinis#154: five days of exactly this).
-            //
-            // `deferredUntilNextLaunch` suspends the state machine without
-            // burning an attempt, so the next launch retries after the window
-            // has realistically passed instead of hammering through it.
-            logger.warning("[SyncMigration] phase=v1ZoneDelete: cloud session count unavailable (CK query failed — likely throttled) — suspending until next launch (localSessions=\(localSessions))")
+        switch CloudSessionCount.decide(localSessions: localSessions, outcome: outcome) {
+        case .suspend(let code, let reason):
+            logger.warning("[SyncMigration] phase=v1ZoneDelete: cloud session count unavailable — CKError \(CloudSessionCount.codeName(code)) (temporary): \(reason) — suspending, v1 zone kept (localSessions=\(localSessions))")
             throw MigrationError.deferredUntilNextLaunch(remaining: localSessions)
+        case .stop(let code, let reason):
+            logger.error("[SyncMigration] phase=v1ZoneDelete: cloud session count failed — CKError \(CloudSessionCount.codeName(code)) (not retryable): \(reason) — stopping, v1 zone kept (localSessions=\(localSessions))")
+            throw MigrationError.cloudCountFailed(code: CloudSessionCount.codeName(code), reason: reason)
+        case .safeguardTripped(let cloud, let minimum):
+            // Allow 50% slack — multi-device fan-in not yet complete is OK,
+            // but >50% missing is a strong "something went wrong" signal.
+            logger.error("[SyncMigration] phase=v1ZoneDelete safeguard tripped: localSessions=\(localSessions) cloudSessions=\(cloud) min=\(minimum); aborting delete to preserve v1 cloud copy")
+            throw MigrationError.v1FetchFailed(reason: "v2 cloud count (\(cloud)) far below local (\(localSessions)) — aborting v1 zone delete")
+        case .delete:
+            if case .counted(let cloud) = outcome {
+                logger.info("[SyncMigration] phase=v1ZoneDelete safeguard OK: localSessions=\(localSessions) cloudSessions=\(cloud)")
+            }
         }
-        // Allow 50% slack — multi-device fan-in not yet complete is OK,
-        // but >50% missing is a strong "something went wrong" signal.
-        let minimumCloud = max(0, localSessions / 2)
-        if actualCloud < minimumCloud {
-            logger.error("[SyncMigration] phase=v1ZoneDelete safeguard tripped: localSessions=\(localSessions) cloudSessions=\(actualCloud) min=\(minimumCloud); aborting delete to preserve v1 cloud copy")
-            throw MigrationError.v1FetchFailed(reason: "v2 cloud count (\(actualCloud)) far below local (\(localSessions)) — aborting v1 zone delete")
-        }
-        logger.info("[SyncMigration] phase=v1ZoneDelete safeguard OK: localSessions=\(localSessions) cloudSessions=\(actualCloud)")
 
         try await V1FetcherShim.deleteOwnZone(zoneName: myZoneName)
         logger.info("[SyncMigration] phase=v1ZoneDelete end: deleted")
@@ -791,30 +885,46 @@ final class MigrationEngine {
     /// safeguard to verify v2 push actually populated cloud before we
     /// drop the v1 zone fallback.
     ///
-    /// Returns nil when the count query ITSELF failed (transient CloudKit
-    /// error) — distinct from a confirmed 0/low count. The caller treats nil
-    /// as "unknown, defer and retry" rather than "cloud is empty, fail",
-    /// so a flaky CK query no longer false-trips the safeguard into a
-    /// permanent failure. [T-ios-icloud-v1v2-migration-fails]
+    /// A failed query is an unknown count, never a low one; whether it defers
+    /// or stops is CloudSessionCount's call. [T-ios-icloud-v1v2-migration-fails]
+    ///
+    /// [#475] The predicate names `updatedAt`, a custom field every SessionV2
+    /// carries (SyncedTypes) and that fetchRecentV2 already queries in
+    /// production. TRUEPREDICATE compiles against `recordName`, which is not
+    /// indexed there (see countOwnZone), so the old query could never succeed.
+    /// Every page is read; the old one stopped at the first.
     @available(iOS 17.0, *)
-    private static func countCloudSessionsV2() async -> Int? {
+    private static func countCloudSessionsV2() async -> CloudSessionCount.Outcome {
         let container = CKContainer(identifier: ICloudSharedZoneTransport.containerIdentifier)
+        let db = container.privateCloudDatabase
         let zoneID = CKRecordZone.ID(zoneName: ICloudSharedZoneTransport.sharedZoneName)
-        let query = CKQuery(recordType: "SessionV2", predicate: NSPredicate(value: true))
-        do {
-            let (matches, _) = try await container.privateCloudDatabase.records(
-                matching: query, inZoneWith: zoneID, desiredKeys: ["sessionId"], resultsLimit: 10_000
-            )
-            return matches.count
-        } catch let error as CKError where error.code == .zoneNotFound || error.code == .unknownItem {
-            // Zone/type genuinely absent → a real zero, not a transient
-            // failure. Return 0 so the safeguard can evaluate it.
-            logger.warning("[SyncMigration] countCloudSessionsV2: zone/type not found (treating as 0): \(error.localizedDescription)")
-            return 0
-        } catch {
-            logger.warning("[SyncMigration] countCloudSessionsV2 query failed (unknown count): \(error.localizedDescription)")
-            return nil
-        }
+        let epoch = Date(timeIntervalSince1970: 0)
+        let query = CKQuery(recordType: "SessionV2",
+                            predicate: NSPredicate(format: "updatedAt > %@", epoch as NSDate))
+        var cursor: CKQueryOperation.Cursor? = nil
+        let outcome = await CloudSessionCount.count(
+            fetchPage: { _ in
+                let resp: (matchResults: [(CKRecord.ID, Swift.Result<CKRecord, Error>)],
+                           queryCursor: CKQueryOperation.Cursor?)
+                if let cur = cursor {
+                    resp = try await db.records(continuingMatchFrom: cur, desiredKeys: [],
+                                                resultsLimit: CKQueryOperation.maximumResults)
+                } else {
+                    resp = try await db.records(matching: query, inZoneWith: zoneID, desiredKeys: [],
+                                                resultsLimit: CKQueryOperation.maximumResults)
+                }
+                cursor = resp.queryCursor
+                return CloudSessionCount.Page(count: resp.matchResults.count, hasMore: resp.queryCursor != nil)
+            },
+            describe: { error in
+                guard let ck = error as? CKError else {
+                    return (CloudSessionCount.nonCloudKitCode, error.localizedDescription)
+                }
+                return (ck.code.rawValue, ck.localizedDescription)
+            }
+        )
+        logger.info("[SyncMigration] countCloudSessionsV2: \(outcome)")
+        return outcome
     }
 
     private func phaseLock(_ s: inout MigrationState) async throws {
@@ -829,17 +939,332 @@ final class MigrationEngine {
     }
 }
 
+// BEGIN MigrationDrainLoop
+/// [T-icloud-migration-keeps-going] How Phase 3 (v2InitialPush) waits for the
+/// dirty queue to drain.
+///
+/// It used to wait ONE 30-minute window and then throw
+/// `deferredUntilNextLaunch` whenever anything was left - even when that window
+/// had pushed thousands of records. For a 60k-record history under CloudKit
+/// throttling every window ends that way, so the migration suspended every 30
+/// minutes and only a cold relaunch moved the state machine on (OpenMinis
+/// feedback 2026-09-30: "483 / 59,570, Paused - reopen Minis to continue"). The
+/// pushing itself never stopped - SyncCore chains its own sends - but nothing
+/// advanced the phase once the queue drained, and the UI said "paused" while it
+/// pushed.
+///
+/// The window survives as a STALL detector, not a deadline:
+///   - a window that made progress (records pushed, or the queue shrank) is
+///     followed by the next one, and the send chain is nudged (SyncCore still
+///     honours its throttle gate and the user's pause);
+///   - only a whole window of ACTIVE time without progress suspends (the
+///     original protection: no endless polling, nothing counted as a failure);
+///   - time the process spent suspended (a poll gap far longer than the poll
+///     interval: backgrounded, locked) does not count, and neither does time
+///     spent waiting on a known external block (iCloud rate limit, the user's
+///     pause, no network) - those are waits, not stalls;
+///   - "drained" means the queue is empty AND the historical backlog scan has
+///     staged everything, so a momentarily empty queue between two scan passes
+///     cannot advance the migration to deleting the v1 zone early.
+enum MigrationDrain {
+    /// Active time without progress before the phase suspends.
+    static let windowSeconds: TimeInterval = 30 * 60
+    /// Poll interval while pushing.
+    static let pollSeconds: TimeInterval = 2
+    /// Longest sleep while waiting on an external block.
+    static let maxBlockedPollSeconds: TimeInterval = 60
+    /// A gap between polls longer than this means the process was not running
+    /// (suspended in the background); it is not counted as active time.
+    static let suspensionGapSeconds: TimeInterval = 20
+
+    /// Something outside the migration that is expected to stop progress.
+    enum ExternalBlock: Equatable {
+        case throttled(until: Date)
+        case userPaused(until: Date)
+        case offline
+    }
+
+    /// What the drain is doing right now (for the UI and logs).
+    enum Activity: Equatable {
+        case pushing(window: Int)
+        case blocked(ExternalBlock, window: Int)
+    }
+
+    /// End-of-window record, logged by the caller.
+    struct WindowReport: Equatable {
+        let window: Int
+        let activeSeconds: TimeInterval
+        let pushedDelta: Int
+        let dirtyStart: Int
+        let dirtyEnd: Int
+        let progressed: Bool
+    }
+
+    enum Outcome: Equatable {
+        case drained(windows: Int)
+        /// A whole window of active time passed with no progress.
+        case stalled(remaining: Int, windows: Int)
+    }
+
+    /// Everything the loop reads or does, injected so it can be driven by a
+    /// virtual clock in tests.
+    struct Probe {
+        var dirtyTotal: () async -> Int
+        var pushedCount: () async -> Int
+        var historicalBacklogPending: () -> Bool
+        var externalBlock: () -> ExternalBlock?
+        var now: () -> Date
+        var sleep: (TimeInterval) async -> Void
+        var isCancelled: () -> Bool
+        /// Nudge the send chain at the start of every window after the first.
+        var nudgeSend: () async -> Void
+        var onActivity: (Activity) -> Void
+        var onWindowEnd: (WindowReport) -> Void
+    }
+
+    static func progressed(pushedStart: Int, pushedNow: Int, dirtyStart: Int, dirtyNow: Int) -> Bool {
+        pushedNow > pushedStart || dirtyNow < dirtyStart
+    }
+
+    static func run(_ p: Probe) async -> Outcome {
+        var window = 1
+        var pushedStart = await p.pushedCount()
+        var dirtyStart = await p.dirtyTotal()
+        var active: TimeInterval = 0
+        var lastPoll = p.now()
+        while true {
+            let dirty = await p.dirtyTotal()
+            if dirty == 0 && !p.historicalBacklogPending() { return .drained(windows: window) }
+            if p.isCancelled() { return .stalled(remaining: dirty, windows: window) }
+            let block = p.externalBlock()
+            if let block {
+                p.onActivity(.blocked(block, window: window))
+                var wait = maxBlockedPollSeconds
+                switch block {
+                case .throttled(let until), .userPaused(let until):
+                    wait = min(maxBlockedPollSeconds, max(pollSeconds, until.timeIntervalSince(p.now())))
+                case .offline:
+                    break
+                }
+                await p.sleep(wait)
+                lastPoll = p.now()   // blocked time is a wait, not a stall
+                continue
+            }
+            p.onActivity(.pushing(window: window))
+            await p.sleep(pollSeconds)
+            let now = p.now()
+            let gap = now.timeIntervalSince(lastPoll)
+            lastPoll = now
+            if gap <= suspensionGapSeconds { active += gap }
+            guard active >= windowSeconds else { continue }
+            let pushedNow = await p.pushedCount()
+            let dirtyNow = await p.dirtyTotal()
+            let moved = progressed(pushedStart: pushedStart, pushedNow: pushedNow,
+                                   dirtyStart: dirtyStart, dirtyNow: dirtyNow)
+            p.onWindowEnd(WindowReport(window: window, activeSeconds: active, pushedDelta: pushedNow - pushedStart,
+                                       dirtyStart: dirtyStart, dirtyEnd: dirtyNow, progressed: moved))
+            guard moved else { return .stalled(remaining: dirtyNow, windows: window) }
+            window += 1
+            pushedStart = pushedNow
+            dirtyStart = dirtyNow
+            active = 0
+            await p.nudgeSend()
+        }
+    }
+
+    /// Whether a suspended migration may be resumed automatically now. A
+    /// manual "Continue" ignores this. The minimum interval keeps foreground
+    /// switches from re-running a deferral whose cause (a throttled CloudKit
+    /// query in v1ZoneDelete, OpenMinis#154) is still in force; a suspension
+    /// with no recorded time - written by an older build - resumes at once.
+    static let autoResumeMinInterval: TimeInterval = 5 * 60
+    static func mayAutoResume(suspended: Bool, suspendedAt: Date?, now: Date) -> Bool {
+        guard suspended else { return false }
+        guard let at = suspendedAt else { return true }
+        return now.timeIntervalSince(at) >= autoResumeMinInterval
+    }
+}
+// END MigrationDrainLoop
+
+// BEGIN CloudSessionCountLogic
+/// [#475] How the C4 safeguard counts SessionV2 records before v1ZoneDelete,
+/// and what each result lets the phase do. CloudKit-free so it can be tested
+/// on its own; `countCloudSessionsV2` supplies the pages and error codes.
+///
+/// The count used to be one TRUEPREDICATE query. CloudKit compiles that against
+/// `recordName`, which production does not index, so it failed every time with
+/// "Field 'recordName' is not marked queryable"; every failure was logged as
+/// "likely throttled" and deferred, and Continue re-hit it in 0.1 s. It also
+/// read only the first page, so a large history could under-count.
+enum CloudSessionCount {
+    enum Outcome: Equatable {
+        case counted(Int)
+        /// Heals on its own (rate limit, network, busy zone): defer.
+        case transient(code: Int, reason: String)
+        /// Retrying cannot help (bad query, container, permission): stop.
+        case permanent(code: Int, reason: String)
+        /// Hit the page cap: at least `atLeast` records, not a full count.
+        case incomplete(atLeast: Int, pages: Int)
+    }
+
+    enum ErrorKind: Equatable { case absent, transient, permanent }
+
+    /// What v1ZoneDelete may do with an outcome.
+    enum Decision: Equatable {
+        case delete
+        case suspend(code: Int, reason: String)
+        case stop(code: Int, reason: String)
+        case safeguardTripped(cloud: Int, minimum: Int)
+    }
+
+    struct Page: Equatable {
+        let count: Int
+        let hasMore: Bool
+    }
+
+    /// Server pages hold a few hundred records, so 500 pages is far beyond any
+    /// real history; it only guards against a cursor that never ends.
+    static let maxPages = 500
+    /// Not a CKError: cancellation, URL errors and the like.
+    static let nonCloudKitCode = -1
+
+    /// CKError.Code raw values. `unknownItem` / `zoneNotFound` mean the type or
+    /// zone does not exist, which is a real zero. Anything not known to heal is
+    /// permanent, so an unexpected error cannot loop forever as a deferral.
+    static func classify(code: Int) -> ErrorKind {
+        switch code {
+        case 11, 26:                           // unknownItem, zoneNotFound
+            return .absent
+        case 1, 3, 4, 6, 7, 20, 23, 34, 36, nonCloudKitCode:
+            // internalError, networkUnavailable, networkFailure,
+            // serviceUnavailable, requestRateLimited, operationCancelled,
+            // zoneBusy, serverResponseLost, accountTemporarilyUnavailable
+            return .transient
+        default:
+            return .permanent
+        }
+    }
+
+    static func codeName(_ code: Int) -> String {
+        switch code {
+        case nonCloudKitCode: return "nonCloudKit"
+        case 1: return "internalError"
+        case 3: return "networkUnavailable"
+        case 4: return "networkFailure"
+        case 5: return "badContainer"
+        case 6: return "serviceUnavailable"
+        case 7: return "requestRateLimited"
+        case 8: return "missingEntitlement"
+        case 9: return "notAuthenticated"
+        case 10: return "permissionFailure"
+        case 11: return "unknownItem"
+        case 12: return "invalidArguments"
+        case 15: return "serverRejectedRequest"
+        case 18: return "incompatibleVersion"
+        case 20: return "operationCancelled"
+        case 23: return "zoneBusy"
+        case 24: return "badDatabase"
+        case 26: return "zoneNotFound"
+        case 27: return "limitExceeded"
+        case 34: return "serverResponseLost"
+        case 36: return "accountTemporarilyUnavailable"
+        default: return "code\(code)"
+        }
+    }
+
+    /// Error text kept for logs and the sheet: one line, bounded.
+    static func shortReason(_ text: String) -> String {
+        let line = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        return line.count > 160 ? String(line.prefix(160)) + "…" : line
+    }
+
+    /// Walk every page. `fetchPage(i)` returns page i (0 = the query itself,
+    /// later ones continue from the previous cursor).
+    static func count(maxPages: Int = maxPages,
+                      fetchPage: (Int) async throws -> Page,
+                      describe: (Error) -> (code: Int, reason: String)) async -> Outcome {
+        var total = 0
+        for index in 0..<maxPages {
+            let page: Page
+            do {
+                page = try await fetchPage(index)
+            } catch {
+                let (code, reason) = describe(error)
+                switch classify(code: code) {
+                case .absent: return .counted(0)
+                case .transient: return .transient(code: code, reason: shortReason(reason))
+                case .permanent: return .permanent(code: code, reason: shortReason(reason))
+                }
+            }
+            total += page.count
+            if !page.hasMore { return .counted(total) }
+        }
+        return .incomplete(atLeast: total, pages: maxPages)
+    }
+
+    /// The C4 safeguard, unchanged: delete only on a full count of at least
+    /// half the local sessions. Every other outcome keeps the v1 zone.
+    static func decide(localSessions: Int, outcome: Outcome) -> Decision {
+        switch outcome {
+        case .counted(let cloud):
+            let minimum = max(0, localSessions / 2)
+            return cloud < minimum ? .safeguardTripped(cloud: cloud, minimum: minimum) : .delete
+        case .transient(let code, let reason):
+            return .suspend(code: code, reason: reason)
+        case .permanent(let code, let reason):
+            return .stop(code: code, reason: reason)
+        case .incomplete(let atLeast, let pages):
+            return .stop(code: nonCloudKitCode,
+                         reason: "count stopped after \(pages) pages (\(atLeast)+ records), not a full count")
+        }
+    }
+
+    /// Why a suspension happened, for the sheet. The suspended reason is
+    /// "phase=<phase> remaining=<n>"; only Phase 3 suspends after a 30-minute
+    /// window, a v1ZoneDelete suspension is the count (or the local store)
+    /// being unavailable right now.
+    enum SuspendKind: Equatable { case noProgress, cloudCountUnconfirmed }
+    static func suspendKind(reason: String?) -> SuspendKind {
+        (reason ?? "").hasPrefix("phase=v1ZoneDelete") ? .cloudCountUnconfirmed : .noProgress
+    }
+
+    /// Prefix of `MigrationError.cloudCountFailed`'s text, so the sheet can
+    /// explain a stopped migration above the raw error.
+    static let failurePrefix = "iCloud could not count uploaded conversations"
+    static func isCountFailure(_ lastError: String?) -> Bool {
+        (lastError ?? "").hasPrefix(failurePrefix)
+    }
+}
+// END CloudSessionCountLogic
+
 // MARK: - Errors
 
 enum MigrationError: Error, LocalizedError {
     case pushDidNotDrain(remaining: Int)
     case v1FetchFailed(reason: String)
     case zoneDeleteFailed(zone: String, reason: String)
+    /// [T-icloud-zone-delete-resurrect] The delete call itself reported
+    /// success, but the zone was still in the private database when we read
+    /// it back — i.e. a running sync engine re-created it. Distinct from
+    /// `zoneDeleteFailed` so the UI can explain the actual cause (an engine
+    /// owns this zone) rather than blaming CloudKit.
+    case zoneResurrected(zone: String)
     /// Sentinel: the current phase didn't finish in its window but is
     /// still making progress in the background (CK-throttled). Caller
     /// should suspend the state machine and resume on next app launch.
     /// Does NOT count toward phaseFailureCount.
     case deferredUntilNextLaunch(remaining: Int)
+    /// [#475] The safeguard's cloud count failed in a way retrying cannot fix
+    /// (e.g. invalidArguments: a field is not queryable). The v1 zone is kept;
+    /// the migration stops at once with the real cause instead of deferring
+    /// forever.
+    case cloudCountFailed(code: String, reason: String)
+
+    /// Retrying the phase cannot succeed, so do not spend the backoff attempts.
+    var isTerminal: Bool {
+        if case .cloudCountFailed = self { return true }
+        return false
+    }
 
     var errorDescription: String? {
         switch self {
@@ -849,8 +1274,15 @@ enum MigrationError: Error, LocalizedError {
             return "v1 fetch failed: \(r)"
         case .zoneDeleteFailed(let z, let r):
             return "Failed to delete v1 zone \(z): \(r)"
+        case .zoneResurrected(let z):
+            return "Zone \(z) was deleted but immediately re-created by a running sync engine. Turn off iCloud Sync, then delete it again."
         case .deferredUntilNextLaunch(let n):
-            return "Deferred — \(n) records still in queue, will resume on next launch"
+            // "Deferred" is matched by runIfNeeded's legacy auto-recovery.
+            return "Deferred — \(n) records still in queue, will resume automatically"
+        case .cloudCountFailed(let code, let reason):
+            // Must not contain "Deferred": runIfNeeded's legacy auto-recovery
+            // would otherwise reset this failure to pending on every launch.
+            return "\(CloudSessionCount.failurePrefix) (CKError \(code): \(reason)). The v1 iCloud data was kept."
         }
     }
 }
@@ -996,6 +1428,117 @@ enum V1FetcherShim {
             return true
         default:
             return false
+        }
+    }
+
+    /// [T-icloud-zone-delete-resurrect] Zones the user deletes from the Zones
+    /// inventory must STAY deleted. Both sync engines hold a CKSyncEngine whose
+    /// pending database changes re-create the zones they own — v1 re-adds
+    /// `device-<myId>` AND the legacy bare `devices` zone
+    /// (CloudSyncEngine.queueZonesAndDeviceRecord), v2 re-adds the three
+    /// `minis-*` zones (ICloudSharedZoneTransport). A plain
+    /// `deleteRecordZone` therefore succeeds and the zone reappears seconds
+    /// later, which is exactly the "deleted it, still in the list" report.
+    ///
+    /// So the delete is bracketed: quiesce whichever engine owns the zone
+    /// first, then delete, then read the zone list back to confirm. Without the
+    /// read-back a resurrected zone is indistinguishable from a successful
+    /// delete, which is how this shipped silently.
+    ///
+    /// Returns normally only when the zone is verified absent.
+    static func purgeZone(zoneName: String) async throws {
+        guard #available(iOS 17.0, *) else { return }
+        // Quiesce the owner BEFORE deleting, so no pending `saveZone` is
+        // sitting in an engine's queue waiting to land after our delete.
+        let owner = ZoneOwner.owning(zoneName: zoneName)
+        await owner.quiesce()
+        do {
+            try await deleteOwnZone(zoneName: zoneName)
+            // Tombstone BEFORE resuming: `resume()` restarts the engine, whose
+            // very first act is to re-queue zone creation. Recording the purge
+            // first is what makes the delete outlive the resume — and the next
+            // launch, where start() would otherwise re-create it unprompted.
+            owner.markPurged(zoneName: zoneName)
+            // Read back. `allRecordZones` is the same call the inventory uses,
+            // so "gone here" means "gone in the list the user is looking at".
+            let container = CKContainer(identifier: ICloudSharedZoneTransport.containerIdentifier)
+            let remaining = try await container.privateCloudDatabase.allRecordZones()
+            if remaining.contains(where: { $0.zoneID.zoneName == zoneName }) {
+                logger.error("[SyncMigration] zone \(zoneName) reappeared after delete — engine re-created it")
+                throw MigrationError.zoneResurrected(zone: zoneName)
+            }
+            logger.info("[SyncMigration] zone purge verified: \(zoneName)")
+        } catch {
+            // Restore the engine on failure; a failed delete must not leave
+            // sync switched off behind the user's back.
+            await owner.resume()
+            throw error
+        }
+        await owner.resume()
+    }
+
+    /// Which engine re-creates a given zone, and how to hold it still while we
+    /// delete. Resolved by zone name because that is what the inventory row
+    /// carries, and it is the same naming both engines key off.
+    @available(iOS 17.0, *)
+    enum ZoneOwner {
+        case v1
+        case v2
+        case none
+
+        static func owning(zoneName: String) -> ZoneOwner {
+            if zoneName == ICloudSharedZoneTransport.sharedZoneName
+                || zoneName == ICloudSharedZoneTransport.devicesZoneName
+                || zoneName == ICloudSharedZoneTransport.secretsZoneName {
+                return .v2
+            }
+            // v1 owns its per-device zone AND the legacy bare "devices" zone
+            // (CloudSyncEngine.devicesZoneName) — the `[?]` row users hit.
+            if zoneName.hasPrefix("device-") || zoneName == "devices" {
+                return .v1
+            }
+            return .none
+        }
+
+        @MainActor
+        func quiesce() async {
+            switch self {
+            case .v1:
+                // Drops the CKSyncEngine (and its queued saveZone changes)
+                // without touching the user's `cloudSync.enabled` preference.
+                CloudSyncEngine.shared.suspendForZonePurge()
+            case .v2:
+                await SyncCore.shared.suspendForZonePurge()
+            case .none:
+                break
+            }
+        }
+
+        @MainActor
+        func resume() async {
+            switch self {
+            case .v1:
+                await CloudSyncEngine.shared.resumeAfterZonePurge()
+            case .v2:
+                await SyncCore.shared.resumeAfterZonePurge()
+            case .none:
+                break
+            }
+        }
+
+        /// Record the delete durably so the owning engine does not re-create
+        /// the zone — neither when it resumes moments from now, nor on any
+        /// later launch.
+        ///
+        /// Only v1 gets a tombstone. Its zones are legacy and the user is
+        /// deliberately reclaiming that space. A v2 zone is where sync
+        /// actively lives, so suppressing its re-creation would quietly break
+        /// sync instead of freeing space; deleting one is a data-clearing
+        /// action, and v2 legitimately rebuilds it on the next run.
+        @MainActor
+        func markPurged(zoneName: String) {
+            guard case .v1 = self else { return }
+            CloudSyncEngine.markZonePurged(zoneName)
         }
     }
 

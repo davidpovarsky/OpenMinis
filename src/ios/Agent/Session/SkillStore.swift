@@ -11,9 +11,11 @@
 import Foundation
 import SQLite3
 import Compression
+import zlib
 
 // MARK: - Skill Model
 
+// BEGIN SkillImportSource
 enum SkillImportSource: Codable, Equatable {
     case url(String)
     case file       // imported via file picker / paste
@@ -40,7 +42,107 @@ enum SkillImportSource: Codable, Equatable {
         }
         return .file
     }
+
+    /// [T-skill-copy-source-url] The source URL as the long-press "Copy Source
+    /// URL" action copies it, or nil when there is nothing worth copying.
+    /// Only URL-installed skills qualify; file / bundled / session skills have
+    /// no source, and a blank stored URL (a bare "url:" row) shows no action
+    /// rather than putting an empty string on the clipboard.
+    var copyableURL: String? {
+        guard case .url(let raw) = self else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 }
+// END SkillImportSource
+
+// BEGIN SkillPromptText
+/// [FEAT-261107-01] (OpenMinis#531) How a skill's description and trigger
+/// words reach the model in the `<available_skills>` list. Pure, so the
+/// standalone tests compile this block.
+///
+/// The description used to be cut at 200 characters with a hard `prefix`, and
+/// authors often put the trigger words in its second half, so the skill never
+/// fired. Now: 300 characters for the description, plus an optional
+/// `triggers:` frontmatter field (≤ 50 characters) shown next to it. Both are
+/// cut at a separator (、，,；;。！？: or ". ") where one is close enough to the
+/// limit, else hard; a cut text ends in "…".
+enum SkillPromptText {
+    static let descriptionLimit = 300
+    static let triggersLimit = 50
+
+    private static let separators: Set<Character> = ["、", "，", ",", "；", ";", "。", "！", "!", "？", "?", "：", ":", "\n"]
+
+    /// `text` within `limit` characters (Swift Characters), cut at the last
+    /// separator in the second half of the allowed length when there is one.
+    static func truncate(_ text: String, limit: Int) -> String {
+        guard text.count > limit, limit > 0 else { return text }
+        let chars = Array(text)
+        var cut = limit
+        var i = limit - 1
+        while i >= limit / 2 {
+            let c = chars[i]
+            // ". " ends an English sentence; a bare "." may be a version or a decimal.
+            let isSentenceDot = c == "." && i + 1 < chars.count && chars[i + 1].isWhitespace
+            if separators.contains(c) || isSentenceDot {
+                cut = i
+                break
+            }
+            i -= 1
+        }
+        let kept = String(chars[0..<cut]).trimmingCharacters(in: .whitespaces)
+        return kept + "…"
+    }
+
+    /// The trigger words of a `triggers:` value: a string separated by
+    /// , ， 、 ; ； or newlines, a flow list `[a, b]`, or the items of a YAML
+    /// block list. Quotes are stripped; empty and repeated items dropped.
+    static func parseTriggers(_ raw: String) -> [String] {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("["), text.hasSuffix("]") { text = String(text.dropFirst().dropLast()) }
+        let parts = text.split(whereSeparator: { ",，、;；\n".contains($0) })
+        return clean(parts.map(String.init))
+    }
+
+    /// Items of a YAML block list (the text after each "- ").
+    static func parseTriggerItems(_ items: [String]) -> [String] {
+        clean(items.flatMap { parseTriggers($0) })
+    }
+
+    private static func clean(_ items: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for item in items {
+            let t = item.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'“”‘’")))
+            guard !t.isEmpty, seen.insert(t).inserted else { continue }
+            out.append(t)
+        }
+        return out
+    }
+
+    /// The triggers as the model sees them: whole items joined with ", "
+    /// while they fit in `limit`; a dropped tail ends in "…". A first item
+    /// longer than the limit is cut like a description. "" when there are none.
+    static func triggersText(_ items: [String], limit: Int = triggersLimit) -> String {
+        guard !items.isEmpty else { return "" }
+        let full = items.joined(separator: ", ")
+        if full.count <= limit { return full }
+        var kept: [String] = []
+        for item in items {
+            let next = (kept + [item]).joined(separator: ", ")
+            if next.count > limit { break }
+            kept.append(item)
+        }
+        if kept.isEmpty { return truncate(items[0], limit: limit) }
+        return kept.joined(separator: ", ") + "…"
+    }
+
+    /// Length the settings page compares with `triggersLimit`.
+    static func triggersLength(_ items: [String]) -> Int {
+        items.joined(separator: ", ").count
+    }
+}
+// END SkillPromptText
 
 struct Skill: Identifiable {
     let id: String
@@ -57,6 +159,11 @@ struct Skill: Identifiable {
 
     /// Normalized usage count (0–100 range after normalization, raw count before).
     var useCount: Double = 0
+
+    /// [FEAT-261107-01] `triggers:` from SKILL.md. Read from the file on every
+    /// load and rescan, like `body`, never stored in skills.db, so an edit to
+    /// it can never be hidden by a stale database row (compare GH#215).
+    var triggers: [String] = []
 
     var sourceURL: String? {
         if case .url(let u) = importSource { return u }
@@ -84,12 +191,12 @@ final class SkillStore: ObservableObject {
     }
 
     private var dbPath: String {
-        let library = fm.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+        let library = AppDirectories.library
         return library.appendingPathComponent("MinisChat/skills.db").path
     }
 
     private var rootfsSkillsDir: URL {
-        let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let documents = AppDirectories.documents
         return documents.appendingPathComponent("alpine-rootfs/data/var/minis/skills")
     }
 
@@ -103,6 +210,12 @@ final class SkillStore: ObservableObject {
 
     deinit {
         sqlite3_close(db)
+    }
+
+    /// [FIX-261019-19] A read that found no file (not one it could not read).
+    nonisolated static func isMissing<T>(_ read: ProtectedRead<T>) -> Bool {
+        if case .missing = read { return true }
+        return false
     }
 
     // MARK: - Reload / Close (for backup & restore)
@@ -284,11 +397,11 @@ final class SkillStore: ObservableObject {
 
     // MARK: - Bundled Skills
 
-    private static let skillCreatorVersion = "2.1.0"
+    private static let skillCreatorVersion = "2.2.0"   // [FEAT-261107-01] triggers + limits
     private static let skillCreatorContent = """
 ---
 name: skill-creator
-version: 2.1.0
+version: 2.2.0
 description: Guide for creating effective skills. This skill should be used when users want to create a new skill (or update an existing skill) that extends the agent's capabilities with specialized knowledge, workflows, or tool integrations.
 ---
 
@@ -335,7 +448,7 @@ Every skill consists of a required SKILL.md file and optional bundled resources:
 ```
 skill-name/
 ├── SKILL.md (required)
-│   ├── YAML frontmatter (name + description required)
+│   ├── YAML frontmatter (name + description required, triggers optional)
 │   └── Markdown instructions
 └── Bundled Resources (optional)
     ├── scripts/       - Executable code
@@ -346,7 +459,16 @@ skill-name/
 #### SKILL.md Frontmatter
 
 - `name` (required): The skill name
-- `description` (required): What the skill does and when to trigger it. Be comprehensive—this is the primary triggering mechanism.
+- `description` (required): What the skill does and when to trigger it. Be comprehensive—this is the primary triggering mechanism. Only the first **300 characters** reach the model's skill list (cut at a punctuation mark where possible), so put the most important "when to use" words first.
+- `triggers` (optional): Short trigger words or scenarios shown to the model next to the description, at most **50 characters** in total (extra items are dropped). Write it as a comma-separated string or a YAML list:
+
+```yaml
+triggers: invoice, receipt, 发票, 报销
+# or
+triggers:
+  - invoice
+  - 发票
+```
 
 #### SKILL.md Body
 
@@ -370,7 +492,7 @@ Skills use three loading levels:
 ### Writing the SKILL.md
 
 - Use imperative/infinitive form
-- `description` field should include all "when to use" triggers (body is loaded after triggering)
+- `description` field should include all "when to use" triggers (body is loaded after triggering); keep it within 300 characters and move short keywords into `triggers` (≤ 50 characters)
 - Only add context the agent doesn't already have
 - Prefer concise examples over verbose explanations
 - Keep essential workflow in SKILL.md; move detailed reference material to separate files
@@ -381,6 +503,15 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
 """
 
     private func installBundledSkills() {
+        // [FIX-261019-19] The list is unread before the first unlock, so the
+        // bundled skill would look absent and be imported over the user's.
+        guard ProtectedDataGate.isAvailable else {
+            ProtectedDataGate.whenAvailable("bundled skills") { [weak self] in
+                self?.loadSkills()
+                self?.installBundledSkills()
+            }
+            return
+        }
         let bundledId = "skill-creator"
         if let existing = skills.first(where: { $0.id == bundledId }) {
             // Upgrade if the bundled version is newer
@@ -396,6 +527,16 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
     /// Without this, skills synced by the old code (SKILL.md only) would never re-sync.
     private func migrateMarkBundledSkillsDirty() {
         let key = "skillStore.didMigrateBundleSync"
+        // [FIX-261019-19] Before the first unlock the flag reads unset and the
+        // skill list is unread: running now would spend the one-time
+        // migration on nothing. Run it when protected data opens.
+        guard ProtectedDataGate.isAvailable else {
+            ProtectedDataGate.whenAvailable("skills bundle-sync migration") { [weak self] in
+                self?.loadSkills()
+                self?.migrateMarkBundledSkillsDirty()
+            }
+            return
+        }
         guard !UserDefaults.standard.bool(forKey: key) else { return }
         UserDefaults.standard.set(true, forKey: key)
 
@@ -423,10 +564,22 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         var description: String = ""
         var version: String = "1.0.0"
         var body: String = ""
+        /// [FEAT-261107-01] `triggers:` (string, flow list or block list).
+        var triggers: [String] = []
     }
 
-    static func parse(skillMD content: String) -> ParsedSkillMD {
+    static func parse(skillMD rawContent: String) -> ParsedSkillMD {
         var result = ParsedSkillMD()
+        // Normalize line endings before splitting. A SKILL.md written on
+        // Windows uses CRLF (classic Mac editors bare CR); splitting on "\n"
+        // alone left a trailing "\r" on every line, and `.whitespaces` does not
+        // contain CR, so the closing "---\r" never matched and the skill
+        // imported as "Untitled Skill". A leading UTF-8 BOM (Notepad) likewise
+        // hid the opening fence.
+        var content = rawContent
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        if content.first == "\u{FEFF}" { content.removeFirst() }
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let lines = content.components(separatedBy: "\n")
@@ -495,6 +648,29 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             let key = line[line.startIndex..<colonIdx].trimmingCharacters(in: .whitespaces).lowercased()
             let value = line[line.index(after: colonIdx)...].trimmingCharacters(in: .whitespaces)
 
+            // [FEAT-261107-01] `triggers:` written as a YAML block list:
+            //   triggers:
+            //     - 发票
+            //     - invoice
+            // The other keys never take a list, so only this one reads it.
+            if key == "triggers", value.isEmpty {
+                var items: [String] = []
+                var j = i + 1
+                while j < endIdx {
+                    let next = lines[j]
+                    let t = next.trimmingCharacters(in: .whitespaces)
+                    if t.isEmpty { j += 1; continue }
+                    guard t.hasPrefix("-") else { break }
+                    items.append(String(t.dropFirst()))
+                    j += 1
+                }
+                if !items.isEmpty {
+                    result.triggers = SkillPromptText.parseTriggerItems(items)
+                    i = j
+                    continue
+                }
+            }
+
             // Handle YAML block scalars. Indicator is a leading `|` or `>`,
             // optionally followed by a chomping suffix (`-` strip, `+` keep)
             // and/or a 1-9 indentation digit, e.g. `|`, `|-`, `>-`, `>2`,
@@ -539,6 +715,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             case "name": result.name = resolvedValue
             case "description": result.description = resolvedValue
             case "version": result.version = resolvedValue
+            case "triggers": result.triggers = SkillPromptText.parseTriggers(resolvedValue)
             default: break
             }
         }
@@ -577,7 +754,8 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             isEnabled: existingEnabled,
             installedAt: skills.first(where: { $0.id == id })?.installedAt ?? now,
             updatedAt: now,
-            body: parsed.body
+            body: parsed.body,
+            triggers: parsed.triggers
         )
 
         // Write SKILL.md to disk only if content changed
@@ -623,10 +801,21 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
     /// process a bundled-file ZIP (importSkillFromSyncWithAsset) MUST honour
     /// a `false` return and abort the ZIP unpack/prune — otherwise the prune
     /// step would still delete local bundled files against a stale record.
+    ///
+    /// `fallbackName` is a name the CALLER already knows from its own metadata,
+    /// used only when parsing `content` fails to produce one. Backup restore
+    /// passes the name recorded in skills.jsonl: if that skill's SKILL.md has
+    /// malformed frontmatter (no leading `---`, broken YAML), `parse` yields
+    /// `defaultSkillName` and the correct name sitting in the backup record
+    /// would otherwise be thrown away — the skill restores as
+    /// "Untitled Skill" even though the file is intact.
+    /// [T-skill-restore-untitled] Sync callers pass nil and keep today's
+    /// behaviour, since for them the SKILL.md body is the only source of truth.
     @discardableResult
     func importSkillFromSync(
         skillId: String, content: String, source: SkillImportSource,
-        isEnabled: Bool, installedAt: Date, updatedAt: Date
+        isEnabled: Bool, installedAt: Date, updatedAt: Date,
+        fallbackName: String? = nil
     ) -> Bool {
         // [T-icloud-cloud-overwrites-local-edits] Local-newer guard. Skill
         // files (SKILL.md + bundled files) are user-editable; below we
@@ -645,7 +834,21 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
                 return false
             }
         }
-        let parsed = Self.parse(skillMD: content)
+        var parsed = Self.parse(skillMD: content)
+
+        // [T-skill-restore-untitled] Resolve the name BEFORE it is used, so the
+        // slug below, the Skill struct and the DB row all agree. Only a parse
+        // that fell back to the placeholder defers to the caller's name; a real
+        // parsed name always wins, because the file is the source of truth
+        // whenever it can actually be read.
+        if parsed.name == Self.defaultSkillName,
+           let fallbackName,
+           !fallbackName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           fallbackName != Self.defaultSkillName {
+            AppLogger(category: "SkillSync").info(
+                "[IMPORT] '\(skillId)' SKILL.md parse yielded the placeholder name; using caller-supplied name '\(fallbackName)'")
+            parsed.name = fallbackName
+        }
 
         // If a local skill exists with the same slugified name but a different ID,
         // remove the old one to prevent duplicates.
@@ -672,7 +875,8 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             isEnabled: existingEnabled,
             installedAt: skills.first(where: { $0.id == skillId })?.installedAt ?? installedAt,
             updatedAt: updatedAt,
-            body: parsed.body
+            body: parsed.body,
+            triggers: parsed.triggers
         )
 
         // Write SKILL.md to disk
@@ -703,7 +907,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
     /// Download and parse SKILL.md without importing. Returns (name, id, content) for preflight checks.
     func preflightGitHubImport(urlString: String) async throws -> (name: String, id: String, content: String) {
         let rawURL = try Self.githubToRawURL(urlString)
-        let (data, response) = try await URLSession.shared.data(from: rawURL)
+        let (data, response) = try await NetworkSessionFactory.plain().data(from: rawURL)
 
         if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
             throw SkillError.downloadFailed(statusCode: httpResponse.statusCode)
@@ -883,6 +1087,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         skills[idx].description = parsed.description
         skills[idx].version = parsed.version
         skills[idx].body = parsed.body
+        skills[idx].triggers = parsed.triggers   // [FEAT-261107-01]
         skills[idx].updatedAt = now
 
         let skillFile = skillsDir.appendingPathComponent(skillId).appendingPathComponent("SKILL.md")
@@ -945,12 +1150,15 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         let resolvedDescription = parseFailed ? old.description : parsed.description
         let resolvedVersion = parseFailed ? old.version : parsed.version
 
+        // [FEAT-261107-01] triggers live in the body's file; a triggers-only
+        // edit is a body change too, so `old.body != parsed.body` covers it.
         let changed = old.name != resolvedName || old.description != resolvedDescription
                    || old.version != resolvedVersion || old.body != parsed.body
         skills[idx].name = resolvedName
         skills[idx].description = resolvedDescription
         skills[idx].version = resolvedVersion
         skills[idx].body = parsed.body
+        skills[idx].triggers = parsed.triggers   // [FEAT-261107-01]
         if changed {
             let now = Date()
             skills[idx].updatedAt = now
@@ -1009,7 +1217,8 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             isEnabled: true,
             installedAt: now,
             updatedAt: now,
-            body: parsed.body
+            body: parsed.body,
+            triggers: parsed.triggers
         )
         dbInsertSkill(id: id, name: parsed.name, description: parsed.description,
                       version: parsed.version, importSource: .session,
@@ -1088,6 +1297,14 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             try? fm.createDirectory(at: rootfsFile.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? content.write(to: rootfsFile, atomically: true, encoding: .utf8)
 
+            // [T-ios-skill-backup-fakefs] A file at a NEW relative path needs a
+            // meta.db row or the guest cannot see it until the next cold-start
+            // mount walk — the same per-file registration importFromArchive
+            // and the GitHub importer do. No-op for paths already registered.
+            let linuxPath = "/var/minis/skills/\(skillId)/\(relativePath)"
+            ensureParentDirsInMetaDB(for: linuxPath)
+            ensureFakefsMetadata(for: linuxPath, isDirectory: false)
+
             // Update skill's updatedAt and mark dirty so bundled file changes trigger iCloud sync
             if let idx = skills.firstIndex(where: { $0.id == skillId }) {
                 skills[idx].updatedAt = Date()
@@ -1148,6 +1365,13 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
     }
 
     // MARK: - Session Overrides
+
+    /// [FEAT-261105-15] The session's own on/off choice for a skill, nil when
+    /// it follows the skill's global switch. Handoff's dependency scan ticks
+    /// skills a chat switched on for itself.
+    func explicitSessionOverride(_ skillId: String, sessionId: String) -> Bool? {
+        dbSessionOverride(sessionId: sessionId, skillId: skillId)
+    }
 
     func isEnabledForSession(_ skillId: String, sessionId: String) -> Bool {
         if let override = dbSessionOverride(sessionId: sessionId, skillId: skillId) {
@@ -1245,7 +1469,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         return skills.contains(where: { $0.id == candidate }) ? candidate : nil
     }
 
-    // MARK: - Prompt Fragment (Claude Code style: metadata only)
+    // MARK: - Prompt Fragment (progressive disclosure: metadata only)
 
     /// Maximum number of skill metadata entries to include in the prompt.
     private static let maxSkillMetadataCount = 20
@@ -1327,33 +1551,37 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         #endif
 
         // Cap each description to avoid bloating the system prompt.
-        let maxDescLength = 200
-
+        // [FEAT-261107-01] (OpenMinis#531) 300 characters (was 200, a hard
+        // cut), cut at a separator; plus the skill's `triggers:` (≤ 50) when
+        // it has any. SkillPromptText holds the rules.
         var xml = "<available_skills>\n"
         for skill in selected {
             let escapedName = skill.name.xmlEscaped
-            var desc = skill.description
-            if desc.count > maxDescLength {
-                desc = String(desc.prefix(maxDescLength)) + "…"
-            }
+            let desc = SkillPromptText.truncate(skill.description, limit: SkillPromptText.descriptionLimit)
             let escapedDesc = desc.xmlEscaped
             xml += "  <skill>\n"
             xml += "    <name>\(escapedName)</name>\n"
             xml += "    <description>\(escapedDesc)</description>\n"
+            let triggers = SkillPromptText.triggersText(skill.triggers)
+            if !triggers.isEmpty {
+                xml += "    <triggers>\(triggers.xmlEscaped)</triggers>\n"
+            }
             xml += "    <path>/var/minis/skills/\(skill.id)/SKILL.md</path>\n"
             xml += "  </skill>\n"
         }
         xml += "</available_skills>"
 
         var fragment = "Skills:\n"
-        fragment += "Reusable instruction sets stored at /var/minis/skills/<name>/SKILL.md. Read the SKILL.md file to load full instructions before using a skill.\n\n"
+        fragment += "Reusable instruction sets stored at /var/minis/skills/<name>/SKILL.md. Read the SKILL.md file to load full instructions before using a skill. If no installed skill fits the task, try finding an official skill in the GitHub repo https://github.com/OpenMinis/MinisSkills.\n\n"
         fragment += xml
 
         if hasMore {
             let omitted = enabled.filter { s in !selected.contains(where: { $0.id == s.id }) }
             let maxUndisclosed = 100 - selected.count
             let undisclosedNames = omitted.prefix(maxUndisclosed).map(\.name).joined(separator: ", ")
-            fragment += "\n\n\(omitted.count) more skills not shown above: \(undisclosedNames). List /var/minis/skills/ or grep to search all."
+            // [T-prompt-search-neutral] Names no search tool: "or grep to search all"
+            // was a direct instruction that outweighed the rg guidance.
+            fragment += "\n\n\(omitted.count) more skills not shown above: \(undisclosedNames). List or search /var/minis/skills/ to find the rest."
         }
 
         return fragment
@@ -1490,10 +1718,12 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
                 let skillFile = skillsDir.appendingPathComponent(id).appendingPathComponent("SKILL.md")
                 var resolvedName = name
                 var resolvedDesc = description
-                let body: String
+                var body: String = ""
+                var triggers: [String] = []   // [FEAT-261107-01] always from the file
                 if let content = try? String(contentsOf: skillFile, encoding: .utf8) {
                     let parsed = Self.parse(skillMD: content)
                     body = parsed.body
+                    triggers = parsed.triggers
                     // Re-resolve name/description from disk when DB has stale values
                     let nameStale = (name == Self.defaultSkillName && parsed.name != Self.defaultSkillName)
                     // [T-ios-skill-empty-description-never-refreshes] GH#215.
@@ -1538,10 +1768,46 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
                     if let rootfsContent = try? String(contentsOf: rootfsFile, encoding: .utf8) {
                         let parsed = Self.parse(skillMD: rootfsContent)
                         body = parsed.body
+                        triggers = parsed.triggers
+                    } else if !ProtectedDataGate.isAvailable
+                                || !Self.isMissing(ProtectedFile.read(skillFile))
+                                || !Self.isMissing(ProtectedFile.read(rootfsFile)) {
+                        // [FIX-261019-19] Not readable is not missing: before the
+                        // first unlock after a reboot SKILL.md exists but cannot
+                        // be read, and the breaker below (which counts with
+                        // fileExists, true for a locked file) would not trip -
+                        // the skill was deleted from the DB. Keep it; the next
+                        // load (every foreground) reads the body.
+                        AppLogger(category: "SkillStore").warning("SKILL.md for \(id) exists but is not readable yet - kept, not deleted")
                     } else {
-                        // Skill files deleted from both locations — remove from DB
-                        dbDeleteSkill(id: id)
-                        continue
+                        // [T-ios-skill-circuit-breaker] Circuit Breaker:
+                        // Guard against mass pruning when container or rootfs mount is unready on cold start/crash.
+                        var isDir: ObjCBool = false
+                        let storageReady = fm.fileExists(atPath: skillsDir.path, isDirectory: &isDir) && isDir.boolValue
+                        var totalCustom = 0
+                        var missingCustom = 0
+                        let sqlCount = "SELECT id, import_source FROM skills WHERE import_source != 'bundled'"
+                        var cStmt: OpaquePointer?
+                        if sqlite3_prepare_v2(db, sqlCount, -1, &cStmt, nil) == SQLITE_OK {
+                            while sqlite3_step(cStmt) == SQLITE_ROW {
+                                totalCustom += 1
+                                let sId = String(cString: sqlite3_column_text(cStmt, 0))
+                                let f1 = skillsDir.appendingPathComponent(sId).appendingPathComponent("SKILL.md")
+                                let f2 = rootfsSkillsDir.appendingPathComponent(sId).appendingPathComponent("SKILL.md")
+                                if !fm.fileExists(atPath: f1.path) && !fm.fileExists(atPath: f2.path) {
+                                    missingCustom += 1
+                                }
+                            }
+                            sqlite3_finalize(cStmt)
+                        }
+                        let tripped = storageReady && totalCustom >= 3 && missingCustom >= 3 && (Double(missingCustom) / Double(totalCustom) >= 0.40)
+                        if !storageReady || tripped {
+                            AppLogger(category: "SkillStore").error("Circuit breaker tripped or storage unready (\(missingCustom)/\(totalCustom) missing). Aborting dbDeleteSkill for \(id) to prevent mass data wipe.")
+                        } else {
+                            // Skill files deleted from both locations — remove from DB
+                            dbDeleteSkill(id: id)
+                            continue
+                        }
                     }
                 }
 
@@ -1555,7 +1821,8 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
                     installedAt: installedAt,
                     updatedAt: updatedAt,
                     body: body,
-                    useCount: useCount
+                    useCount: useCount,
+                    triggers: triggers
                 )
                 skills.append(skill)
                 knownIds.insert(id)
@@ -1606,7 +1873,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
     private static let SQLITE_TRANSIENT_PTR = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     private var fakefsMetaDBPath: String {
-        let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let documents = AppDirectories.documents
         return documents.appendingPathComponent("alpine-rootfs/meta.db").path
     }
 
@@ -1890,7 +2157,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             var request = URLRequest(url: url)
             request.setValue("application/vnd.github.v3+json", forHTTPHeaderField: "Accept")
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await NetworkSessionFactory.plain().data(for: request)
                 guard let httpResp = response as? HTTPURLResponse else {
                     lastReason = "GitHub contents API non-HTTP response for \(apiURL)"
                     continue
@@ -1925,7 +2192,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         guard let url = URL(string: downloadURL) else { return nil }
         for attempt in 0..<2 {
             do {
-                let (data, response) = try await URLSession.shared.data(from: url)
+                let (data, response) = try await NetworkSessionFactory.plain().data(from: url)
                 if let http = response as? HTTPURLResponse {
                     if (200..<300).contains(http.statusCode) { return data }
                     let isTransient = http.statusCode == 403 || http.statusCode == 429 || (500..<600).contains(http.statusCode)
@@ -2065,70 +2332,30 @@ extension SkillStore {
         return true
     }
 
-    /// Build a ZIP archive of the skill directory for CloudSync.
-    /// Includes SKILL.md and all bundled files, excluding package manager dirs.
-    /// Returns nil if the skill directory doesn't exist or has no files.
-    func buildSkillZipData(_ skillId: String) -> Data? {
-        let syncLogger = AppLogger(category: "SkillSync")
-        let skillDir = skillsDir.appendingPathComponent(skillId)
-        guard fm.fileExists(atPath: skillDir.path) else {
-            syncLogger.info("[ZIP] '\(skillId)' directory missing — cannot build ZIP")
-            return nil
-        }
+    /// [T-skill-zip-off-main] The skill's files as a ZIP on disk, for CloudSync:
+    /// SKILL.md and all bundled files, excluding package manager dirs. nil if
+    /// the skill directory doesn't exist or has no files.
+    ///
+    /// Never runs on the main thread. It used to: both sync engines called the
+    /// builder inside `MainActor.run`, and for a 5 MB skill that was reading
+    /// 106 files, a bit-by-bit CRC over every byte and assembling the archive -
+    /// 2.4 to 2.7 s with no frame drawn, each time a sync batch carried the
+    /// skill (once when a task ended and released the push, then again every
+    /// ~13 s while CloudKit kept failing the batch). Now the work is on a
+    /// background task, the CRC is zlib's, and an unchanged skill reuses the
+    /// file built last time (see SkillZipPackager).
+    nonisolated static func skillZipFile(skillId: String, skillDir: URL) async -> URL? {
+        await Task.detached(priority: .utility) {
+            SkillZipPackager.shared.zipFile(
+                skillId: skillId, skillDir: skillDir,
+                isExcludedDir: { SkillStore.isExcludedDir($0) },
+                log: { AppLogger(category: "SkillSync").info($0) })
+        }.value
+    }
 
-        var files: [(relativePath: String, data: Data)] = []
-        var skippedDirs: [String] = []
-
-        guard let enumerator = fm.enumerator(
-            at: skillDir,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else { return nil }
-
-        let dirComponents = skillDir.standardizedFileURL.pathComponents
-
-        for case let fileURL as URL in enumerator {
-            let lastComponent = fileURL.lastPathComponent
-            if Self.isExcludedDir(lastComponent) {
-                enumerator.skipDescendants()
-                skippedDirs.append(lastComponent)
-                continue
-            }
-
-            let isRegular = (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile ?? false
-            guard isRegular else { continue }
-
-            let fileComponents = fileURL.standardizedFileURL.pathComponents
-            guard fileComponents.count > dirComponents.count else { continue }
-            let rel = fileComponents[dirComponents.count...].joined(separator: "/")
-
-            guard let data = try? Data(contentsOf: fileURL) else { continue }
-            files.append((relativePath: rel, data: data))
-        }
-
-        if !skippedDirs.isEmpty {
-            syncLogger.info("[ZIP] '\(skillId)' excluded dirs: \(skippedDirs.joined(separator: ", "))")
-        }
-
-        guard !files.isEmpty else {
-            syncLogger.info("[ZIP] '\(skillId)' no files found — returning nil")
-            return nil
-        }
-
-        // Sort so SKILL.md comes first
-        files.sort { a, b in
-            if a.relativePath == "SKILL.md" { return true }
-            if b.relativePath == "SKILL.md" { return false }
-            return a.relativePath < b.relativePath
-        }
-
-        let totalBytes = files.reduce(0) { $0 + $1.data.count }
-        let fileList = files.map { "\($0.relativePath) (\($0.data.count)B)" }.joined(separator: ", ")
-        syncLogger.info("[ZIP] '\(skillId)' packing \(files.count) files (\(totalBytes) bytes raw): \(fileList)")
-
-        let zipData = Self.buildZipArchive(files: files)
-        syncLogger.info("[ZIP] '\(skillId)' ZIP built: \(zipData.count) bytes")
-        return zipData
+    /// SKILL.md of the skill at `skillDir`, readable off the main thread.
+    nonisolated static func readSkillContent(in skillDir: URL) -> String? {
+        try? String(contentsOf: skillDir.appendingPathComponent("SKILL.md"), encoding: .utf8)
     }
 
     /// Import a skill from iCloud sync, unpacking bundled files from a ZIP asset.
@@ -2269,13 +2496,172 @@ extension SkillStore {
             RootfsManager.shared.removeFakefsPath(linuxPath)
         }
     }
+}
 
-    // MARK: - Minimal ZIP Writer
+// BEGIN SkillZipPackaging
+// [T-skill-zip-off-main] Self-contained on purpose (Foundation + zlib, the
+// exclusion rule and the logger passed in): MinisTests/Standalone/
+// SkillZipPackagingTests compiles this block as it ships.
+
+/// Packs a skill directory into a ZIP file for CloudSync, off the main thread.
+///
+/// Built once per content: the file is kept in `cacheDirectory` together with
+/// a fingerprint of what went into it (every included file's path, size and
+/// modification time). A later request with the same fingerprint returns the
+/// same file without reading anything - a sync batch that fails and is retried
+/// no longer packs the skill again. The modification time is the signal the
+/// sync's own dirty scanner uses to decide a skill changed at all.
+final class SkillZipPackager: @unchecked Sendable {
+    static let shared = SkillZipPackager(
+        cacheDirectory: FileManager.default.temporaryDirectory
+            .appendingPathComponent("skill-zip", isDirectory: true))
+
+    /// One file that goes into the archive.
+    struct Entry {
+        let relativePath: String
+        let url: URL
+        let size: Int
+        let modified: Date
+    }
+
+    private let cacheDirectory: URL
+    private let lock = NSLock()
+    /// skillId -> what the file in `cacheDirectory` was built from.
+    private var built: [String: (fingerprint: String, size: Int)] = [:]
+
+    init(cacheDirectory: URL) {
+        self.cacheDirectory = cacheDirectory
+    }
+
+    /// The regular files under `skillDir` that are synced, SKILL.md first and
+    /// the rest by path, plus the names of the directories left out.
+    static func listFiles(in skillDir: URL, isExcludedDir: (String) -> Bool) -> (entries: [Entry], skippedDirs: [String]) {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: skillDir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
+        ) else { return ([], []) }
+
+        let dirComponents = skillDir.standardizedFileURL.pathComponents
+        var entries: [Entry] = []
+        var skippedDirs: [String] = []
+        for case let fileURL as URL in enumerator {
+            let lastComponent = fileURL.lastPathComponent
+            if isExcludedDir(lastComponent) {
+                enumerator.skipDescendants()
+                skippedDirs.append(lastComponent)
+                continue
+            }
+            let values = try? fileURL.resourceValues(forKeys: Set(keys))
+            guard values?.isRegularFile == true else { continue }
+
+            let fileComponents = fileURL.standardizedFileURL.pathComponents
+            guard fileComponents.count > dirComponents.count else { continue }
+            let rel = fileComponents[dirComponents.count...].joined(separator: "/")
+            entries.append(Entry(relativePath: rel, url: fileURL,
+                                 size: values?.fileSize ?? -1,
+                                 modified: values?.contentModificationDate ?? .distantPast))
+        }
+        // Sort so SKILL.md comes first
+        entries.sort { a, b in
+            if a.relativePath == "SKILL.md" { return true }
+            if b.relativePath == "SKILL.md" { return false }
+            return a.relativePath < b.relativePath
+        }
+        return (entries, skippedDirs)
+    }
+
+    /// Changes when a file is added, removed, renamed, resized or rewritten.
+    static func fingerprint(of entries: [Entry]) -> String {
+        entries.map {
+            "\($0.relativePath)|\($0.size)|\($0.modified.timeIntervalSinceReferenceDate.bitPattern)"
+        }.joined(separator: "\n")
+    }
+
+    /// The skill's ZIP file, built or reused. nil when the directory is
+    /// missing, holds no files, or the file could not be written.
+    func zipFile(skillId: String, skillDir: URL,
+                 isExcludedDir: (String) -> Bool, log: (String) -> Void) -> URL? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: skillDir.path) else {
+            log("[ZIP] '\(skillId)' directory missing — cannot build ZIP")
+            return nil
+        }
+        let started = Date()
+        let (entries, skippedDirs) = Self.listFiles(in: skillDir, isExcludedDir: isExcludedDir)
+        if !skippedDirs.isEmpty {
+            log("[ZIP] '\(skillId)' excluded dirs: \(skippedDirs.joined(separator: ", "))")
+        }
+        guard !entries.isEmpty else {
+            log("[ZIP] '\(skillId)' no files found — returning nil")
+            return nil
+        }
+
+        let destination = cacheDirectory.appendingPathComponent("\(skillId).zip")
+        let fingerprint = Self.fingerprint(of: entries)
+        lock.lock()
+        let previous = built[skillId]
+        lock.unlock()
+        // Reuse only a file that is still there at the size it was written:
+        // the temporary directory can be emptied under us.
+        if let previous, previous.fingerprint == fingerprint,
+           let onDisk = (try? fm.attributesOfItem(atPath: destination.path))?[.size] as? Int,
+           onDisk == previous.size {
+            log("[ZIP] '\(skillId)' unchanged since the last build — reusing \(onDisk) bytes (\(entries.count) files)")
+            return destination
+        }
+
+        var files: [(relativePath: String, data: Data)] = []
+        files.reserveCapacity(entries.count)
+        // A file that vanished or changed between the listing and the read
+        // makes the fingerprint describe something else than what was packed:
+        // the archive is still sent, but not remembered.
+        var matchesListing = true
+        for entry in entries {
+            guard let data = try? Data(contentsOf: entry.url) else {
+                matchesListing = false
+                continue
+            }
+            if data.count != entry.size { matchesListing = false }
+            files.append((relativePath: entry.relativePath, data: data))
+        }
+        guard !files.isEmpty else {
+            log("[ZIP] '\(skillId)' no files found — returning nil")
+            return nil
+        }
+
+        let totalBytes = files.reduce(0) { $0 + $1.data.count }
+        let fileList = files.map { "\($0.relativePath) (\($0.data.count)B)" }.joined(separator: ", ")
+        log("[ZIP] '\(skillId)' packing \(files.count) files (\(totalBytes) bytes raw): \(fileList)")
+
+        let zipData = Self.buildZipArchive(files: files)
+        do {
+            try fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+            // Atomic: an upload still reading the previous file keeps a whole one.
+            try zipData.write(to: destination, options: .atomic)
+        } catch {
+            log("[ZIP] '\(skillId)' could not write the ZIP: \(error.localizedDescription)")
+            lock.lock()
+            built[skillId] = nil
+            lock.unlock()
+            return nil
+        }
+        lock.lock()
+        built[skillId] = matchesListing ? (fingerprint, zipData.count) : nil
+        lock.unlock()
+        let ms = Int(Date().timeIntervalSince(started) * 1000)
+        log("[ZIP] '\(skillId)' ZIP built: \(zipData.count) bytes in \(ms)ms")
+        return destination
+    }
+
+    // MARK: Minimal ZIP writer
 
     /// Build a ZIP archive in memory from a list of (relativePath, data) pairs.
     /// Uses Store method (no compression) for simplicity and speed.
     static func buildZipArchive(files: [(relativePath: String, data: Data)]) -> Data {
         var archive = Data()
+        // Headers are 30 + 46 bytes per file plus the name twice; reserving
+        // up front saves regrowing a multi-megabyte buffer file by file.
+        archive.reserveCapacity(files.reduce(22) { $0 + $1.data.count + 76 + 2 * $1.relativePath.utf8.count })
         var centralDirectory = Data()
         var offset: UInt32 = 0
 
@@ -2287,45 +2673,46 @@ extension SkillStore {
 
             // Local file header
             var local = Data()
-            local.appendU32(0x04034B50)           // signature
-            local.appendU16(20)                   // version needed
-            local.appendU16(0)                    // flags
-            local.appendU16(0)                    // method: Store
-            local.appendU16(0)                    // mod time
-            local.appendU16(0)                    // mod date
-            local.appendU32(crc)                  // CRC-32
-            local.appendU32(fileSize)             // compressed size
-            local.appendU32(fileSize)             // uncompressed size
-            local.appendU16(nameLen)              // file name length
-            local.appendU16(0)                    // extra field length
+            local.appendU32(0x04034B50) // signature
+            local.appendU16(20)          // version needed
+            local.appendU16(0)           // flags
+            local.appendU16(0)           // method: Store
+            local.appendU16(0)           // mod time
+            local.appendU16(0)           // mod date
+            local.appendU32(crc)         // CRC-32
+            local.appendU32(fileSize)    // compressed size
+            local.appendU32(fileSize)    // uncompressed size
+            local.appendU16(nameLen)     // file name length
+            local.appendU16(0)           // extra field length
             local.append(nameData)
-            local.append(file.data)
 
             // Central directory entry
             var cd = Data()
-            cd.appendU32(0x02014B50)              // signature
-            cd.appendU16(20)                      // version made by
-            cd.appendU16(20)                      // version needed
-            cd.appendU16(0)                       // flags
-            cd.appendU16(0)                       // method: Store
-            cd.appendU16(0)                       // mod time
-            cd.appendU16(0)                       // mod date
-            cd.appendU32(crc)                     // CRC-32
-            cd.appendU32(fileSize)                // compressed size
-            cd.appendU32(fileSize)                // uncompressed size
-            cd.appendU16(nameLen)                 // file name length
-            cd.appendU16(0)                       // extra field length
-            cd.appendU16(0)                       // comment length
-            cd.appendU16(0)                       // disk number start
-            cd.appendU16(0)                       // internal attributes
-            cd.appendU32(0)                       // external attributes
-            cd.appendU32(offset)                  // local header offset
-
+            cd.appendU32(0x02014B50)     // signature
+            cd.appendU16(20)             // version made by
+            cd.appendU16(20)             // version needed
+            cd.appendU16(0)              // flags
+            cd.appendU16(0)              // method: Store
+            cd.appendU16(0)              // mod time
+            cd.appendU16(0)              // mod date
+            cd.appendU32(crc)            // CRC-32
+            cd.appendU32(fileSize)       // compressed size
+            cd.appendU32(fileSize)       // uncompressed size
+            cd.appendU16(nameLen)        // file name length
+            cd.appendU16(0)              // extra field length
+            cd.appendU16(0)              // comment length
+            cd.appendU16(0)              // disk number start
+            cd.appendU16(0)              // internal attributes
+            cd.appendU32(0)              // external attributes
+            cd.appendU32(offset)         // local header offset
             cd.append(nameData)
 
+            // The file's bytes go straight into the archive (they used to be
+            // copied into the header buffer first, then into the archive).
             archive.append(local)
+            archive.append(file.data)
             centralDirectory.append(cd)
-            offset += UInt32(local.count)
+            offset += UInt32(local.count) + fileSize
         }
 
         let cdOffset = offset
@@ -2334,29 +2721,31 @@ extension SkillStore {
 
         // End of central directory
         var eocd = Data()
-        eocd.appendU32(0x06054B50)               // signature
-        eocd.appendU16(0)                        // disk number
-        eocd.appendU16(0)                        // disk with CD
-        eocd.appendU16(UInt16(files.count))      // entries on disk
-        eocd.appendU16(UInt16(files.count))      // total entries
-        eocd.appendU32(cdSize)                   // CD size
-        eocd.appendU32(cdOffset)                 // CD offset
-        eocd.appendU16(0)                        // comment length
+        eocd.appendU32(0x06054B50)           // signature
+        eocd.appendU16(0)                     // disk number
+        eocd.appendU16(0)                     // disk with CD
+        eocd.appendU16(UInt16(files.count))   // entries on disk
+        eocd.appendU16(UInt16(files.count))   // total entries
+        eocd.appendU32(cdSize)                // CD size
+        eocd.appendU32(cdOffset)              // CD offset
+        eocd.appendU16(0)                     // comment length
         archive.append(eocd)
 
         return archive
     }
 
-    /// CRC-32 (ISO 3309 / ITU-T V.42)
-    private static func crc32(_ data: Data) -> UInt32 {
-        var crc: UInt32 = 0xFFFFFFFF
-        for byte in data {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 {
-                crc = (crc >> 1) ^ (crc & 1 != 0 ? 0xEDB88320 : 0)
-            }
+    /// CRC-32 (ISO 3309 / ITU-T V.42), by zlib.
+    ///
+    /// Was a Swift loop doing eight shift-and-xor steps per byte - 40 million
+    /// steps for a 5 MB skill, and most of the 2.5 s the main thread lost.
+    /// zlib's is the same polynomial and the same value. Qualified as
+    /// `zlib.crc32` because this type's own `crc32(_:)` would otherwise win.
+    static func crc32(_ data: Data) -> UInt32 {
+        guard !data.isEmpty else { return 0 }
+        return data.withUnsafeBytes { buf -> UInt32 in
+            guard let base = buf.bindMemory(to: Bytef.self).baseAddress else { return 0 }
+            return UInt32(truncatingIfNeeded: zlib.crc32(0, base, uInt(buf.count)))
         }
-        return crc ^ 0xFFFFFFFF
     }
 }
 
@@ -2370,6 +2759,7 @@ private extension Data {
         append(Data(bytes: &v, count: 4))
     }
 }
+// END SkillZipPackaging
 
 // MARK: - Minimal ZIP Reader (in-memory)
 

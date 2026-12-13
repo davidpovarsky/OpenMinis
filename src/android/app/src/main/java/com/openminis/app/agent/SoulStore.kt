@@ -42,9 +42,32 @@ data class SoulMetadata(
      * iOS rollback of the emoji-customization field.
      */
     val emoji: String,
+    /**
+     * [T-android-soul-custom-icon] The user-settable identity icon: either a
+     * short emoji literal, or a `data:image/png;base64,…` URI. Empty means the
+     * default sparkle.
+     *
+     * This is a NEW key, deliberately separate from the legacy [emoji] field
+     * above — that one is a round-trip holder for a rolled-back feature and is
+     * never serialized, so reusing it would resurrect the old semantics.
+     *
+     * [T-android-soul-icon-sidecar] In MEMORY this is always the data URI (or
+     * an emoji, or empty) — that has not changed. On DISK the bytes now live
+     * in a `SOUL.icon.png` sidecar and the frontmatter holds only its name;
+     * see [SoulStore.iconFileLocation] for why, and for why the two objections
+     * this comment used to record (backup coverage, sync) do not hold.
+     */
+    val icon: String,
     val style: String,
     /** `"auto"`, `"zh"`, `"en"`, or any free-form tag. */
     val lang: String,
+    /**
+     * [PAR-261116-01] The user's own profile (name, what the assistant calls
+     * them, picture). Says nothing by default, so a file without the lines
+     * stays byte for byte what it was. A caller that builds a new metadata
+     * from parts must carry this over, or the profile is lost on save.
+     */
+    val user: SoulUserProfile = SoulUserProfile(),
 ) {
     /**
      * The emoji the user actually sees in Settings preview + chat bubble
@@ -67,6 +90,7 @@ data class SoulMetadata(
             // survives in an old user-authored SOUL.md; the next save drops
             // it on disk too.
             emoji = "",
+            icon = "",
             style = "",
             lang = "auto",
         )
@@ -102,26 +126,39 @@ object SoulMDParser {
 
         var name = SoulMetadata.DEFAULT.name
         var emoji = SoulMetadata.DEFAULT.emoji
+        var icon = SoulMetadata.DEFAULT.icon
         var style = SoulMetadata.DEFAULT.style
         var lang = SoulMetadata.DEFAULT.lang
+        // [PAR-261116-01] The six user-profile lines, values as written.
+        val userLines = HashMap<String, String>()
         for (raw in frontmatter) {
             val line = raw.trim()
             val colon = line.indexOf(':')
             if (colon <= 0) continue
+            // [T-android-soul-custom-icon] FIRST colon only. The `icon` value
+            // can be `data:image/png;base64,…`, which contains further colons —
+            // splitting on all of them would truncate the payload. (indexOf
+            // already gives the first; this comment exists so it stays that way.)
             val key = line.substring(0, colon).trim().lowercase()
             var value = line.substring(colon + 1).trim()
+            if (key in SoulUserProfile.FRONTMATTER_KEYS) {
+                // Read by SoulUserProfile.decode, which undoes its own escapes.
+                userLines[key] = value
+                continue
+            }
             if (value.length >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
                 value = value.substring(1, value.length - 1)
             }
             when (key) {
                 "name" -> if (value.isNotEmpty()) name = value
                 "emoji" -> if (value.isNotEmpty()) emoji = value
+                "icon" -> icon = value
                 "style" -> style = value
                 "lang" -> if (value.isNotEmpty()) lang = value
                 else -> Unit
             }
         }
-        return SoulFile(SoulMetadata(name, emoji, style, lang), body)
+        return SoulFile(SoulMetadata(name, emoji, icon, style, lang, SoulUserProfile.fromFrontmatter(userLines)), body)
     }
 
     /**
@@ -134,13 +171,25 @@ object SoulMDParser {
      * Old files containing `emoji: "..."` still parse cleanly (the value is
      * kept in memory for round-trip safety) but the line is dropped on the
      * next save, naturally migrating disk state to the new schema.
+     *
+     * [T-android-soul-custom-icon] `icon` is the one CONDITIONAL key: it is
+     * written only when non-empty, so a user who never set one keeps the
+     * existing 3-key file shape and clearing the icon removes the line
+     * outright rather than leaving `icon: ""` behind. It is emitted after
+     * `name` so an added icon shows as a clean one-line insert in sync diffs.
      */
     fun serialize(file: SoulFile): String {
         val sb = StringBuilder()
         sb.append("---\n")
         sb.append("name: \"").append(escape(file.metadata.name)).append("\"\n")
+        if (file.metadata.icon.isNotEmpty()) {
+            sb.append("icon: \"").append(escape(file.metadata.icon)).append("\"\n")
+        }
         sb.append("style: \"").append(escape(file.metadata.style)).append("\"\n")
         sb.append("lang: \"").append(escape(file.metadata.lang)).append("\"\n")
+        // [PAR-261116-01] The user's profile, after `lang` as on iOS: nothing
+        // at all for a user who never set one.
+        sb.append(file.metadata.user.frontmatterLines())
         sb.append("---\n\n")
         sb.append(file.body)
         if (!sb.endsWith("\n")) sb.append("\n")
@@ -152,19 +201,14 @@ object SoulMDParser {
 }
 
 /**
- * Result of a SOUL.md body length check. The hard limit depends on what
- * language the body is written in — Chinese / Japanese / Korean text is
- * information-dense per character so the cap is in chars, while English /
- * other Latin-alphabet text is capped by word count.
- *
- * Mirrors `SoulStore.isOverLimit(_:)` on iOS. The associated value carries
- * the observed magnitude and the matching cap so callers can surface a
- * precise "your body is N / max M" message.
+ * Result of a SOUL.md body length check under the unified token rule
+ * ([SoulStore.tokenCount]). Mirrors `SoulBodyLimitCheck` on iOS: the
+ * associated values carry the observed count and the cap so callers can show
+ * "N / M tokens".
  */
 sealed class SoulBodyLimitCheck {
     object Ok : SoulBodyLimitCheck()
-    data class OverLimitChinese(val chars: Int, val cap: Int) : SoulBodyLimitCheck()
-    data class OverLimitEnglish(val words: Int, val cap: Int) : SoulBodyLimitCheck()
+    data class OverLimit(val count: Int, val cap: Int) : SoulBodyLimitCheck()
 
     val isOverLimit: Boolean get() = this !is Ok
 }
@@ -184,63 +228,119 @@ object SoulStore {
     fun fileLocation(context: Context): File =
         File(File(context.filesDir, MEMORY_SUBDIR), FILE_NAME)
 
-    // -- Body length rules (language-aware) ----------------------------
-    //
-    // The personality body has a hard cap applied at every write surface
-    // (Settings UI Save button, minis-config writer, and the
-    // prompt-build-time fallback in `SystemPromptBuilder`). The cap is
-    // language-dependent: CJK text is information-dense per character so
-    // 1600 chars is the limit; Latin / mixed text gets a 1000-word cap.
-    // (T-soul-body-limit-2000 — both axes doubled from 800 / 500 to align
-    //  with iOS bumping its single 1000→2000 token cap.)
-    //
-    // CJK ratio of 30% switches the rule. A body whose CJK glyphs make up
-    // more than 30% of all unicode code points is treated as CJK-leaning
-    // and counted by character; anything at-or-below 30% is counted by
-    // word. 30% is the lowest watermark at which Chinese / Japanese
-    // clearly dominates — high enough to ignore stray CJK quotes or
-    // proper nouns in an English document, low enough that a majority-CJK
-    // paragraph with a few inline English terms still counts as CJK.
-
-    const val CJK_RATIO_THRESHOLD: Double = 0.3
-    const val CHINESE_CHAR_LIMIT: Int = 1600
-    const val ENGLISH_WORD_LIMIT: Int = 1000
+    /**
+     * [T-android-soul-icon-sidecar] The PNG holding the avatar's bytes, beside
+     * SOUL.md.
+     *
+     * A picked avatar is ~20 KB of base64. Held inline in the frontmatter it
+     * turns a small, human-readable persona file into one whose bulk is a
+     * single unreadable line: anything reading SOUL.md as text drags the
+     * payload along (a debug dump, a diff, a misread by minis-config could push
+     * 20 KB of base64 into a model's context), and a user opening SOUL.md in
+     * the file browser sees noise instead of their persona.
+     *
+     * The split exists ONLY at the disk boundary — [load] folds the sidecar
+     * back in and [save] writes it out, so `SoulMetadata.icon` still carries
+     * the data URI exactly as before and every consumer (the settings picker,
+     * SoulIcon.decode, minis-config's summary) is untouched.
+     *
+     * Two objections were recorded against this when the inline form was
+     * chosen, and both have since been checked and do not hold:
+     *   - Backup: `BackupExporter.exportMemory` walks the memory directory and
+     *     copies every file it finds, so a sibling PNG IS backed up.
+     *   - Sync: Android has no SOUL sync path at all (SoulV2 is iOS/iCloud).
+     */
+    fun iconFileLocation(context: Context): File =
+        File(File(context.filesDir, MEMORY_SUBDIR), SoulIcon.SIDECAR_NAME)
 
     /**
-     * Classify [body] under the language-aware length rules above. Empty
-     * / whitespace-only bodies always return [SoulBodyLimitCheck.Ok].
+     * [PAR-261116-01] The PNG holding the USER's picture, beside SOUL.md. Same
+     * name as on iOS (`SoulSidecars.userIcon`), so a backup moves between the
+     * two. Handled exactly like [iconFileLocation]: a data URI in memory, the
+     * file's name in the frontmatter.
      */
-    fun isOverLimit(body: String): SoulBodyLimitCheck {
-        val trimmed = body.trim()
-        if (trimmed.isEmpty()) return SoulBodyLimitCheck.Ok
+    const val USER_ICON_SIDECAR_NAME = "SOUL.user.icon.png"
 
-        var cjk = 0
-        var total = 0
+    fun userIconFileLocation(context: Context): File =
+        File(File(context.filesDir, MEMORY_SUBDIR), USER_ICON_SIDECAR_NAME)
+
+    // -- Body length rules (unified token count) ------------------------
+    //
+    // [FEAT-261107-02] (GH#499) The personality body has a single hard cap,
+    // applied at every write surface (Settings Save button, minis-config
+    // writer) and by the prompt-build-time fallback in `SystemPromptBuilder`,
+    // all through [isOverLimit]. It counts exactly like iOS
+    // `SoulStore.tokenCount` and Windows `chat::soul::token_count`:
+    //   - each CJK glyph or CJK punctuation mark = 1 token
+    //   - each whitespace-delimited run of other text = 1 token
+    //   - mixed text adds both kinds together
+    // The shared vectors in src/shared/test-vectors/soul_token_count.json are
+    // asserted on all three platforms.
+    //
+    // This replaces the earlier language-aware rule (1600 Chinese characters
+    // OR 1000 English words, picked by a 30% CJK ratio).
+
+    /**
+     * TEMPORARY 3000 (GH#499, FEAT-261107-02): same cap as iOS
+     * `SoulStore.bodyTokenLimit` and Windows `BODY_TOKEN_LIMIT`. An
+     * over-limit body is not loaded at all. Change all three together.
+     */
+    const val BODY_TOKEN_LIMIT: Int = 3000
+
+    /**
+     * Tokens in [body] under the unified rule (see above). Empty /
+     * whitespace returns 0. Walks code points, like iOS walks unicode scalars.
+     */
+    fun tokenCount(body: String): Int {
+        var count = 0
+        var inWord = false
         var i = 0
-        while (i < trimmed.length) {
-            val cp = trimmed.codePointAt(i)
-            total += 1
-            if (isCJKCodePoint(cp)) cjk += 1
+        while (i < body.length) {
+            val cp = body.codePointAt(i)
+            if (isCJKCodePoint(cp) || isCJKPunctuationCodePoint(cp)) {
+                // Close any open word, then count the CJK glyph itself.
+                if (inWord) { count += 1; inWord = false }
+                count += 1
+            } else if (isSwiftWhitespaceOrNewline(cp)) {
+                if (inWord) { count += 1; inWord = false }
+            } else {
+                inWord = true
+            }
             i += Character.charCount(cp)
         }
-        val ratio = if (total > 0) cjk.toDouble() / total else 0.0
-        return if (ratio > CJK_RATIO_THRESHOLD) {
-            // Code-point count — closest analogue to iOS grapheme cluster
-            // count for the CJK ranges we care about (no combining marks
-            // / no flag emojis in Han/Kana/Hangul). Bytes / UTF-16 code
-            // units would over-count surrogate-pair CJK extensions.
-            val chars = trimmed.codePointCount(0, trimmed.length)
-            if (chars > CHINESE_CHAR_LIMIT) SoulBodyLimitCheck.OverLimitChinese(chars, CHINESE_CHAR_LIMIT)
-            else SoulBodyLimitCheck.Ok
-        } else {
-            // Whitespace-delimited word count. `split(Regex("\\s+"))` on
-            // a trimmed string collapses consecutive whitespace into a
-            // single delimiter.
-            val words = trimmed.split(Regex("\\s+")).count { it.isNotEmpty() }
-            if (words > ENGLISH_WORD_LIMIT) SoulBodyLimitCheck.OverLimitEnglish(words, ENGLISH_WORD_LIMIT)
-            else SoulBodyLimitCheck.Ok
-        }
+        if (inWord) count += 1
+        return count
     }
+
+    /**
+     * Classify [body] under the unified token rule. Empty / whitespace-only
+     * bodies always return [SoulBodyLimitCheck.Ok].
+     */
+    fun isOverLimit(body: String): SoulBodyLimitCheck {
+        val trimmed = body.trim { isSwiftWhitespaceOrNewline(it.code) }
+        if (trimmed.isEmpty()) return SoulBodyLimitCheck.Ok
+        val count = tokenCount(trimmed)
+        return if (count > BODY_TOKEN_LIMIT) SoulBodyLimitCheck.OverLimit(count, BODY_TOKEN_LIMIT)
+        else SoulBodyLimitCheck.Ok
+    }
+
+    /**
+     * Swift `CharacterSet.whitespacesAndNewlines` (what iOS splits and trims
+     * on): U+0009-U+000D, U+0085 and the Unicode separators Zs / Zl / Zp.
+     */
+    private fun isSwiftWhitespaceOrNewline(cp: Int): Boolean = when (cp) {
+        in 0x09..0x0D, 0x20, 0x85, 0xA0, 0x1680, in 0x2000..0x200A,
+        0x2028, 0x2029, 0x202F, 0x205F, 0x3000 -> true
+        else -> false
+    }
+
+    /**
+     * CJK punctuation a user perceives as a character (iOS
+     * `isCJKPunctuationScalar`): CJK Symbols and Punctuation, and Halfwidth
+     * and Fullwidth Forms.
+     */
+    private fun isCJKPunctuationCodePoint(cp: Int): Boolean =
+        cp in 0x3000..0x303F || cp in 0xFF00..0xFFEF
 
     /**
      * True if [cp] belongs to any CJK Unified Ideograph or Kana / Hangul
@@ -323,10 +423,82 @@ lang: "auto"
         val file = fileLocation(context)
         if (!file.exists()) return null
         return try {
-            SoulMDParser.parse(file.readText())
+            val parsed = SoulMDParser.parse(file.readText())
+            parsed.copy(
+                metadata = parsed.metadata.copy(
+                    icon = resolveIconForRead(context, parsed.metadata.icon),
+                    user = resolveUserIconForRead(context, parsed.metadata.user),
+                ),
+            )
         } catch (t: Throwable) {
             AppLogger.warning(TAG, "SOUL.md load failed: ${t.message}")
             null
+        }
+    }
+
+    /**
+     * [T-android-soul-icon-sidecar] Turn a stored `icon:` value into the form
+     * every consumer expects — a data URI, an emoji, or empty.
+     *
+     * Three shapes reach here and all three must keep working, because SOUL.md
+     * travels between builds and platforms:
+     *   - the sidecar filename  -> read the PNG, return a data URI
+     *   - an inline data URI    -> return as-is (written by an older build, or
+     *                              by a platform that has not moved yet)
+     *   - an emoji / empty      -> return as-is
+     *
+     * A sidecar reference whose file is missing resolves to "" rather than
+     * leaving the literal filename in `icon`: downstream that string would be
+     * classified as unsupported and shown as a broken value, whereas "" is the
+     * well-defined "no icon, use the default sparkle".
+     */
+    private fun resolveIconForRead(context: Context, raw: String): String {
+        if (!SoulIcon.isSidecarRef(raw)) return raw
+        val png = runCatching { iconFileLocation(context).takeIf { it.isFile }?.readBytes() }.getOrNull()
+        if (png == null || png.isEmpty()) {
+            AppLogger.warning(TAG, "SOUL icon sidecar missing or unreadable — treating as no icon")
+            return ""
+        }
+        return SoulIcon.dataUri(png)
+    }
+
+    /**
+     * [PAR-261116-01] The user's picture as consumers expect it: the sidecar's
+     * name becomes the PNG as a data URI; an emoji, an inline data URI (another
+     * platform's file) and a cleared field pass through. A name whose file is
+     * missing reads as no picture, with the field's time kept.
+     */
+    private fun resolveUserIconForRead(context: Context, user: SoulUserProfile): SoulUserProfile {
+        val icon = user.icon ?: return user
+        if (icon.value.trim() != USER_ICON_SIDECAR_NAME) return user
+        val png = runCatching { userIconFileLocation(context).takeIf { it.isFile }?.readBytes() }.getOrNull()
+        if (png == null || png.isEmpty()) {
+            AppLogger.warning(TAG, "user icon sidecar missing or unreadable - treating as no picture")
+            return user.copy(icon = icon.copy(value = ""))
+        }
+        return user.copy(icon = icon.copy(value = SoulIcon.dataUri(png)))
+    }
+
+    /**
+     * [PAR-261116-01] Write (or remove) the user's sidecar to match the
+     * profile, and return the profile as it goes into the frontmatter. A
+     * failed write keeps the picture inline rather than losing it.
+     */
+    private fun persistUserIconSidecar(context: Context, user: SoulUserProfile): SoulUserProfile {
+        val sidecar = userIconFileLocation(context)
+        val icon = user.icon
+        val png = icon?.value?.let { SoulIcon.pngBytes(it) }
+        if (icon == null || png == null) {
+            if (icon?.value?.trim() != USER_ICON_SIDECAR_NAME) runCatching { sidecar.delete() }
+            return user
+        }
+        return runCatching {
+            sidecar.parentFile?.mkdirs()
+            sidecar.writeBytes(png)
+            user.copy(icon = icon.copy(value = USER_ICON_SIDECAR_NAME))
+        }.getOrElse {
+            AppLogger.warning(TAG, "user icon sidecar write failed (${it.message}) - storing inline")
+            user
         }
     }
 
@@ -334,7 +506,17 @@ lang: "auto"
     fun save(context: Context, file: SoulFile) {
         val target = fileLocation(context)
         target.parentFile?.mkdirs()
-        val text = SoulMDParser.serialize(file)
+        // [T-android-soul-icon-sidecar] Move the bytes out to the sidecar and
+        // store its NAME in the frontmatter. What goes on disk changes; what
+        // callers hold in memory does not — `file` is untouched, and the
+        // cached metadata below still carries the data URI.
+        val onDisk = file.copy(
+            metadata = file.metadata.copy(
+                icon = persistIconSidecar(context, file.metadata.icon),
+                user = persistUserIconSidecar(context, file.metadata.user),
+            ),
+        )
+        val text = SoulMDParser.serialize(onDisk)
         val tmp = File(target.parentFile, "${target.name}.tmp")
         tmp.writeText(text)
         if (!tmp.renameTo(target)) {
@@ -345,6 +527,36 @@ lang: "auto"
             tmp.delete()
         }
         _cachedMetadata.value = file.metadata
+    }
+
+    /**
+     * [T-android-soul-icon-sidecar] Write (or clear) the sidecar to match
+     * [icon], and return the value that should go in the frontmatter.
+     *
+     * Falls back to storing the icon INLINE when the sidecar cannot be written.
+     * That is deliberate: a disk error must cost the user a tidy file, never
+     * their avatar. Returning the filename after a failed write would point the
+     * frontmatter at a file that does not exist, and the next load would
+     * resolve it to "" — silently losing the icon.
+     */
+    private fun persistIconSidecar(context: Context, icon: String): String {
+        val sidecar = iconFileLocation(context)
+        val png = SoulIcon.pngBytes(icon)
+        if (png == null) {
+            // Emoji, empty, or already a sidecar ref: no image bytes to keep.
+            // Remove a stale sidecar so clearing the icon does not leave the
+            // previous avatar's bytes orphaned on disk.
+            if (!SoulIcon.isSidecarRef(icon)) runCatching { sidecar.delete() }
+            return icon
+        }
+        return runCatching {
+            sidecar.parentFile?.mkdirs()
+            sidecar.writeBytes(png)
+            SoulIcon.SIDECAR_NAME
+        }.getOrElse {
+            AppLogger.warning(TAG, "SOUL icon sidecar write failed (${it.message}) — storing inline")
+            icon
+        }
     }
 
     /**
@@ -455,16 +667,19 @@ object SystemPromptBuilder {
         val style = (file?.metadata?.style ?: "").trim()
 
         val identity = IDENTITY_TEMPLATE.replace("{name}", name)
-        val identityTrimmed = identity.trimEnd()
+        // [PAR-261116-01] The user's name on its own line right after the
+        // identity sentence (iOS FEAT-261114-17 phase 2). Empty for a user
+        // without a name: the prompt is then byte for byte what it was.
+        val identityTrimmed = identity.trimEnd() + userAddressLine(file?.metadata?.user)
 
         // [T-soul-hint] Fixed hint telling the model how SOUL fields can be
         // changed. Always appended (with or without a personality body) so
         // the model never says "I can't change my personality". This hint
         // is system-owned text and is NOT counted against the user-facing
-        // SOUL body length limit (#356 / 1000 EN words / 1600 CN chars).
+        // SOUL body length limit (#356 / 3000 tokens, TEMPORARY - GH#499).
         val soulEditHint =
             "---\n" +
-            "SOUL.md fields (name / style / lang / body) can be edited two ways:\n" +
+            "SOUL.md fields (name / icon / style / lang / body) can be edited two ways:\n" +
             "1. Tool: call `minis-config` to propose changes (user must approve).\n" +
             "2. UI: ask the user to go to Settings → Soul to edit directly.\n" +
             "Pick whichever the user finds easier in context. Do not say you cannot change your personality."
@@ -490,7 +705,7 @@ object SystemPromptBuilder {
             return identityTrimmed + styleBlock(style) + "\n\n" + soulEditHint + "\n\n"
         }
 
-        // Reject (NOT truncate) bodies that exceed the language-aware
+        // Reject (NOT truncate) bodies that exceed the token
         // limit. The old head/tail truncation silently dropped half the
         // user's text — falling back to identity-only is the safer
         // signal: the user notices the personality isn't taking effect,
@@ -500,7 +715,7 @@ object SystemPromptBuilder {
         // this rule existed (or via shell / another device).
         val check = SoulStore.isOverLimit(trimmed)
         if (check.isOverLimit) {
-            AppLogger.warning(TAG, "personality body is over the language-aware limit ($check) — falling back to identity-only system prompt.")
+            AppLogger.warning(TAG, "personality body is over the token limit ($check) — falling back to identity-only system prompt.")
             return identityTrimmed + styleBlock(style) + "\n\n" + soulEditHint + "\n\n"
         }
 
@@ -516,6 +731,18 @@ object SystemPromptBuilder {
             soulEditHint +
             "\n\n"
     }
+
+    /**
+     * [PAR-261116-01] "The user's name is ..." as its own line, or "" when the
+     * profile has no name (`user_call`, else `user_name`). Same sentence as iOS.
+     */
+    fun userAddressLine(user: SoulUserProfile?): String {
+        val name = user?.addressName(::scrubInjections) ?: return ""
+        return "\nThe user's name is $name. Use it naturally when addressing them; do not overuse it."
+    }
+
+    /** [PAR-261116-01] The same cleaning for a name that is stored. */
+    fun scrubForStorage(s: String): String = scrubInjections(s)
 
     /**
      * Drop lines that look like an attempt to subvert the system prompt.

@@ -215,10 +215,53 @@ let minisDocumentExtensions: Set<String> = [
     "rtf", "rtfd",
 ]
 
+/// [T-minis-folder-link] Where the in-app file browser should be rooted for a
+/// resolved minis:// folder, and how to label that root: the namespace
+/// directory (`/var/minis/<host>`, or `/var/minis/mounts/<name>` for a user
+/// mount), so the breadcrumb reads like the path the agent wrote and the user
+/// can walk up to the namespace but not out of it. Mirrors the bases
+/// `resolveMinisFileURL` resolves against; when the folder is somehow not
+/// under the expected base, the browser is rooted at the folder itself.
+@MainActor
+func minisFolderBrowseRoot(url: URL, resolved: URL, sessionId: String?) -> (root: URL, label: String) {
+    let host = url.host ?? ""
+    let components = url.path.split(separator: "/").map(String.init)
+    var label = "/var/minis/\(host)"
+    let base: URL?
+    switch host {
+    case "skills": base = AIChatViewModel.minisSkillsPersistentDir
+    case "memory": base = AIChatViewModel.minisMemoryPersistentDir
+    case "shared": base = AIChatViewModel.minisSharedPersistentDir
+    case "mounts":
+        if let name = components.first {
+            label += "/\(name)"
+            base = MountedFoldersManager.shared.resolvedURL(forName: name)
+        } else {
+            base = nil
+        }
+    default:
+        base = (sessionId ?? AIChatViewModel.activeSessionId).map {
+            AIChatViewModel.minisPersistentBase
+                .appendingPathComponent($0, isDirectory: true)
+                .appendingPathComponent(host, isDirectory: true)
+        }
+    }
+    let folderPath = resolved.standardized.path
+    if let base, folderPath == base.standardized.path || folderPath.hasPrefix(base.standardized.path + "/") {
+        return (base, label)
+    }
+    return (resolved, resolved.lastPathComponent)
+}
+
 /// Resolve a minis:// URL to a host filesystem URL.
 /// Maps directly to persistent storage: Library/MinisChat/minis/<sessionId>/<subdir>/<path>
 /// No dependency on iSH boot or bind mounts.
-func resolveMinisFileURL(url: URL) -> URL? {
+///
+/// [T-minisurl-wrong-active-session] Pass `sessionId` when the caller knows
+/// which session owns the reference (e.g. a link tapped inside a specific
+/// chat) — the `activeSessionId` fallback is the frontmost-UI session and can
+/// briefly diverge during session switches or concurrent background runs.
+func resolveMinisFileURL(url: URL, sessionId: String? = nil) -> URL? {
     guard let host = url.host else {
         minisLogger.warning("[ResolveMinisURL] no host in URL: \(url.absoluteString)")
         return nil
@@ -229,8 +272,8 @@ func resolveMinisFileURL(url: URL) -> URL? {
 
     let fm = FileManager.default
 
-    // Primary: resolve via active session → persistent directory
-    if let sid = AIChatViewModel.activeSessionId {
+    // Primary: resolve via the owning session → persistent directory
+    if let sid = sessionId ?? AIChatViewModel.activeSessionId {
         for subPath in subPaths {
             let persistURL = AIChatViewModel.minisPersistentBase
                 .appendingPathComponent(sid, isDirectory: true)
@@ -262,6 +305,24 @@ func resolveMinisFileURL(url: URL) -> URL? {
     // User-mounted external folders: minis://mounts/<name>/<path>
     // → resolve <name> through MountedFoldersManager, then append <path>.
     if host == "mounts" {
+        // [T-netmount-p2] A network disk has no local file: use its local
+        // copy. On the main thread (reached from `body`) only an existing
+        // copy is returned — fetching would block on the network; the async
+        // image load, off main, fetches it.
+        for subPath in subPaths {
+            guard case .remote(let entry, let inner) = NetworkMountRoute.route(forGuestPath: "/var/minis/mounts/" + subPath) else {
+                continue
+            }
+            let copy = NetworkMountIO.copyURL(entry, path: inner)
+            if Thread.isMainThread {
+                return fm.fileExists(atPath: copy.path) ? copy : nil
+            }
+            if case .success(let url) = NetworkMountIO.fetchCopy(entry, path: inner, limit: 64 << 20) {
+                minisLogger.info("[MinisImage][Resolve] \(url.absoluteString) → network disk \(entry.name) copy")
+                return url
+            }
+            return nil
+        }
         for subPath in subPaths {
             let pieces = subPath.split(separator: "/", maxSplits: 1)
             guard let mountName = pieces.first.map(String.init) else { continue }
@@ -642,7 +703,7 @@ private struct MinisImageView: View {
             }
         } else if let url {
             // Fall through to default async loading for non-minis URLs
-            let maxH = UIScreen.main.bounds.height / 2
+            let maxH = SceneMetrics.bounds.height / 2
             AsyncImage(url: url) { phase in
                 switch phase {
                 case .success(let image):
@@ -671,7 +732,7 @@ private struct MinisImageView: View {
 
     @ViewBuilder
     private func minisImageContent(url: URL) -> some View {
-        let maxH = UIScreen.main.bounds.height / 2
+        let maxH = SceneMetrics.bounds.height / 2
         if let image = loadedImage {
             Image(uiImage: image)
                 .resizable()
@@ -684,7 +745,8 @@ private struct MinisImageView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .onTapGesture { showFullscreen = true }
                 .fullScreenCover(isPresented: $showFullscreen) {
-                    ImagePreviewView(image: image)
+                    // [T-image-save-original] Export the file, not this 2048-px bitmap.
+                    ImagePreviewView(image: image, source: .markdown(url.absoluteString))
                 }
         } else {
             // Fixed-height placeholder prevents layout jumps when LazyVStack recycles
@@ -782,7 +844,7 @@ struct MinisImageFilePreviewView: View {
 
     var body: some View {
         if let image = loadedImage {
-            ImagePreviewView(image: image)
+            ImagePreviewView(image: image, source: .file(fileURL))
         } else {
             ZStack {
                 Color.black.ignoresSafeArea()
@@ -828,6 +890,31 @@ struct PreviewTitleToggle: View {
             .truncationMode(.middle)
             .contentShape(Rectangle())
             .onTapGesture { showFullPath.toggle() }
+    }
+}
+
+/// [FEAT-261022-02] One-tap "Copy All" for the text / markdown file previews.
+/// The text view can be selected, but selecting a whole long file by hand is
+/// impractical, so users went through Share to get the text out. The icon
+/// turns into a checkmark for a moment as the confirmation.
+struct PreviewCopyAllButton: View {
+    let text: String
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string = text
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            copied = true
+            Task {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                copied = false
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+        }
+        .disabled(text.isEmpty)
+        .accessibilityLabel(copied ? AppLocalized("Copied") : AppLocalized("Copy All"))
     }
 }
 
@@ -889,16 +976,21 @@ struct MinisTextPreviewView: View {
                 ToolbarItem(placement: .principal) {
                     PreviewTitleToggle(fileURL: fileURL, showFullPath: $showFullPath)
                 }
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    // [FEAT-261108-03 G12] Collapse into a floating window.
+                    if FloatingWindowStore.shared.canFloatInActiveChat {
+                        FloatingDocumentButton(fileURL: fileURL, form: .text, sessionId: nil) { dismiss() }
+                    }
+                    PreviewCopyAllButton(text: isLoading ? "" : text)
                     Menu {
                         Button {
                             PrintHelper.printText(text, jobName: fileURL.lastPathComponent)
                         } label: {
-                            Label(String(localized: "Print"), systemImage: "printer")
+                            Label(AppLocalized("Print"), systemImage: "printer")
                         }
                         .disabled(text.isEmpty)
                         Button { showShareSheet = true } label: {
-                            Label(String(localized: "Share"), systemImage: "square.and.arrow.up")
+                            Label(AppLocalized("Share"), systemImage: "square.and.arrow.up")
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
@@ -977,13 +1069,95 @@ struct WideSheetSizingModifier: ViewModifier {
     }
 }
 
+// BEGIN MarkdownPreviewLink
+/// [T-md-preview-links] Where a link tapped inside a markdown FILE preview
+/// points. The chat's own handler (AIChatView.handleMinisURLTap) is not in
+/// scope inside the preview sheet, so without this a `minis://workspace/…`
+/// link went to the system (DeepLinkRouter drops the unknown host) and a
+/// relative `docs/guide.md` link had no scheme to go anywhere.
+enum MarkdownPreviewLinkTarget: Equatable {
+    /// http(s), mailto, … — let the system open it.
+    case external
+    /// Same-document anchor (`#section`) or nothing to open.
+    case ignore
+    /// An existing local file or folder.
+    case file(URL)
+    /// Resolved to a path that does not exist; carries a display name.
+    case missing(String)
+}
+
+enum MarkdownPreviewLink {
+    /// - documentURL: the local file of the markdown being shown; relative
+    ///   links resolve against its folder, as in any markdown viewer.
+    /// - resolveMinis: maps a `minis://scope/path` URL to a local file
+    ///   (session-scoped), nil when it does not exist.
+    /// - rootfsRoot: host folder that a guest absolute path (`/etc/x`) lives under.
+    /// - exists: file-existence check (injected for tests).
+    static func target(for url: URL,
+                       documentURL: URL,
+                       resolveMinis: (URL) -> URL?,
+                       rootfsRoot: URL,
+                       exists: (URL) -> Bool) -> MarkdownPreviewLinkTarget {
+        let scheme = url.scheme?.lowercased()
+        if scheme == "minis" {
+            if let local = resolveMinis(url) { return .file(local) }
+            return .missing(displayName(url))
+        }
+        if scheme == "file" {
+            return exists(url) ? .file(url) : .missing(displayName(url))
+        }
+        if scheme != nil { return .external }
+
+        // Scheme-less: a path relative to the document, or a guest absolute path.
+        let rawPath = url.path
+        if rawPath.isEmpty { return .ignore }
+        if rawPath.hasPrefix("/var/minis/") {
+            let rest = String(rawPath.dropFirst("/var/minis/".count))
+            let encoded = rest.split(separator: "/", omittingEmptySubsequences: false)
+                .map { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
+                .joined(separator: "/")
+            guard !rest.isEmpty, let minis = URL(string: "minis://" + encoded) else {
+                return .missing(displayName(url))
+            }
+            if let local = resolveMinis(minis) { return .file(local) }
+            return .missing(displayName(url))
+        }
+        let local: URL
+        if rawPath.hasPrefix("/") {
+            local = rootfsRoot.appendingPathComponent(String(rawPath.dropFirst())).standardizedFileURL
+        } else {
+            local = documentURL.deletingLastPathComponent()
+                .appendingPathComponent(rawPath).standardizedFileURL
+        }
+        return exists(local) ? .file(local) : .missing(displayName(url))
+    }
+
+    private static func displayName(_ url: URL) -> String {
+        let name = url.lastPathComponent
+        return name.isEmpty || name == "/" ? url.absoluteString : name
+    }
+}
+// END MarkdownPreviewLink
+
 struct MinisMarkdownPreviewView: View {
     let fileURL: URL
+    /// Session that owns the document, for resolving `minis://` links in it.
+    var sessionId: String? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var markdownContent: String = ""
     @State private var isLoading = true
     @State private var showShareSheet = false
     @State private var showFullPath = false
+    /// Markdown documents opened from links, newest last; the shown document
+    /// is the last one (or `fileURL`). Back pops one.
+    @State private var history: [URL] = []
+    @State private var linkedTextFile: URL?
+    @State private var linkedHTMLFile: URL?
+    @State private var linkedImageFile: URL?
+    @State private var linkedDocument: URL?
+    @State private var missingLinkName: String?
+
+    private var currentURL: URL { history.last ?? fileURL }
 
     var body: some View {
         NavigationView {
@@ -999,35 +1173,53 @@ struct MinisMarkdownPreviewView: View {
                     // LazyVStack segments so we don't trip CALayer's
                     // backing-store ceiling.
                     PaginatedMarkdownView(markdown: markdownContent)
+                        .id(currentURL)
+                        .environment(\.openURL, OpenURLAction { url in
+                            handleLink(url)
+                        })
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
+                ToolbarItemGroup(placement: .cancellationAction) {
                     Button { dismiss() } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(ChatColors.secondaryText)
                     }
+                    if !history.isEmpty {
+                        Button {
+                            isLoading = true
+                            history.removeLast()
+                        } label: {
+                            Image(systemName: "chevron.backward")
+                        }
+                        .accessibilityLabel(AppLocalized("Back"))
+                    }
                 }
                 ToolbarItem(placement: .principal) {
-                    PreviewTitleToggle(fileURL: fileURL, showFullPath: $showFullPath)
+                    PreviewTitleToggle(fileURL: currentURL, showFullPath: $showFullPath)
                 }
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    // [FEAT-261108-03 G12] Collapse into a floating window.
+                    if FloatingWindowStore.shared.canFloatInActiveChat {
+                        FloatingDocumentButton(fileURL: fileURL, form: .markdown, sessionId: sessionId) { dismiss() }
+                    }
+                    PreviewCopyAllButton(text: isLoading ? "" : markdownContent)
                     Menu {
                         Button {
-                            PrintHelper.printText(markdownContent, jobName: fileURL.lastPathComponent)
+                            PrintHelper.printText(markdownContent, jobName: currentURL.lastPathComponent)
                         } label: {
-                            Label(String(localized: "Print"), systemImage: "printer")
+                            Label(AppLocalized("Print"), systemImage: "printer")
                         }
                         .disabled(markdownContent.isEmpty)
                         Button { showShareSheet = true } label: {
-                            Label(String(localized: "Share"), systemImage: "square.and.arrow.up")
+                            Label(AppLocalized("Share"), systemImage: "square.and.arrow.up")
                         }
                         Button {
                             VoiceOutputPlayer.shared.stopAll()
                             VoiceOutputPlayer.shared.enqueueSegmented(markdownContent, sessionId: VoiceOutputPlayer.manualOwnerId)
                         } label: {
-                            Label(String(localized: "Read Aloud"), systemImage: "speaker.wave.2")
+                            Label(AppLocalized("Read Aloud"), systemImage: "speaker.wave.2")
                         }
                         .disabled(markdownContent.isEmpty)
                     } label: {
@@ -1036,25 +1228,101 @@ struct MinisMarkdownPreviewView: View {
                 }
             }
             .sheet(isPresented: $showShareSheet) {
-                MinisShareSheet(url: fileURL)
+                MinisShareSheet(url: currentURL)
+            }
+            .sheet(item: $linkedTextFile) { url in
+                MinisTextPreviewView(fileURL: url)
+            }
+            .sheet(item: $linkedHTMLFile) { url in
+                MinisHTMLPreviewView(fileURL: url)
+            }
+            .sheet(item: $linkedImageFile) { url in
+                MinisImageFilePreviewView(fileURL: url)
+            }
+            .quickLookPreview($linkedDocument)
+            .alert(
+                AppLocalized("File Not Found"),
+                isPresented: Binding(
+                    get: { missingLinkName != nil },
+                    set: { if !$0 { missingLinkName = nil } }
+                ),
+                presenting: missingLinkName
+            ) { _ in
+                Button(AppLocalized("OK"), role: .cancel) { missingLinkName = nil }
+            } message: { name in
+                Text(AppLocalized("\(name) is unavailable. It may have been deleted or moved."))
             }
         }
         .modifier(WideSheetSizingModifier())
-        // Re-read on in-place rewrite (mtime/size change), not just first
-        // appearance. [T-ios-file-preview-stale-cache]
-        .task(id: filePreviewFingerprint(fileURL)) {
+        // Re-read on in-place rewrite (mtime/size change) and on link
+        // navigation, not just first appearance. [T-ios-file-preview-stale-cache]
+        .task(id: filePreviewFingerprint(currentURL)) {
             await loadFileContent()
         }
     }
 
     private func loadFileContent() async {
-        let url = fileURL
+        let url = currentURL
         let content: String = await Task.detached(priority: .userInitiated) {
             (try? String(contentsOf: url, encoding: .utf8)) ?? "Unable to read file."
         }.value
         await MainActor.run {
+            guard url == currentURL else { return }
             markdownContent = content
             isLoading = false
+        }
+    }
+
+    /// [T-md-preview-links] Open a link tapped inside the document: another
+    /// markdown file replaces the page (Back returns), other local files open
+    /// in their own preview, web links go to the system.
+    private func handleLink(_ url: URL) -> OpenURLAction.Result {
+        let sid = sessionId
+        let target = MarkdownPreviewLink.target(
+            for: url,
+            documentURL: currentURL,
+            resolveMinis: { AIChatViewModel.resolveMinisURL($0, sessionId: sid) },
+            rootfsRoot: RootfsManager.shared.dataPath,
+            exists: { FileManager.default.fileExists(atPath: $0.path) })
+        minisLogger.info("[MinisLink] md-preview tap \(url.absoluteString) → \(target)")
+        switch target {
+        case .external:
+            return .systemAction
+        case .ignore:
+            return .handled
+        case .missing(let name):
+            missingLinkName = name.removingPercentEncoding ?? name
+            return .handled
+        case .file(let local):
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: local.path, isDirectory: &isDir), isDir.boolValue {
+                // A folder has no preview of its own here; the chat's link
+                // handler is where folders open in the file browser.
+                return .handled
+            }
+            let ext = local.pathExtension.lowercased()
+            if minisMarkdownExtensions.contains(ext) {
+                guard local.standardizedFileURL != currentURL.standardizedFileURL else { return .handled }
+                isLoading = true
+                history.append(local)
+            } else if minisTextExtensions.contains(ext) {
+                linkedTextFile = local
+            } else if minisHTMLExtensions.contains(ext) {
+                linkedHTMLFile = local
+            } else if minisImageExtensions.contains(ext) {
+                linkedImageFile = local
+            } else {
+                // [T-ios-ql-save-to-files-assert] QuickLook previews a private copy.
+                Task { @MainActor in
+                    let safe = await Task.detached(priority: .userInitiated) { QuickLookSnapshot.prepare(local) }.value
+                    if let safe {
+                        linkedDocument = safe
+                    } else {
+                        missingLinkName = local.lastPathComponent
+                    }
+                }
+            }
+            return .handled
         }
     }
 }
@@ -1072,22 +1340,38 @@ struct MinisHTMLPreviewView: View {
     @State private var desktopMode: Bool = false
 
     @State private var showFullPath = false
+    /// [FEAT-261108-03] A long pull-down floats the page (FloatingPullRules).
+    @StateObject private var pull = FloatingSheetPullState()
 
-    init(fileURL: URL, onExpand: ((WebViewHolder) -> Void)? = nil) {
+    /// [FEAT-261108-03 G10] `holder`: a floating window's page, opened again
+    /// from its icon - the same web view, no reload.
+    init(fileURL: URL, onExpand: ((WebViewHolder) -> Void)? = nil, holder: WebViewHolder? = nil) {
         self.fileURL = fileURL
         self.onExpand = onExpand
-        _holder = StateObject(wrappedValue: WebViewHolder(url: fileURL, localFile: true))
+        _holder = StateObject(wrappedValue: holder ?? WebViewHolder(url: fileURL, localFile: true))
     }
 
     var body: some View {
         NavigationView {
             ReusableWebView(webView: holder.webView)
+                // [FIX-261102-06] A page that drags (a 3D view, a map) keeps
+                // the drag; this preview had no arbitration, so pulling down
+                // on it closed the sheet. See SheetPullRules.
+                .background(
+                    WebViewDismissArbiterGate(holder: holder)
+                        .frame(width: 0, height: 0)
+                )
                 .onAppear { holder.startIfNeeded() }
+                // [FEAT-261108-03] Pull down to float (see MinisLinkPreviewView).
+                .background(FloatingSheetPullGate(state: pull).frame(width: 0, height: 0))
+                .overlay(alignment: .top) { FloatingPullHint(hint: pull.hint).padding(.top, 52) }
+                .onDisappear { if pull.consumeFloatOnDismiss() { floatAfterPull() } }
+                .onAppear { pull.onArmedButStayed = { floatPage() } }
                 .ignoresSafeArea()
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button { dismiss() } label: {
+                        Button { pull.disarm(); dismiss() } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(ChatColors.secondaryText)
                         }
@@ -1106,6 +1390,14 @@ struct MinisHTMLPreviewView: View {
                             .contentShape(Rectangle())
                             .onTapGesture { showFullPath.toggle() }
                     }
+                    if FloatingWindowStore.shared.canFloatInActiveChat {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button { floatPage() } label: {
+                                Image(systemName: "pip.enter")
+                            }
+                            .accessibilityLabel(AppLocalized("Floating Window"))
+                        }
+                    }
                     ToolbarItem(placement: .primaryAction) {
                         WebPreviewMoreMenu(
                             url: fileURL,
@@ -1114,7 +1406,8 @@ struct MinisHTMLPreviewView: View {
                             desktopMode: $desktopMode,
                             showShareSheet: $showShareSheet,
                             onExpand: { onExpand?(holder) },
-                            onAddToHomeScreen: { showAddToHomeSheet = true }
+                            onAddToHomeScreen: { showAddToHomeSheet = true },
+                            onFloat: FloatingWindowStore.shared.canFloatInActiveChat ? { floatPage() } : nil
                         )
                     }
                 }
@@ -1133,66 +1426,89 @@ struct MinisHTMLPreviewView: View {
         .presentationDragIndicator(.hidden)
         .preferredColorScheme(appearanceMode == 1 ? .light : appearanceMode == 2 ? .dark : nil)
     }
+
+    /// [FEAT-261108-03] The sheet goes away and the same web view moves into
+    /// a floating window.
+    private func floatPage() {
+        let content = FloatingWebContent(holder: holder, url: fileURL, isLocalFile: true)
+        if FloatingWindowStore.shared.openInActiveChat(content, after: 0.45) { dismiss() }
+    }
+
+    /// The sheet was pulled away: it is already gone, so the page moves now.
+    private func floatAfterPull() {
+        let content = FloatingWebContent(holder: holder, url: fileURL, isLocalFile: true)
+        FloatingWindowStore.shared.openInActiveChat(content, after: 0.1)
+    }
 }
 
+
+// BEGIN QuickLookSnapshot
+/// [T-ios-ql-save-to-files-assert] The file handed to a full-screen QuickLook
+/// preview. QuickLook's own "Save to Files" builds a
+/// UIDocumentPickerViewController for the item's URL, and UIKit asserts
+/// (abort, crash point CZZvVhy8qs_ZoybsEVk8ya, 1.16(3), iOS 18.6) when that URL
+/// is no longer exportable - the file was deleted or rewritten while the
+/// preview stayed open, or the path is a symlink into the rootfs. QuickLook
+/// gets a private copy instead: a regular file in Caches that nothing else
+/// touches for as long as the preview can be open. APFS clones it, so the
+/// copy is instant on the same volume. Call it off the main thread: on a
+/// user-mounted folder the stat and the copy can be FileProvider round-trips.
+enum QuickLookSnapshot {
+    /// Snapshot folders kept; older ones are removed when a new one is made.
+    /// More than any number of previews that can be open at once.
+    static let keep = 4
+
+    static var defaultRoot: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ql-preview", isDirectory: true)
+    }
+
+    /// nil when `url` is not a readable regular file (missing, a folder).
+    /// Falls back to the resolved original when the copy fails.
+    static func prepare(_ url: URL, root: URL = defaultRoot) -> URL? {
+        let fm = FileManager.default
+        let real = url.resolvingSymlinksInPath()
+        var isDir: ObjCBool = false
+        guard real.isFileURL, fm.fileExists(atPath: real.path, isDirectory: &isDir), !isDir.boolValue,
+              fm.isReadableFile(atPath: real.path) else { return nil }
+        let dir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            // The name the user opened, not a symlink target's name.
+            let copy = dir.appendingPathComponent(url.lastPathComponent)
+            try fm.copyItem(at: real, to: copy)
+            prune(root: root, keeping: dir)
+            return copy
+        } catch {
+            try? fm.removeItem(at: dir)
+            return real
+        }
+    }
+
+    /// Removes all but the newest `keep` snapshot folders; never `keeping`.
+    static func prune(root: URL, keeping: URL) {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey]) else { return }
+        let created = { (u: URL) -> Date in
+            (try? u.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+        }
+        let others = dirs.filter { $0.standardizedFileURL != keeping.standardizedFileURL }
+            .sorted { created($0) > created($1) }
+        for old in others.dropFirst(max(0, keep - 1)) {
+            try? fm.removeItem(at: old)
+        }
+    }
+}
+// END QuickLookSnapshot
 
 // MARK: - minis:// Document Preview
-
-import QuickLook
-
-struct MinisDocumentPreviewView: UIViewControllerRepresentable {
-    let fileURL: URL
-
-    func makeUIViewController(context: Context) -> UINavigationController {
-        let controller = QLPreviewController()
-        controller.dataSource = context.coordinator
-        context.coordinator.controller = controller
-        return UINavigationController(rootViewController: controller)
-    }
-
-    func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {
-        // [T-ios-file-preview-stale-cache] QLPreviewController caches a
-        // rendered representation keyed by URL. When the agent rewrites the
-        // file in place (same path, new bytes) the controller can keep showing
-        // the earlier render. If the on-disk fingerprint (mtime/size) has
-        // changed since we last rendered, force a reloadData() so QuickLook
-        // re-reads the file. Cheap stat; only reloads on an actual change.
-        let fp = context.coordinator.currentFingerprint()
-        if fp != context.coordinator.lastFingerprint {
-            context.coordinator.lastFingerprint = fp
-            context.coordinator.controller?.reloadData()
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(fileURL: fileURL)
-    }
-
-    class Coordinator: NSObject, QLPreviewControllerDataSource {
-        let fileURL: URL
-        weak var controller: QLPreviewController?
-        var lastFingerprint: String
-
-        init(fileURL: URL) {
-            self.fileURL = fileURL
-            self.lastFingerprint = ""
-            super.init()
-            self.lastFingerprint = currentFingerprint()
-        }
-
-        /// mtime+size fingerprint of the file on disk, aligned with
-        /// minisMediaCacheKey's stat-based approach.
-        func currentFingerprint() -> String {
-            var st = stat()
-            guard stat(fileURL.path, &st) == 0 else { return "" }
-            return "\(st.st_size)|\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
-        }
-
-        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
-
-        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
-            fileURL as QLPreviewItem
-        }
-    }
-}
+//
+// Documents (pdf / Office / iWork / rtf) are presented from AIChatView via
+// SwiftUI's `.quickLookPreview($previewDocumentFile)` — see
+// [T-ios-office-preview-toolbar] there. The previous
+// UIViewControllerRepresentable wrapper (a bare QLPreviewController inside a
+// .sheet) never got QuickLook's system chrome: inside a sheet QL is a child
+// of the hosting controller, so no Done and no Share were installed. Its
+// [T-ios-file-preview-stale-cache] reloadData() workaround is obsolete with
+// the native presentation, which builds a fresh preview per open.
 

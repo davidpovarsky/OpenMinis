@@ -6,17 +6,27 @@
 //
 
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 struct RootfsManagementView: View {
     @StateObject private var viewModel = RootfsManagementViewModel()
     @State private var showFileBrowser = false
 
     var body: some View {
-        List {
+        SettingsList {
             Section("Status") {
                 HStack {
-                    Text("Installed")
+                    // The label used to be a hardcoded Text("Installed"), which
+                    // read as a claim rather than a field name: with no rootfs
+                    // present the row said "Installed ❌", contradicting both the
+                    // icon and the "Install Rootfs" action right below it. Use a
+                    // neutral field name and put the state in the value.
+                    Text("Status")
                     Spacer()
+                    Text(viewModel.isInstalled ? "Installed" : "Not Installed")
+                        .foregroundStyle(.secondary)
                     Image(systemName: viewModel.isInstalled ? "checkmark.circle.fill" : "xmark.circle.fill")
                         .foregroundColor(viewModel.isInstalled ? .green : .red)
                 }
@@ -48,7 +58,7 @@ struct RootfsManagementView: View {
 
             if viewModel.isInstalled {
                 Section("Browse") {
-                    Button(action: { showFileBrowser = true }) {
+                    Button(action: browse) {
                         Label {
                             Text("Browse Files")
                         } icon: {
@@ -59,10 +69,34 @@ struct RootfsManagementView: View {
                                 .background(.blue, in: Circle())
                         }
                     }
+                    #if os(macOS)
+                    // The same folder in Finder, where it is a plain directory.
+                    Button {
+                        NSWorkspace.shared.open(RootfsManager.shared.dataPath)
+                    } label: {
+                        Label {
+                            Text("Show in Finder")
+                        } icon: {
+                            Image(systemName: "macwindow")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.white)
+                                .frame(width: 21, height: 21)
+                                .background(.gray, in: Circle())
+                        }
+                    }
+                    #endif
                 }
 
                 MirrorsSectionView()
             }
+
+            // [T-ios-aojit] AOT-compiled JIT images for the Shell Container.
+            if viewModel.isInstalled {
+                AOJITSettingsSection()
+            }
+
+            // [T-container-network-dns GH#396]
+            ContainerNetworkSection()
 
             Section("Actions") {
                 if !viewModel.isInstalled {
@@ -176,11 +210,23 @@ struct RootfsManagementView: View {
         } message: {
             Text("This will backup your /root directory, then reset the rootfs. You can restore the backup later.")
         }
+        #if os(iOS)
         .sheet(isPresented: $showFileBrowser) {
             NavigationStack {
                 FileBrowserView(rootPath: RootfsManager.shared.dataPath, rootLabel: "/")
             }
         }
+        #endif
+    }
+
+    /// iOS browses the rootfs in a sheet; the Mac in its own window
+    /// (src/macos/FileBrowser, task Y2).
+    private func browse() {
+        #if os(macOS)
+        FileBrowserWindow.show()
+        #else
+        showFileBrowser = true
+        #endif
     }
 }
 

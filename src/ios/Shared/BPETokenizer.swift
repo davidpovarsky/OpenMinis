@@ -1,5 +1,4 @@
 import Foundation
-import UIKit
 import os.log
 
 /// Singleton BPE tokenizer using cl100k_base vocabulary.
@@ -35,7 +34,7 @@ final class BPETokenizer: @unchecked Sendable {
     /// Uses a unified 32×32 = 1 token rule: `ceil(w/32) * ceil(h/32)`.
     /// Falls back to 1,000 tokens if dimensions cannot be determined.
     func countImageTokens(_ data: Data) -> Int {
-        guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else {
+        guard let image = PlatformImage(data: data), image.size.width > 0, image.size.height > 0 else {
             return 1_000 // conservative fallback
         }
         let w = image.size.width * image.scale
@@ -53,7 +52,7 @@ final class BPETokenizer: @unchecked Sendable {
         switch part {
         case .text(let text):
             return countTokens(text)
-        case .toolUse(_, let name, let input):
+        case .toolUse(_, let name, let input, _):
             // tool_use: name + JSON-serialized input
             var total = countTokens(name)
             if let data = try? JSONSerialization.data(withJSONObject: input),
@@ -61,7 +60,7 @@ final class BPETokenizer: @unchecked Sendable {
                 total += countTokens(json)
             }
             return total + 4 // overhead for tool_use structure
-        case .toolResult(_, let name, let content, _, let imageData, _, _, _):
+        case .toolResult(_, let name, let content, _, let imageData, _, _, _, _):
             var total = countTokens(name) + countTokens(content)
             if let imgData = imageData {
                 total += countImageTokens(imgData)

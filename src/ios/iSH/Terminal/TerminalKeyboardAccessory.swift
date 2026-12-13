@@ -32,6 +32,11 @@ struct TerminalKeyboardAccessory: View {
     /// (clears selection before feeding bytes to the emulator).
     var onPaste: () -> Void = {}
 
+    /// [T-terminal-copy-all] (Issue #451) Copy the whole terminal output
+    /// (scrollback + screen) to the pasteboard. Selecting a long output by
+    /// long-press is painful on a phone; this is the one-tap way.
+    var onCopyAll: () -> Void = {}
+
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
@@ -41,7 +46,7 @@ struct TerminalKeyboardAccessory: View {
                 // (external keyboard scenario), tapping Show re-focuses to
                 // bring up the software keyboard.
                 QuickCommandButton(
-                    label: softwareKeyboardVisible ? String(localized: "Hide") : String(localized: "Show"),
+                    label: softwareKeyboardVisible ? AppLocalized("Hide") : AppLocalized("Show"),
                     icon: softwareKeyboardVisible ? "keyboard.chevron.compact.down" : "keyboard"
                 ) {
                     if softwareKeyboardVisible {
@@ -62,8 +67,13 @@ struct TerminalKeyboardAccessory: View {
                 // Paste — reuses the same path the long-press edit menu uses
                 // (clears any lingering selection before feeding pasteboard
                 // bytes into the emulator, so rendering is not gated).
-                QuickCommandButton(label: String(localized: "Paste"), icon: "doc.on.clipboard") {
+                QuickCommandButton(label: AppLocalized("Paste"), icon: "doc.on.clipboard") {
                     onPaste()
+                }
+
+                // [T-terminal-copy-all] Beside Paste: the two pasteboard actions together.
+                QuickCommandButton(label: AppLocalized("Copy All"), icon: "doc.on.doc") {
+                    onCopyAll()
                 }
 
                 // Escape

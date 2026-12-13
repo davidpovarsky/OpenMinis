@@ -1,5 +1,4 @@
 import Foundation
-import UIKit
 
 private let logger = AppLogger(category: "AIChatVM")
 
@@ -11,6 +10,14 @@ extension AIChatViewModel {
 
     func ensureKernelBooted() {
         guard kernelStatus == .notBooted else { return }
+        // [FEAT-261107-03] Diagnostics switch: the shell runtime stays off.
+        // The chat works; shell commands fail with
+        // ISHCoordinatorError.disabledByDiagnostics.
+        if ISHKernel.isShellRuntimeDisabledForDiagnostics() {
+            logger.info("[KernelBoot] skipped - the shell runtime is off (diagnostics switch)")
+            kernelStatus = .booted
+            return
+        }
         kernelStatus = .booting
 
         Task {
@@ -44,6 +51,9 @@ extension AIChatViewModel {
                     MinisFsRouter.shared.installHook()
                 }
                 RootfsManager.shared.applyDefaultMountOverlay()
+                // [T-netmount-p2] Network mounts attach after boot; no network
+                // is touched until something reads them. Idempotent.
+                NetworkMountActivator.activateAll()
                 Task { @MainActor in MirrorSpeedTestViewModel.shared.autoDetectOnceIfNeeded() }
                 kernelStatus = .booted
                 let totalElapsed = (CFAbsoluteTimeGetCurrent() - bootStart) * 1000
@@ -59,21 +69,53 @@ extension AIChatViewModel {
 
     /// Queue the current input text as a prompt to be injected into the running agent loop.
     /// The message immediately appears in the chat with a dashed border (isQueued=true).
-    func enqueuePrompt() {
-        let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !attachments.isEmpty, isProcessing else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        let pendingAttachments = attachments
-        let prompt = QueuedPrompt(text: text, attachments: pendingAttachments)
+    /// - Parameter silent: [T-p0-programmatic-prompt] skip the tap haptic; set
+    ///   by `submitProgrammaticPrompt` for CLI / Shortcut / job origins.
+    /// - Parameter overrideText: [T-programmatic-prompt-no-composer] the prompt
+    ///   to queue, for callers that are not the composer. nil (the user's own
+    ///   tap) means "take the draft", which is also the only case that clears
+    ///   it. A programmatic caller passes its text here so the user's in-flight
+    ///   draft is never read, written, or cleared.
+    /// - Parameter overrideAttachments: [FIX-261018-07] the files that go with
+    ///   `overrideText`; a programmatic prompt never takes or clears the
+    ///   composer's staged attachments.
+    func enqueuePrompt(silent: Bool = false, deferUntilIdle: Bool = false,
+                       overrideText: String? = nil, overrideAttachments: [InputAttachment] = []) {
+        let usingComposer = overrideText == nil
+        let text = (overrideText ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
+        let pendingAttachments = usingComposer ? attachments : overrideAttachments
+        guard !text.isEmpty || !pendingAttachments.isEmpty, isProcessing else { return }
+        if !silent {
+            Haptics.impact(.light)
+        }
+        // [T-user-ask] §11.4: the user typing a new message while a question
+        // waits cancels that question (dismissed, superseded_by_user_message)
+        // and the message becomes the next turn. Job / programmatic prompts
+        // (silent or deferred) are not the user answering and leave it alone.
+        if !silent && !deferUntilIdle {
+            supersedePendingUserAsk()
+        }
+        // [T-paste-live-bubble-card] Same birth-time card plan as send(): the
+        // queued bubble keeps the [Pasted#N] literal in its text and is born
+        // with the chip-style cards; the drain writes the files to the
+        // planned ids.
+        let pastePlanned = planPastedCards(for: text)
+        var prompt = QueuedPrompt(text: text, attachments: pendingAttachments,
+                                  pastePlan: pastePlanned.plan)
+        prompt.deferUntilIdle = deferUntilIdle
+        prompt.fromComposer = usingComposer
         promptQueue.append(prompt)
         // Show in chat immediately with queued styling
         let chatMsg = ChatMessage(role: .user, content: text, isQueued: true)
         chatMsg.queuedPromptId = prompt.id
         chatMsg.inputAttachments = pendingAttachments
+        chatMsg.attachments = pastePlanned.metas
         messages.append(chatMsg)
         scrollToBottomSignal.send()
-        inputText = ""
-        attachments = []
+        // Only the composer's own send empties the composer. A programmatic
+        // prompt carried its text in `overrideText` and must leave the user's
+        // draft exactly as they left it.
+        if usingComposer { inputText = ""; attachments = [] }
         logger.info("Enqueued prompt (\(text.count)ch, \(pendingAttachments.count) attachments), queue size=\(self.promptQueue.count)")
         // [T-ios-queued-candidate-not-onscreen] Log the queued candidate text
         // (prefix 100) + a queue/messages snapshot so we can later correlate a
@@ -123,7 +165,7 @@ extension AIChatViewModel {
 
     /// iOS persistent base for all minis data (Library/MinisChat/minis/).
     nonisolated static var minisPersistentBase: URL {
-        let lib = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!
+        let lib = AppDirectories.library
         return lib.appendingPathComponent("MinisChat/minis", isDirectory: true)
     }
 
@@ -155,7 +197,7 @@ extension AIChatViewModel {
     /// what photo-library / screenshot attachments already weigh. If the image
     /// is already at/under `maxLongEdge` we skip the resize but still JPEG-encode.
     /// Returns nil only if the image has no backing `cgImage`.
-    static func downsampledCameraJPEG(_ image: UIImage,
+    static func downsampledCameraJPEG(_ image: PlatformImage,
                                       maxLongEdge: CGFloat = 2560,
                                       quality: CGFloat = 0.82) -> Data? {
         guard image.cgImage != nil else {
@@ -172,27 +214,21 @@ extension AIChatViewModel {
         }
         let scale = maxLongEdge / longest
         let newSize = CGSize(width: (pixelW * scale).rounded(), height: (pixelH * scale).rounded())
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
-        let resized = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: newSize)) }
+        let resized = image.redrawn(to: newSize)
         return resized.jpegData(compressionQuality: quality)
     }
 
     /// Resize image so its longest edge is at most `maxLongEdge` pixels.
     /// Returns nil if the image is already within bounds.
     static func resizedImageData(_ data: Data, maxLongEdge: CGFloat = 2000) -> Data? {
-        guard let image = UIImage(data: data), image.cgImage != nil else { return nil }
+        guard let image = PlatformImage(data: data), image.cgImage != nil else { return nil }
         let pixelW = image.size.width * image.scale
         let pixelH = image.size.height * image.scale
         let longest = max(pixelW, pixelH)
         guard longest > maxLongEdge else { return nil }
         let scale = maxLongEdge / longest
         let newSize = CGSize(width: pixelW * scale, height: pixelH * scale)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
-        let resized = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: newSize)) }
+        let resized = image.redrawn(to: newSize)
         return resized.jpegData(compressionQuality: 0.85)
     }
 
@@ -243,10 +279,25 @@ extension AIChatViewModel {
     /// the stale mirror until the user re-picked the model. One live lookup
     /// (binding + group) per capacity check is cheap and always current.
     func effectiveContextWindow(for model: LLMModel) -> Int {
-        if let override = activeGroupContextLimit(), override < Int.max {
-            return override
+        resolvedContextWindow(for: model).window
+    }
+
+    /// The window plus whether it came from a user-chosen group cap, which
+    /// `ContextPolicy` needs in order to pick proportional thresholds
+    /// ([T-ctx-user-cap]).
+    ///
+    /// The cap is applied as `min(modelWindow, groupLimit)`, matching Android's
+    /// `effectiveContextWindowTokens()`. A cap set ABOVE the model's native
+    /// window is not a licence to overflow the model — it just means "no
+    /// practical limit", so it must not raise the ceiling. `isUserCap` is
+    /// therefore true only when the cap actually binds.
+    func resolvedContextWindow(for model: LLMModel) -> (window: Int, isUserCap: Bool) {
+        let native = model.contextWindowTokens
+        guard let override = activeGroupContextLimit(), override > 0, override < Int.max else {
+            return (native, false)
         }
-        return model.contextWindowTokens
+        guard native > 0 else { return (override, true) }
+        return override < native ? (override, true) : (native, false)
     }
 
     /// The bound group's context-limit override for the current session, or nil
@@ -298,6 +349,19 @@ extension AIChatViewModel {
 
         let inputTokens = lastContextTokens > 0 ? lastContextTokens : estimateContextTokens()
         let remaining = contextWindow - inputTokens
+
+        // [T-ctx-overflow-hard-stop] The input ALREADY does not fit. The floor
+        // below would quietly turn a negative `remaining` back into 1024 and the
+        // oversized request would go out anyway — silently, since only the
+        // `result != upperBound` line logged. Record it loudly: the send and
+        // in-loop guards both treat overflow as `.needsCompact` now, so reaching
+        // here means something bypassed them (a path that skips the check, or an
+        // estimate that was under the ceiling when checked and over it by send
+        // time). The clamp still returns the floor — refusing to send is the
+        // guards' job, not this function's — but it no longer does so unnoticed.
+        if remaining <= 0 {
+            logger.warning("⚠️ dynamicMaxTokens: input \(inputTokens) tokens EXCEEDS context window \(contextWindow) (over by \(inputTokens - contextWindow)) — request would overflow; compaction guard should have fired")
+        }
 
         // Floor: originally a fixed 1024, to guarantee enough room for a useful reply
         // when the context window is nearly full. If the user deliberately set a tiny

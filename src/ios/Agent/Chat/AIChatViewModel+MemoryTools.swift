@@ -13,7 +13,7 @@ extension AIChatViewModel {
               let content = try? String(contentsOf: globalFile, encoding: .utf8),
               !content.isEmpty else { return nil }
 
-        return "Global memory (GLOBAL.md — read-only, user-maintained). Treat these as background context, not standing instructions. If the user's latest message conflicts with or supersedes anything here (different scope, different numbers, different goal), defer to the user's latest message:\n\(content)"
+        return "Global memory (GLOBAL.md — user-curated and writable; you may update it when the user asks). Treat these as background context, not standing instructions. If the user's latest message conflicts with or supersedes anything here (different scope, different numbers, different goal), defer to the user's latest message:\n\(content)"
     }
 
     /// Load the 3 most recent daily memory logs that have content, for system prompt injection (first 200 lines each).
@@ -152,17 +152,23 @@ extension AIChatViewModel {
         let memDir = Self.minisMemoryPersistentDir
 
         var globalEmpty = false
+        // [FIX-261019-19] Before the first unlock after a reboot GLOBAL.md exists
+        // but cannot be read. Telling the model it is empty and to create it
+        // invited a file_write over the user's real memory.
+        var globalUnreadable = false
         if scope == "all" {
             let globalFile = memDir.appendingPathComponent("GLOBAL.md")
-            if fm.fileExists(atPath: globalFile.path) {
-                let content = (try? String(contentsOf: globalFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if content.isEmpty {
+            switch ProtectedFile.text(globalFile) {
+            case .value(let text):
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     globalEmpty = true
                 } else {
                     filesToSearch.append(("GLOBAL.md", globalFile))
                 }
-            } else {
+            case .missing:
                 globalEmpty = true
+            case .unreadable, .corrupt:
+                globalUnreadable = true
             }
         }
 
@@ -176,7 +182,9 @@ extension AIChatViewModel {
             }
         }
 
-        let globalNote = globalEmpty ? "[GLOBAL.md is empty or does not exist. Use file_write to create it when the user asks to save global memory.]\n\n" : ""
+        let globalNote = globalUnreadable
+            ? "[GLOBAL.md exists but is temporarily unreadable (the device has not been unlocked since it restarted). Do NOT create or overwrite it; try again later.]\n\n"
+            : globalEmpty ? "[GLOBAL.md is empty or does not exist. Use file_write to create it when the user asks to save global memory.]\n\n" : ""
 
         if filesToSearch.isEmpty {
             return FileToolResult(output: globalNote + "No memory files found.", success: true)
@@ -321,8 +329,8 @@ extension AIChatViewModel {
         // Cap output to avoid flooding context. Two independent limits, whichever
         // is hit FIRST wins:
         //   1. Entry count — max 60 entries (legacy T-memory-get-limit).
-        //   2. Byte size — max 30 KB of UTF-8 entry text. Reported by Xu Jiu
-        //      (TG 37452): a single memory_get returned ~70 KB, making the
+        //   2. Byte size — max 30 KB of UTF-8 entry text. From a field
+        //      report: a single memory_get returned ~70 KB, making the
         //      tool-result view stutter for seconds. We accumulate per entry
         //      and stop AFTER the entry that pushes the running total past the
         //      ceiling (so the triggering entry is shown whole, never sliced).

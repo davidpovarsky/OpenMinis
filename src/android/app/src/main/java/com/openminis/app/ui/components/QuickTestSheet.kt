@@ -136,7 +136,12 @@ internal fun applicableKinds(entry: ModelEntry): List<QuickTestKind> {
     if ("audio" in inputs) kinds.add(QuickTestKind.TRANSCRIPTION)
     // outputModalities null/empty ⇒ text-out (documented convention), so text
     // is applicable whenever the list is empty OR explicitly contains text.
-    if (outputs.isEmpty() || "text" in outputs) kinds.add(QuickTestKind.TEXT)
+    // [FIX-261114-38] A dedicated recognition model declares no output, which
+    // reads as "text out" here, but it is not a chat model: the text test sent
+    // it to chat completions and showed a failure next to a passing
+    // transcription (DeepSeek ASR: 400 "the supported model names are ...").
+    val recognitionOnly = com.openminis.app.sandbox.offload.ModelUseSpeechRoute.isDedicatedRecognition(model)
+    if (!recognitionOnly && (outputs.isEmpty() || "text" in outputs)) kinds.add(QuickTestKind.TEXT)
     if (kinds.isEmpty()) kinds.add(QuickTestKind.TEXT)
     return kinds.take(3)
 }
@@ -445,7 +450,21 @@ internal suspend fun performTest(
 
     val instance = providerRepository.instance(entry.providerInstanceId)
         ?: return@withContext failure("Provider instance not found.")
-    val apiKey = providerRepository.loadApiKey(instance.id)
+    // [T-android-keyless-provider-selection] usableApiKey, NOT loadApiKey.
+    //
+    // A self-hosted OpenAI/Anthropic-compatible endpoint (ollama, LM Studio,
+    // LiteLLM, an unauthenticated internal gateway) legitimately stores no key,
+    // so `loadApiKey` returns null and Quick Test refused to run at all —
+    // reporting "No API key configured" for a provider that needs none, before
+    // any request was attempted. That is the same local short-circuit the
+    // refresh path had (f2be9a834); the credential decision belongs to the
+    // server, not to a pre-flight null check.
+    //
+    // `usableApiKey` substitutes "" exactly where an empty key is a valid
+    // configuration (`ProviderInstance.allowsEmptyAPIKey`) and still returns
+    // null for an official endpoint with no key, so providers that genuinely
+    // require one keep failing fast with the same message.
+    val apiKey = providerRepository.requestCredential(instance)
         ?: return@withContext failure("No API key configured for this provider.")
 
     // [T-android-provider-voice] Speech tests route through the VoiceProvider
@@ -469,6 +488,7 @@ internal suspend fun performTest(
                                 input = "Hi! This is Minis testing text to speech.",
                                 model = entry.model.id,
                                 voice = entry.model.id,
+                                resolvedModel = entry.model,
                             ),
                         )
                         if (data.isEmpty()) {
@@ -505,8 +525,17 @@ internal suspend fun performTest(
         }
     }
 
+    // [T-android-quicktest-opencode-session] A Quick Test is a conversation of
+    // its own: give it a fresh random id, so an OpenCode Go entry (which
+    // answers 400 "missing x-opencode-session" to a request without one) can
+    // be tested at all. A random UUID per conversation is what the operator
+    // asks for; the header stays host-gated in OpenCodeSessionHeader.
     val provider = runCatching {
-        ProviderFactory.create(instance, apiKey, entry.model, context)
+        ProviderFactory.create(
+            instance, apiKey, entry.model, context,
+            sessionId = ProviderFactory.oneOffSessionId(),
+            overrides = entry.overrides,
+        )
     }.getOrElse { return@withContext failure(it.message ?: "Couldn't create provider.") }
 
     when (kind) {

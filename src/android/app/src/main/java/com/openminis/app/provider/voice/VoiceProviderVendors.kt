@@ -2,9 +2,12 @@ package com.openminis.app.provider.voice
 
 import android.util.Base64
 import android.util.Log
+import com.openminis.app.data.model.hasAudioOutput
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -14,7 +17,6 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -40,13 +42,189 @@ class GroqVoiceProvider(providerId: String, baseURL: String, apiKey: String?) :
     override fun defaultVoiceInputModel() = "whisper-large-v3-turbo"
 }
 
-// -- Alibaba Bailian (OpenAI-compatible, only default models differ) ----------
+// -- Alibaba Bailian (OpenAI-compatible TTS; ASR on chat completions) ---------
 
 class AlibabaVoiceProvider(providerId: String, baseURL: String, apiKey: String?) :
     VoiceProvider(providerId, baseURL, apiKey) {
-    override fun defaultVoiceInputModel() = "paraformer-realtime-v2"
+    override fun defaultVoiceInputModel() = CloudAsrProtocols.BAILIAN_ASR_MODEL
+
+    /**
+     * [FIX-261022-06, OpenMinis#469] The compatible mode has no
+     * /audio/transcriptions (404); its ASR is qwen3-asr-flash on
+     * /chat/completions with the clip in an `input_audio` part. The old
+     * default, paraformer-realtime-v2, is WebSocket-only.
+     */
+    override suspend fun transcribe(request: VoiceInputRequest): VoiceInputResponse {
+        val model = CloudAsrProtocols.bailianModel(request.model)
+        // [PAR-261111-03, OpenMinis#545] A Qwen-Omni model the user picked is
+        // used, not swapped for qwen3-asr-flash: its own request (data URL +
+        // format, the transcription instruction, streamed), read back whole.
+        if (CloudAsrProtocols.isBailianOmni(model)) {
+            val omni = Request.Builder()
+                .url(composedUrlString("/v1/chat/completions"))
+                .post(
+                    CloudAsrProtocols.bailianOmniBody(model, request.audioData, request.language).toString()
+                        .toRequestBody("application/json".toMediaType()),
+                )
+            applyVoiceAuth(omni)
+            val text = String(executeRequest(omni.build()), Charsets.UTF_8)
+            val transcript = CloudAsrProtocols.bailianStreamParse(text)
+                ?: CloudAsrProtocols.bailianParse(text)?.first
+                ?: throw VoiceProviderException.Parse("Unexpected Bailian Omni response format")
+            return VoiceInputResponse(text = transcript, language = request.language, durationSeconds = null)
+        }
+        val body = CloudAsrProtocols.bailianBody(model, request.audioData, request.language)
+        val builder = Request.Builder()
+            .url(composedUrlString("/v1/chat/completions"))
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+        applyVoiceAuth(builder)
+        val data = executeRequest(builder.build())
+        val (text, seconds) = CloudAsrProtocols.bailianParse(String(data, Charsets.UTF_8))
+            ?: throw VoiceProviderException.Parse("Unexpected Bailian ASR response format")
+        return VoiceInputResponse(text = text, language = request.language, durationSeconds = seconds)
+    }
     override fun defaultVoiceOutputModel() = "cosyvoice-v2"
     override fun defaultVoiceOutputVoice() = "longxiaochun"
+
+    // -- [FEAT-261104-05] Cloned voices ---------------------------------------
+    //
+    // The compatible mode's /audio/speech is not documented for cloned voices,
+    // so a cloned voice id (`{target_model}-{prefix}-{unique}`) goes to the
+    // native SpeechSynthesizer with the model it was created for. Every other
+    // id keeps the compatible-mode request, unchanged.
+
+    override suspend fun synthesize(request: VoiceOutputRequest): ByteArray {
+        val voiceId = listOfNotNull(request.voice, request.model)
+            .firstOrNull { CustomVoiceProtocols.alibabaCloneTargetModel(it) != null }
+            ?: return super.synthesize(request)
+        val target = CustomVoiceProtocols.alibabaCloneTargetModel(voiceId)!!
+        return synthesizeClonedVoice(
+            text = request.input, voiceId = voiceId, model = target,
+            format = CustomVoiceProtocols.alibabaFormat(request.responseFormat.wireValue),
+        )
+    }
+
+    private suspend fun synthesizeClonedVoice(text: String, voiceId: String, model: String, format: String): ByteArray {
+        val url = CustomVoiceProtocols.alibabaSynthesizerURL(effectiveBaseURL())
+            ?: throw VoiceProviderException.Parse("Invalid Bailian base URL")
+        val builder = Request.Builder()
+            .url(url)
+            .post(
+                CustomVoiceProtocols.alibabaSynthesizerBody(model, voiceId, text, format).toString()
+                    .toRequestBody("application/json".toMediaType()),
+            )
+        applyVoiceAuth(builder)
+        Log.i("BailianTTS", "cloned voice: SpeechSynthesizer model=$model host=${url.substringAfter("://").substringBefore('/')}")
+        return withContext(Dispatchers.IO) {
+            val audioUrl = httpClient.newCall(builder.build()).execute().use { response ->
+                val body = response.body?.bytes()
+                if (!response.isSuccessful) {
+                    Log.e("BailianTTS", "SpeechSynthesizer failed: HTTP ${response.code}")
+                    CustomVoiceProtocols.alibabaFailure(response.code, body)?.let { throw VoiceProviderException.Service(it) }
+                    if (isAuthFailure(response.code, body)) throw VoiceProviderException.Auth()
+                    throw VoiceProviderException.Http(response.code, body)
+                }
+                CustomVoiceProtocols.alibabaAudioURL(body ?: ByteArray(0))
+                    ?: CustomVoiceProtocols.alibabaFailure(response.code, body)?.let { throw VoiceProviderException.Service(it) }
+                    ?: throw VoiceProviderException.Parse("Bailian SpeechSynthesizer: no output.audio.url")
+            }
+            // The audio itself is at a temporary (24 h) URL; no key is sent there.
+            httpClient.newCall(Request.Builder().url(audioUrl).get().build()).execute().use { response ->
+                val audio = response.body?.bytes()
+                if (!response.isSuccessful || audio == null || audio.isEmpty()) {
+                    Log.e("BailianTTS", "audio download failed: HTTP ${response.code}")
+                    throw VoiceProviderException.Http(response.code, null)
+                }
+                audio
+            }
+        }
+    }
+}
+
+// -- Zhipu / BigModel (OpenAI-shaped voice under /api/paas/v4) ----------------
+
+/**
+ * [T-android-zhipu-tts] Zhipu (open.bigmodel.cn, international api.z.ai).
+ *
+ * Reported (OPPO PEHM00, model entry `glm-tts`): read-aloud was silent. With no
+ * Zhipu adapter the instance fell to the generic [VoiceProvider], which joins
+ * the configured chat base `https://open.bigmodel.cn/api/paas/v4` with the
+ * OpenAI path `/v1/audio/speech` — `…/api/paas/v4/v1/audio/speech`, a 404
+ * ([composedUrlString] only folds a base ending in /v1–/v3). Read-aloud then
+ * fell back to the system engine, which was itself unusable on that device
+ * (see [T-android-tts-engine-visibility] in the manifest).
+ *
+ * UNVERIFIED — written without a Zhipu key; confirm each point with a real key
+ * before relying on it:
+ *   - endpoint `POST {origin}/api/paas/v4/audio/speech`, OpenAI-shaped body
+ *     (model / input / voice / response_format), Bearer auth;
+ *   - model id: [FEAT-261104-05] always `glm-tts`, the only value the docs
+ *     allow (voice_pack/zhipu/02_文本转语音API.txt); it was `cogtts` here;
+ *   - voice ids (`tongtong` as the default); an entry id that is not a
+ *     `glm-tts…` model is a cloned voice and is sent as the voice verbatim
+ *     (cloned ids have no documented shape);
+ *   - response formats: `wav` / `pcm` only (documented), so WAV is always
+ *     requested. WAV rather than PCM because the players hand the bytes to
+ *     MediaPlayer, which needs a container; raw PCM would not play;
+ *   - ASR at `/api/paas/v4/audio/transcriptions` with model `glm-asr`
+ *     (OpenAI multipart). Kept enabled on that guess rather than switched off:
+ *     the previous generic route 404'd anyway, so a wrong guess costs nothing
+ *     that worked before.
+ */
+class ZhipuVoiceProvider(providerId: String, baseURL: String, apiKey: String?) :
+    VoiceProvider(providerId, baseURL, apiKey) {
+
+    /**
+     * Origin only (scheme + host [+ port]): users configure the CHAT base,
+     * whose path varies (`/api/paas/v4`, `/api/coding/paas/v4`, `/v4` …), and
+     * trimming suffixes off it mangles the variants. The voice paths below are
+     * absolute from the origin.
+     */
+    override fun effectiveBaseURL(): String {
+        val url = super.effectiveBaseURL().toHttpUrlOrNull() ?: return DEFAULT_ORIGIN
+        val port = if (url.port == HttpUrl.defaultPort(url.scheme)) "" else ":${url.port}"
+        return "${url.scheme}://${url.host}$port"
+    }
+
+    override fun voiceOutputEndpointPath() = "/api/paas/v4/audio/speech"
+    override fun voiceInputEndpointPath() = "/api/paas/v4/audio/transcriptions"
+    override fun defaultVoiceOutputModel() = CustomVoiceProtocols.ZHIPU_MODEL
+    override fun defaultVoiceOutputVoice() = CustomVoiceProtocols.ZHIPU_DEFAULT_VOICE
+    override fun defaultVoiceInputModel() = "glm-asr"
+
+    override fun buildVoiceOutputRequest(request: VoiceOutputRequest): Request {
+        // Read-aloud and Quick Test pass the MODEL id as `voice` (model entries
+        // double as voices, [T-voice-minimax-quicktest-2054]): the glm-tts model
+        // entry falls back to the default voice, and any other entry id is a
+        // cloned voice ([FEAT-261104-05], same rule as iOS).
+        val (model, voice) = CustomVoiceProtocols.zhipuModelAndVoice(request.model, request.voice)
+        return super.buildVoiceOutputRequest(
+            request.copy(model = model, voice = voice, responseFormat = VoiceOutputFormat.WAV),
+        )
+    }
+
+    /** [FEAT-261104-05] A 401/403 carrying Zhipu's own error code keeps its message. */
+    override fun isAuthFailure(code: Int, body: ByteArray?): Boolean {
+        if (CustomVoiceProtocols.zhipuFailure(body) != null) return false
+        return super.isAuthFailure(code, body)
+    }
+
+    override suspend fun synthesize(request: VoiceOutputRequest): ByteArray = try {
+        executeRequest(buildVoiceOutputRequest(request))   // WAV bytes
+    } catch (e: VoiceProviderException.Http) {
+        // [FEAT-261104-05] `{"error":{"code","message"}}`, e.g. 1214 unknown voice.
+        throw CustomVoiceProtocols.zhipuFailure(e.body)?.let { VoiceProviderException.Service(it) } ?: e
+    }
+
+    companion object {
+        const val DEFAULT_ORIGIN = "https://open.bigmodel.cn"
+
+        /** Base URLs routed here by [VoiceProviderFactory]. */
+        fun matches(normalizedBase: String): Boolean =
+            normalizedBase.contains("open.bigmodel.cn") ||
+                normalizedBase.contains("api.z.ai") ||
+                normalizedBase.contains("zhipu")
+    }
 }
 
 // -- xAI (ASR endpoint path differs: /v1/stt) ---------------------------------
@@ -94,9 +272,14 @@ class MiniMaxVoiceProvider(providerId: String, baseURL: String, apiKey: String?)
         // on speech-2.8-hd / -turbo while iOS passed. Treat voice == model as
         // "no voice selected" and fall back to the default. Port of the iOS
         // guard in VoiceProvider+Vendors.swift.
-        val requestedVoice = if (request.voice == request.model) null else request.voice
+        // [FEAT-261104-05] A custom voice entry: its id is the voice_id and
+        // read-aloud sends it as the model too. Any entry id that is not a
+        // `speech-…` model is such a voice, so it goes in voice_setting and the
+        // default model synthesizes it. Model ids keep the path above as is.
+        val customVoice = CustomVoiceProtocols.miniMaxCustomVoiceId(request.model)
+        val requestedVoice = customVoice ?: if (request.voice == request.model) null else request.voice
         val body = JSONObject().apply {
-            put("model", request.model ?: defaultVoiceOutputModel())
+            put("model", if (customVoice != null) defaultVoiceOutputModel() else request.model ?: defaultVoiceOutputModel())
             put("text", request.input)
             put("stream", false)
             put(
@@ -131,8 +314,11 @@ class MiniMaxVoiceProvider(providerId: String, baseURL: String, apiKey: String?)
         json?.optJSONObject("base_resp")?.let { base ->
             val code = base.optInt("status_code", 0)
             if (code != 0) {
-                val msg = base.optString("status_msg").ifBlank { "unknown error" }
-                throw VoiceProviderException.Parse("MiniMax TTS error [$code]: $msg")
+                // [FEAT-261104-05] Named reasons for the codes a custom voice_id
+                // meets (2054 / 2042 / 2043 / 2038, key, balance).
+                throw VoiceProviderException.Service(
+                    CustomVoiceProtocols.miniMaxFailure(code, base.optString("status_msg").ifBlank { "" }),
+                )
             }
         }
         // [T-voice-minimax-quicktest-2054] Current t2a_v2 (api.minimaxi.com,
@@ -187,7 +373,12 @@ class DoubaoVoiceProvider(providerId: String, apiKey: String?) :
         val url = composedUrlString(voiceOutputEndpointPath())
         val raw = request.model ?: request.voice ?: defaultVoiceOutputVoice()
         val speaker = if (raw.startsWith("seed-tts-")) defaultVoiceOutputVoice() else raw
-        val resourceId = if (speaker.contains("_uranus_") || speaker.startsWith("saturn_")) {
+        // [FEAT-261104-05] A cloned voice (S_… / icl_…) is served by the
+        // voice-cloning resource; the service checks speaker against resource.
+        val cloned = CustomVoiceProtocols.doubaoIsClonedSpeaker(speaker)
+        val resourceId = if (cloned) {
+            CustomVoiceProtocols.DOUBAO_CLONE_RESOURCE_ID
+        } else if (speaker.contains("_uranus_") || speaker.startsWith("saturn_")) {
             "seed-tts-2.0"
         } else {
             "seed-tts-1.0"
@@ -209,16 +400,36 @@ class DoubaoVoiceProvider(providerId: String, apiKey: String?) :
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .header("X-Api-Resource-Id", resourceId)
             .header("Connection", "keep-alive")
+        if (cloned) {
+            // Required by the docs (voice_pack/doubao/09_…http.txt); sent only
+            // on the new path so built-in voices keep their exact request.
+            builder.header("X-Api-Request-Id", UUID.randomUUID().toString())
+        }
         applyVoiceAuth(builder)
         return builder.build()
     }
 
     // v3 TTS returns HTTP chunked: each line a JSON frame with base64 audio.
     override suspend fun synthesize(request: VoiceOutputRequest): ByteArray {
-        val raw = executeRequest(buildVoiceOutputRequest(request))
+        val req = buildVoiceOutputRequest(request)
+        return audioFromFrames(executeRequest(req), req.header("X-Api-Resource-Id").orEmpty())
+    }
+
+    internal fun audioFromFrames(raw: ByteArray, resource: String): ByteArray {
         val out = ByteArrayOutputStream()
         for (line in String(raw, Charsets.UTF_8).split('\n')) {
             val frame = runCatching { JSONObject(line) }.getOrNull() ?: continue
+            // [FEAT-261104-05] Failures arrive as a frame inside an HTTP 200
+            // (55000000 voice/resource mismatch, 45000000 permission or
+            // concurrency): report the vendor's code and reason. Applies to
+            // built-in voices too, as on iOS.
+            if (frame.opt("code") is Number) {
+                val code = frame.optInt("code")
+                CustomVoiceProtocols.doubaoFrameFailure(code, frame.optString("message", ""))?.let {
+                    Log.e("DoubaoTTS", "TTS frame error code=$code resource=$resource")
+                    throw VoiceProviderException.Service(it)
+                }
+            }
             if (frame.optInt("code", -1) != 0) continue
             val b64 = frame.optString("data").takeIf { it.isNotEmpty() } ?: continue
             val chunk = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: continue
@@ -237,19 +448,46 @@ class DoubaoVoiceProvider(providerId: String, apiKey: String?) :
     override fun voiceInputEndpointPath() = "/api/v3/auc/bigmodel/recognize/flash"
 
     override fun buildVoiceInputRequest(request: VoiceInputRequest): Request {
-        val url = composedUrlString(voiceInputEndpointPath())
-        val body = JSONObject()
-            .put("user", JSONObject().put("uid", "minis_user"))
-            .put("audio", JSONObject().put("data", Base64.encodeToString(request.audioData, Base64.NO_WRAP)))
-            .put("request", JSONObject().put("model_name", "bigmodel"))
         val builder = Request.Builder()
-            .url(url)
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
-            .header("X-Api-Resource-Id", "volc.bigasr.auc_turbo")
+            .url(composedUrlString(voiceInputEndpointPath()))
+            .post(CloudAsrProtocols.doubaoBody(request.audioData).toString().toRequestBody("application/json".toMediaType()))
+            .header("X-Api-Resource-Id", CloudAsrProtocols.doubaoResource(request.model))
             .header("X-Api-Request-Id", UUID.randomUUID().toString())
             .header("X-Api-Sequence", "-1")
-        applyVoiceAuth(builder)
+        // [FIX-261104-25] New console: X-Api-Key, as before. Old console:
+        // "APP ID;Access Token" -> X-Api-App-Key + X-Api-Access-Key.
+        for ((name, value) in CloudAsrProtocols.doubaoAuthHeaders(apiKey)) builder.header(name, value)
         return builder.build()
+    }
+
+    /**
+     * [FIX-261022-06, OpenMinis#468] The service answers in the
+     * X-Api-Status-Code / X-Api-Message headers (20000000 = OK) and may send an
+     * empty body on failure, so those are read here instead of reporting every
+     * failure as an unexpected response format.
+     */
+    override suspend fun transcribe(request: VoiceInputRequest): VoiceInputResponse {
+        val req = buildVoiceInputRequest(request)
+        val resource = req.header("X-Api-Resource-Id").orEmpty()
+        return withContext(Dispatchers.IO) {
+            httpClient.newCall(req).execute().use { response ->
+                val status = response.header("X-Api-Status-Code")
+                val message = response.header("X-Api-Message")
+                val body = response.body?.bytes() ?: ByteArray(0)
+                if (status == "20000003") {
+                    // Silence: nothing to transcribe, not an error.
+                    return@withContext VoiceInputResponse(text = "", language = request.language)
+                }
+                if (!response.isSuccessful || (status != null && status != "20000000")) {
+                    Log.e("DoubaoASR", "flash failed: HTTP ${response.code} status=$status message=$message")
+                    if (response.code == 401 || status == "45000010") throw VoiceProviderException.Auth()
+                    throw VoiceProviderException.Service(
+                        CloudAsrProtocols.doubaoFailure(status, message, response.code, resource),
+                    )
+                }
+                parseVoiceInputResponse(body, request)
+            }
+        }
     }
 
     // v3 ASR response: { "result": { "text": "..." }, "audio_info": { duration } }
@@ -283,68 +521,93 @@ class XunfeiVoiceProvider(
     // Xunfei authenticates via a signed URL, not a header.
     override fun applyVoiceAuth(builder: Request.Builder) {}
 
-    override fun buildVoiceInputRequest(request: VoiceInputRequest): Request {
-        val url = buildSignedURL(host = "iat-api.xfyun.cn", path = "/v2/iat", date = Date())
-        val body = JSONObject()
-            .put("header", JSONObject().put("app_id", appId).put("status", 3))
-            .put(
-                "parameter",
-                JSONObject().put(
-                    "iat",
-                    JSONObject()
-                        .put("domain", "iat")
-                        .put("language", request.language ?: "zh_cn")
-                        .put("accent", "mandarin")
-                        .put(
-                            "result",
-                            JSONObject()
-                                .put("encoding", "utf8")
-                                .put("compress", "raw")
-                                .put("format", "json"),
-                        ),
-                ),
-            )
-            .put(
-                "payload",
-                JSONObject().put(
-                    "audio",
-                    JSONObject()
-                        .put("encoding", "raw")
-                        .put("sample_rate", 16000)
-                        .put("channels", 1)
-                        .put("bit_depth", 16)
-                        .put("status", 3)
-                        .put("audio", Base64.encodeToString(request.audioData, Base64.NO_WRAP)),
-                ),
-            )
-        return Request.Builder()
-            .url(url)
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
-            .build()
+    /**
+     * [FIX-261022-06, OpenMinis#469] Dictation is the v2 WebSocket API
+     * (wss://iat-api.xfyun.cn/v2/iat): 16 kHz mono PCM in frames paced like a
+     * live microphone, then `{"data":{"status":2}}`. The clip was POSTed as one
+     * HTTP JSON in another API's shape (and as WAV bytes labelled raw PCM),
+     * which never worked. A session takes at most 60 s, so longer clips run as
+     * several sessions whose text is joined.
+     */
+    override suspend fun transcribe(request: VoiceInputRequest): VoiceInputResponse {
+        val pcm = CloudAsrProtocols.pcm16kMono(request.audioData)
+            ?: throw VoiceProviderException.Parse("iFlytek dictation needs WAV (PCM) audio")
+        val language = CloudAsrProtocols.xunfeiLanguage(request.language)
+        val text = StringBuilder()
+        for (segment in CloudAsrProtocols.xunfeiSegments(pcm)) {
+            text.append(dictate(CloudAsrProtocols.xunfeiFrames(segment, appId, language)))
+        }
+        return VoiceInputResponse(
+            text = text.toString(),
+            language = request.language,
+            durationSeconds = pcm.size / (2.0 * CloudAsrProtocols.PCM_RATE),
+        )
     }
 
-    override fun parseVoiceInputResponse(data: ByteArray, request: VoiceInputRequest): VoiceInputResponse {
-        val json = runCatching { JSONObject(String(data, Charsets.UTF_8)) }.getOrNull()
-            ?: throw VoiceProviderException.Parse("Unexpected Xunfei ASR response format")
-        if (json.optJSONObject("header")?.optInt("code", -1) != 0) {
-            throw VoiceProviderException.Parse("Unexpected Xunfei ASR response format")
-        }
-        val b64Text = json.optJSONObject("payload")?.optJSONObject("result")?.optString("text")
-            ?.takeIf { it.isNotEmpty() }
-            ?: throw VoiceProviderException.Parse("Unexpected Xunfei ASR response format")
-        val textJson = runCatching {
-            JSONObject(String(Base64.decode(b64Text, Base64.DEFAULT), Charsets.UTF_8))
-        }.getOrNull() ?: throw VoiceProviderException.Parse("Unexpected Xunfei ASR response format")
+    /** One dictation session: sends [frames] at the live pace and collects the result. */
+    private suspend fun dictate(frames: List<String>): String {
+        val url = buildSignedURL(host = "iat-api.xfyun.cn", path = "/v2/iat", date = Date())
+            .replaceFirst("https://", "wss://")
+        val result = CloudAsrProtocols.XunfeiResult()
+        val done = kotlinx.coroutines.CompletableDeferred<String>()
+        val socket = httpClient.newWebSocket(
+            Request.Builder().url(url).build(),
+            object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    try {
+                        if (result.accept(text)) {
+                            webSocket.close(1000, null)
+                            done.complete(result.text)
+                        }
+                    } catch (e: CloudAsrProtocols.XunfeiResult.Failure) {
+                        webSocket.close(1000, null)
+                        done.completeExceptionally(
+                            VoiceProviderException.Service(CloudAsrProtocols.xunfeiFailure(e.code, e.detail)),
+                        )
+                    }
+                }
 
-        val sb = StringBuilder()
-        val ws = textJson.optJSONArray("ws") ?: JSONArray()
-        for (i in 0 until ws.length()) {
-            val cw = ws.optJSONObject(i)?.optJSONArray("cw") ?: continue
-            for (j in 0 until cw.length()) {
-                cw.optJSONObject(j)?.optString("w")?.let { sb.append(it) }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                    done.complete(result.text)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val code = response?.code
+                    // [FIX-261104-25] 403 is the device clock or the IP
+                    // whitelist, not the key; the handshake body says which.
+                    val handshake = code?.let { c ->
+                        CloudAsrProtocols.xunfeiHandshakeFailure(c, runCatching { response.peekBody(4096).string() }.getOrNull())
+                    }
+                    done.completeExceptionally(
+                        when {
+                            handshake != null -> VoiceProviderException.Service(handshake)
+                            code == 401 -> VoiceProviderException.Auth()
+                            else -> t
+                        },
+                    )
+                }
+            },
+        )
+        var finished = false
+        try {
+            // OkHttp queues sends until the handshake completes.
+            for (frame in frames) {
+                if (done.isCompleted) break
+                socket.send(frame)
+                kotlinx.coroutines.delay(CloudAsrProtocols.XUNFEI_CHUNK_INTERVAL_MS)
             }
+            val text = kotlinx.coroutines.withTimeout(30_000) { done.await() }
+            // [FIX-261104-25] A finished session ends with a normal close
+            // (1000), not an abrupt cancel; close() is a no-op when the
+            // listener already closed it.
+            socket.close(1000, null)
+            finished = true
+            return text
+        } finally {
+            // A failure, timeout or cancellation still drops the socket at once.
+            if (!finished) socket.cancel()
         }
-        return VoiceInputResponse(text = sb.toString(), language = request.language)
     }
 
     /**
@@ -353,6 +616,12 @@ class XunfeiVoiceProvider(
      * frames and wrap the 16k PCM in a WAV header.
      */
     override suspend fun synthesize(request: VoiceOutputRequest): ByteArray {
+        // [FEAT-261104-05] "x5_clone:<res_id>" / "x6_clone:<res_id>" entries are
+        // cloned voices, served by another WebSocket; everything else stays on
+        // /v2/tts below.
+        (CustomVoiceProtocols.xunfeiClone(request.voice) ?: CustomVoiceProtocols.xunfeiClone(request.model))?.let {
+            return synthesizeClonedVoice(request.input, it.vcn, it.resId)
+        }
         val signedUrl = buildSignedURL(host = "tts-api.xfyun.cn", path = "/v2/tts", date = Date())
             .replaceFirst("https://", "wss://")
         val voice = request.voice?.takeIf { it.isNotEmpty() } ?: DEFAULT_TTS_VOICE
@@ -421,6 +690,70 @@ class XunfeiVoiceProvider(
         }
     }
 
+    /**
+     * [FEAT-261104-05] One-sentence voice cloning synthesis
+     * (wss://cn-huabei-1.xf-yun.com/v1/private/voice_clone): one request frame,
+     * then MP3 frames until the one marked last. No retry here: a failure
+     * reports iFlytek's code. 30 s for the whole exchange, as dictation.
+     */
+    private suspend fun synthesizeClonedVoice(text: String, vcn: String, resId: String): ByteArray {
+        val url = CustomVoiceProtocols.xunfeiCloneURL(apiKey ?: "", apiSecret, Date())
+        val frame = CustomVoiceProtocols.xunfeiCloneFrame(appId, resId, vcn, text).toString()
+        val done = kotlinx.coroutines.CompletableDeferred<ByteArray>()
+        val mp3 = ByteArrayOutputStream()
+        val socket = httpClient.newWebSocket(
+            Request.Builder().url(url).build(),
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send(frame)
+                    Log.i("XunfeiClone", "voice clone: sent vcn=$vcn textChars=${text.length}")
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    when (val answer = CustomVoiceProtocols.xunfeiCloneAccept(text)) {
+                        is CustomVoiceProtocols.XunfeiCloneAnswer.Failure -> {
+                            Log.e("XunfeiClone", "voice clone failed: ${answer.message}")
+                            webSocket.close(1000, null)
+                            done.completeExceptionally(VoiceProviderException.Service(answer.message))
+                        }
+                        is CustomVoiceProtocols.XunfeiCloneAnswer.Audio -> {
+                            mp3.write(answer.bytes)
+                            if (answer.last) {
+                                webSocket.close(1000, null)
+                                val bytes = mp3.toByteArray()
+                                if (bytes.isEmpty()) {
+                                    done.completeExceptionally(VoiceProviderException.Parse("iFlytek voice clone: empty audio"))
+                                } else {
+                                    done.complete(bytes)
+                                }
+                            }
+                        }
+                        CustomVoiceProtocols.XunfeiCloneAnswer.Other -> Unit
+                    }
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                    done.completeExceptionally(VoiceProviderException.Parse("iFlytek voice clone: closed before the last frame"))
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val handshake = response?.code?.let(CustomVoiceProtocols::xunfeiHandshakeFailure)
+                    done.completeExceptionally(handshake?.let { VoiceProviderException.Service(it) } ?: t)
+                }
+            },
+        )
+        try {
+            return kotlinx.coroutines.withTimeout(30_000) { done.await() }
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            throw VoiceProviderException.Service(
+                CustomVoiceProtocols.failure("iFlytek", "timeout", CustomVoiceProtocols.reasonTimeout),
+            )
+        } finally {
+            socket.cancel()
+        }
+    }
+
     // HMAC-SHA256 URL signature -----------------------------------------------
 
     private fun buildSignedURL(host: String, path: String, date: Date): String {
@@ -435,8 +768,8 @@ class XunfeiVoiceProvider(
             "headers=\"host date request-line\", " +
             "signature=\"$signatureB64\""
         val authB64 = Base64.encodeToString(authOrigin.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        val encodedDate = URLEncoder.encode(dateStr, "UTF-8")
-        return "https://$host$path?authorization=$authB64&date=$encodedDate&host=$host"
+        // [FIX-261104-25] authorization is URL-encoded now (it was raw).
+        return CloudAsrProtocols.xunfeiSignedURL("https", host, path, authB64, dateStr)
     }
 
     private fun hmacSha256Base64(data: String, key: String): String {
@@ -564,7 +897,23 @@ class ElevenLabsVoiceProvider(providerId: String, baseURL: String, apiKey: Strin
             .header("xi-api-key", apiKey ?: "")
             .header("Accept", "audio/mpeg")
             .build()
-        return executeRequest(req)   // MP3 bytes
+        return try {
+            executeRequest(req)   // MP3 bytes
+        } catch (e: VoiceProviderException.Http) {
+            // [FEAT-261104-05] A pasted voice_id that is wrong, not in the
+            // account, or needs a paid plan: say which, with ElevenLabs' code.
+            throw CustomVoiceProtocols.elevenLabsFailure(e.code, e.body)?.let { VoiceProviderException.Service(it) } ?: e
+        }
+    }
+
+    /**
+     * [FEAT-261104-05] A 403 such as `voice_access_denied` or
+     * `subscription_required` is not a bad key: keep it out of "check the API
+     * key" so its own message shows.
+     */
+    override fun isAuthFailure(code: Int, body: ByteArray?): Boolean {
+        if (CustomVoiceProtocols.elevenLabsFailure(code, body) != null) return false
+        return super.isAuthFailure(code, body)
     }
 }
 
@@ -755,31 +1104,36 @@ class MimoVoiceProvider(providerId: String, baseURL: String, apiKey: String?) :
     }
 }
 
-// -- OpenRouter (TTS + ASR, both ride on /v1/chat/completions) ----------------
+// -- OpenRouter (dedicated voice endpoints + chat-audio) ----------------------
 
 /**
  * OpenRouter voice — Android port of iOS `OpenRouterVoiceProvider`
- * (iOS 1946b0b2 for TTS, 1f23fd02 for ASR).
+ * (iOS 1946b0b2 for TTS, 1f23fd02 for ASR; OpenMinis#280 for the catalog
+ * roles). Must be kept in step with iOS.
  *
- * OpenRouter does not implement OpenAI's dedicated TTS endpoint at all:
- * `POST /api/v1/audio/speech` answers `{"error":{"message":"Model <id> does
- * not exist","code":400}}` for EVERY model id, including `openai/tts-1`. That
- * 400 — the endpoint being absent, not a missing model — is what users saw for
- * every OpenRouter voice entry from fish-audio to gpt-audio.
+ * OpenRouter serves voice on three routes, each taking a DISJOINT model set:
+ *   - `POST /v1/audio/speech` — the models listed by
+ *     `GET /models?output_modalities=speech` (fish-audio, minimax speech,
+ *     kokoro, …; voiceRole "tts");
+ *   - `POST /v1/audio/transcriptions` — the models listed by
+ *     `?output_modalities=transcription` (whisper, gpt-4o-transcribe, nova-3,
+ *     qwen3-asr, voxtral, …; voiceRole "stt");
+ *   - `POST /v1/chat/completions` — chat models: audio-preview output for
+ *     TTS (gpt-audio family only), an `input_audio` part for ASR.
  *
- * ASR is split across TWO endpoints serving DISJOINT model sets:
- *   - `/v1/audio/transcriptions` takes dedicated ASR models only
- *     (`openai/whisper-1` works; a chat model there returns the same 400);
- *   - `/v1/chat/completions` with an `input_audio` part takes audio-capable
- *     CHAT models (gemini-3.6-flash, gpt-audio-mini), and explicitly REJECTS
- *     whisper ("is a transcription model and cannot be used with the
- *     chat/completions endpoint").
- *
- * So neither half can be routed by provider type alone — the split is per
- * model, and OpenRouter's own error text is the specification.
+ * Sending a model to another set's route fails, and on OpenRouter that
+ * failure can be a 401 whose body is NOT about the key (OpenMinis#280) — see
+ * [isAuthFailure]. So routing follows the catalog tag
+ * ([com.openminis.app.data.model.LLMModel.voiceRole]), and model-name
+ * guessing is only the fallback for untagged models. (An earlier version of
+ * this comment claimed `/v1/audio/speech` does not exist. It does; the ids
+ * probed then simply were not speech models.)
  */
 class OpenRouterVoiceProvider(providerId: String, baseURL: String, apiKey: String?) :
     VoiceProvider(providerId, baseURL, apiKey) {
+
+    /** Where a TTS request goes. */
+    enum class TtsRoute { SPEECH_ENDPOINT, CHAT_AUDIO, UNSUPPORTED }
 
     companion object {
         /**
@@ -793,7 +1147,8 @@ class OpenRouterVoiceProvider(providerId: String, baseURL: String, apiKey: Strin
         /**
          * The voices OpenAI's audio-preview models accept, as returned verbatim
          * in their own 400 ("Supported values are: …"). Used only to RECOGNISE
-         * a valid name, never to pick one — the fallback is the default voice.
+         * a valid name on the CHAT-AUDIO route, never to pick one — and never
+         * applied to dedicated speech models, whose voices are their own.
          */
         private val KNOWN_VOICES = setOf(
             "alloy", "echo", "fable", "onyx", "nova", "shimmer", "coral",
@@ -801,21 +1156,23 @@ class OpenRouterVoiceProvider(providerId: String, baseURL: String, apiKey: Strin
         )
 
         /**
-         * Ids that belong to the `/audio/transcriptions` endpoint. Deliberately
-         * narrow and name-based: a false positive sends a working chat model to
-         * the endpoint that 400s.
-         *
-         * Every pattern was probed against the live endpoint rather than
-         * guessed, because OpenRouter publishes no catalogue for them: GET
-         * /api/v1/models lists the chat models and contains no ASR id at all,
-         * yet `openai/whisper-1` transcribes fine. Confirmed working there:
-         * `openai/whisper-1`, `openai/gpt-4o-transcribe`,
-         * `openai/gpt-4o-mini-transcribe`, `deepgram/nova-3`.
+         * Response-body phrases OpenRouter uses when the credential itself is
+         * rejected. Only these make a 401/403 an auth error; see [isAuthFailure].
+         */
+        private val AUTH_FAILURE_PHRASES = listOf(
+            "user not found", "no auth credentials", "invalid api key", "invalid_api_key",
+        )
+
+        /**
+         * FALLBACK ONLY, for models with no catalog tag (custom entries, models
+         * saved before OpenMinis#280): ids that look like transcription models.
+         * Tagged models route by voiceRole — 12 of the 22 live transcription
+         * models (qwen3-asr, voxtral, parakeet, chirp-3, …) contain none of
+         * these words.
          *
          * Deepgram is matched VENDOR-qualified, never by the bare engine name:
          * a bare "nova-2"/"nova-3" also matches `amazon/nova-2-lite-v1`, a chat
-         * model in the catalogue that would then be misrouted into the very 400
-         * this class exists to remove.
+         * model that would then be misrouted.
          */
         fun isDedicatedTranscriptionModel(modelId: String): Boolean {
             val id = modelId.lowercase(Locale.ROOT)
@@ -823,41 +1180,96 @@ class OpenRouterVoiceProvider(providerId: String, baseURL: String, apiKey: Strin
                 id.contains("transcribe") || // gpt-4o[-mini]-transcribe
                 id.contains("deepgram/")
         }
+
+        /** Pre-#280 name rule for chat-audio TTS, kept for untagged models. */
+        private fun looksLikeChatAudio(modelId: String): Boolean {
+            val id = modelId.lowercase(Locale.ROOT)
+            if (!id.contains("audio")) return false
+            return id.contains("gpt") || id.contains("openai")
+        }
+
+        /**
+         * [T-openrouter-voice-catalog] Pick the TTS route. Tagged models go by
+         * tag: "tts" → speech endpoint, the chat-audio allowlist → chat, any
+         * other tag (a chat model such as Lyria, an ASR model) → UNSUPPORTED,
+         * raised as a clear error instead of a request that can only fail.
+         * Untagged models keep the old name rule for chat-audio. Otherwise they
+         * go to the speech endpoint when they declare audio output (they passed
+         * the picker's gate) or their name says TTS.
+         */
+        fun ttsRoute(modelId: String, model: com.openminis.app.data.model.LLMModel?): TtsRoute {
+            if (modelId in com.openminis.app.data.model.VoiceRole.OPENROUTER_CHAT_AUDIO_MODELS) {
+                return TtsRoute.CHAT_AUDIO
+            }
+            when (model?.voiceRole) {
+                com.openminis.app.data.model.VoiceRole.TTS -> return TtsRoute.SPEECH_ENDPOINT
+                null -> Unit
+                else -> return TtsRoute.UNSUPPORTED
+            }
+            if (looksLikeChatAudio(modelId)) return TtsRoute.CHAT_AUDIO
+            val declaresAudioOut = model?.hasAudioOutput == true
+            val nameSaysTts = com.openminis.app.data.model.VoiceModality
+                .inferDedicatedVoiceModality(modelId, model?.displayName ?: modelId)
+                ?.second == listOf("audio")
+            return if (declaresAudioOut || nameSaysTts) TtsRoute.SPEECH_ENDPOINT else TtsRoute.UNSUPPORTED
+        }
+
+        /**
+         * [T-openrouter-voice-catalog] ASR route: true = chat/completions. A
+         * tagged model goes by tag ("stt" → transcriptions endpoint, a chat
+         * model → chat); the name rule is only the fallback for untagged ids.
+         */
+        fun routesAsrThroughChat(model: com.openminis.app.data.model.LLMModel): Boolean {
+            if (model.id in com.openminis.app.data.model.VoiceRole.OPENROUTER_CHAT_AUDIO_MODELS) return true
+            model.voiceRole?.let { return it != com.openminis.app.data.model.VoiceRole.STT }
+            return !isDedicatedTranscriptionModel(model.id)
+        }
+
+        /**
+         * `voice` for the speech endpoint: forwarded as-is, because each
+         * vendor's voices are its own (fish-audio reference ids, minimax
+         * voice_ids, kokoro names) and OpenAI's list says nothing about them.
+         * Omitted when empty, or when it is just the model id — Quick Test and
+         * read-aloud pass the entry id as the voice (the convention for vendors
+         * whose catalog entries ARE voices), and a model id is never a voice.
+         */
+        fun speechVoice(requested: String?, modelId: String): String? =
+            requested?.trim()?.takeIf { it.isNotEmpty() && it != modelId }
+
+        /** True only when the body says the credential was rejected. */
+        fun isAuthFailureBody(code: Int, body: ByteArray?): Boolean {
+            if (code != 401 && code != 403) return false
+            val text = body?.toString(Charsets.UTF_8)?.lowercase(Locale.ROOT) ?: return false
+            return AUTH_FAILURE_PHRASES.any { text.contains(it) }
+        }
+    }
+
+    /**
+     * [T-openrouter-voice-catalog] OpenMinis#280. A 401 on OpenRouter is not
+     * always about the key: sending a model to a route it is not served on
+     * also came back 401, and reporting that as "check the API key" sent users
+     * hunting for a credential problem that did not exist. Only a body that
+     * actually says so is an auth error; anything else keeps its status and
+     * OpenRouter's own message ([VoiceProviderException.Http]).
+     */
+    override fun isAuthFailure(code: Int, body: ByteArray?): Boolean = isAuthFailureBody(code, body)
+
+    /** Same attribution headers the models request already sends. */
+    override fun applyVoiceAuth(builder: Request.Builder) {
+        super.applyVoiceAuth(builder)
+        builder.header("HTTP-Referer", "https://github.com/OpenMinis/OpenMinis")
+        builder.header("X-Title", "Minis App")
     }
 
     // -- ASR ------------------------------------------------------------------
 
-    /**
-     * Inverts the base class's rule, and that inversion is what makes it
-     * general. The base gates on a small allowlist of chat-audio stems, which
-     * is right when the fallback is a REST endpoint accepting arbitrary
-     * third-party ASR ids. Here the fallback accepts only DEDICATED
-     * transcription models — a small, recognisable family — so the default
-     * flips: anything not obviously a transcription model is treated as a chat
-     * model. That covers gemini, gpt-audio, qwen-omni and every future
-     * audio-capable chat model without a second allowlist to maintain.
-     */
     override fun usesChatBasedASR(model: com.openminis.app.data.model.LLMModel): Boolean =
-        !isDedicatedTranscriptionModel(model.id)
+        routesAsrThroughChat(model)
 
     // -- TTS ------------------------------------------------------------------
 
     /**
-     * Only chat-audio models can produce audio here.
-     *
-     * Deliberately NOT extended to fish-audio and friends: whether those serve
-     * audio through this protocol on OpenRouter is unverified, and sending them
-     * a chat-audio request would trade one 400 for another. They keep the
-     * inherited path until someone confirms otherwise.
-     */
-    private fun usesChatAudioOutput(modelId: String): Boolean {
-        val id = modelId.lowercase(Locale.ROOT)
-        if (!id.contains("audio")) return false
-        return id.contains("gpt") || id.contains("openai")
-    }
-
-    /**
-     * Pick the `audio.voice` value.
+     * Pick the `audio.voice` value for the CHAT-AUDIO route.
      *
      * Callers disagree on what [VoiceOutputRequest.voice] means: for vendors
      * where a catalog entry IS a voice (ElevenLabs voice_id, Doubao speaker)
@@ -868,9 +1280,7 @@ class OpenRouterVoiceProvider(providerId: String, baseURL: String, apiKey: Strin
      * 'alloy', …" — a second 400 hiding behind the first.
      *
      * So: honour a voice the vendor actually knows, otherwise fall back to the
-     * default rather than forwarding something certain to fail. An
-     * unrecognised-but-real voice (if OpenAI adds one) degrades to the default
-     * instead of erroring, the safer direction for TTS.
+     * default rather than forwarding something certain to fail.
      */
     private fun resolvedVoice(requested: String?, modelId: String): String {
         val want = requested?.takeIf { it.isNotEmpty() } ?: return defaultVoiceOutputVoice()
@@ -883,10 +1293,27 @@ class OpenRouterVoiceProvider(providerId: String, baseURL: String, apiKey: Strin
         return defaultVoiceOutputVoice()
     }
 
+    /** `POST /v1/audio/speech` for a dedicated speech model. */
+    override fun buildVoiceOutputRequest(request: VoiceOutputRequest): Request {
+        val modelId = request.model ?: defaultVoiceOutputModel()
+        val body = JSONObject().apply {
+            put("model", modelId)
+            put("input", request.input)
+            speechVoice(request.voice, modelId)?.let { put("voice", it) }
+            put("response_format", request.responseFormat.wireValue)
+            request.speed?.let { put("speed", it.toDouble()) }
+        }
+        val builder = Request.Builder()
+            .url(composedUrlString(voiceOutputEndpointPath()))
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+        applyVoiceAuth(builder)
+        return builder.build()
+    }
+
     /**
-     * The only route that produces audio is `POST /v1/chat/completions` in the
-     * audio-preview shape, with three hard constraints (each verified against
-     * the live API):
+     * TTS dispatch by [ttsRoute]. The chat-audio route is
+     * `POST /v1/chat/completions` in the audio-preview shape, with three hard
+     * constraints (each verified against the live API):
      *   - `modalities: ["text","audio"]` + `audio: {voice, format}`;
      *   - `stream: true` is MANDATORY — otherwise "Audio output requires
      *     stream: true";
@@ -900,12 +1327,15 @@ class OpenRouterVoiceProvider(providerId: String, baseURL: String, apiKey: Strin
      */
     override suspend fun synthesize(request: VoiceOutputRequest): ByteArray {
         val modelId = request.model ?: defaultVoiceOutputModel()
-        if (!usesChatAudioOutput(modelId)) {
-            // Not a known chat-audio model — behave exactly as before rather
-            // than guessing. (This path still 400s on OpenRouter, but that is
-            // the pre-existing state for those ids, not a regression, and it
-            // keeps a working relay-hosted TTS model working if one exists.)
-            return super.synthesize(request)
+        when (ttsRoute(modelId, request.resolvedModel)) {
+            TtsRoute.SPEECH_ENDPOINT -> return executeRequest(buildVoiceOutputRequest(request))
+            TtsRoute.UNSUPPORTED -> {
+                Log.w("VoiceProvider", "OpenRouter TTS: $modelId is not a speech model (voiceRole=${request.resolvedModel?.voiceRole})")
+                throw VoiceProviderException.Unsupported(
+                    "$modelId does not support speech synthesis on OpenRouter. Pick a text-to-speech model.",
+                )
+            }
+            TtsRoute.CHAT_AUDIO -> Unit
         }
 
         val url = composedUrlString("/v1/chat/completions")
@@ -942,7 +1372,7 @@ class OpenRouterVoiceProvider(providerId: String, baseURL: String, apiKey: Strin
                     // error — an opaque "HTTP 400" is what made this bug hard
                     // to place in the first place.
                     val errBody = response.body?.bytes()
-                    if (response.code == 401 || response.code == 403) {
+                    if (isAuthFailure(response.code, errBody)) {
                         Log.e("VoiceProvider", "OpenRouter voice auth failed: HTTP ${response.code}")
                         throw VoiceProviderException.Auth()
                     }

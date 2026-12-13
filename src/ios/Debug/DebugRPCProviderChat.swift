@@ -41,12 +41,16 @@ enum DebugRPCProvider {
             case .openAIResponses: supportedCreds = ["apiKey"]
             case .xAI: supportedCreds = ["apiKey", "oauth"]
             case .kimiCode: supportedCreds = ["oauth"]
+            // [T-copilot-provider] OAuth only — there is no API-key form.
+            case .githubCopilot: supportedCreds = ["oauth"]
             case .unsupported: supportedCreds = []
             }
             let customBaseSupported: Bool
             switch type {
             case .openAI, .openRouter, .openAIResponses, .gemini, .xAI, .kimiCode: customBaseSupported = true
-            case .anthropic, .antigravity, .unsupported: customBaseSupported = false
+            // Copilot's host is fixed; a custom base would just break the
+            // header/endpoint contract the integration depends on.
+            case .anthropic, .antigravity, .githubCopilot, .unsupported: customBaseSupported = false
             }
             return [
                 "id": type.rawValue,
@@ -86,10 +90,6 @@ enum DebugRPCProvider {
         let isEnabled = (params["isEnabled"] as? Bool) ?? true
         let seedBuiltInModels = (params["seedBuiltInModels"] as? Bool) ?? true
 
-        if credentialType == .apiKey, apiKey == nil || apiKey?.isEmpty == true {
-            throw DebugRPCErr(-32602, "apiKey is required when credentialType=apiKey")
-        }
-
         let instance = ProviderInstance(
             label: label,
             providerType: providerType,
@@ -99,8 +99,24 @@ enum DebugRPCProvider {
             appendV1Suffix: appendV1Suffix
         )
 
-        // Persist credential before adding instance — if Keychain write fails we abort.
-        if credentialType == .apiKey, let key = apiKey {
+        // [T-empty-key-compat-endpoints] Keyless is a valid configuration for
+        // a third-party OpenAI/Anthropic-compatible endpoint with a custom
+        // base URL (ollama, LM Studio, an internal gateway) — the same
+        // `allowsEmptyAPIKey` predicate the rest of the app already trusts
+        // (hasAnyCredential, model refresh, AddProviderView). This RPC used
+        // to hard-refuse any empty key, which blocked agents from creating
+        // exactly the instances the UI happily creates.
+        if credentialType == .apiKey, (apiKey ?? "").isEmpty, !instance.allowsEmptyAPIKey {
+            throw DebugRPCErr(-32602, "apiKey is required when credentialType=apiKey "
+                + "(keyless is allowed only for OpenAI/Anthropic-compatible instances "
+                + "with a custom base URL)")
+        }
+
+        // Persist credential before adding instance — if Keychain write fails we
+        // abort. Never write an empty string: hasAnyCredential treats empty as
+        // absent, and an empty Keychain entry is how the AddProviderView keyless
+        // flow avoids phantom credentials too.
+        if credentialType == .apiKey, let key = apiKey, !key.isEmpty {
             ProviderKeychainHelper.saveAPIKey(key, instanceId: instance.id)
         }
         if let token = oauthToken, !token.isEmpty {
@@ -440,7 +456,7 @@ enum DebugRPCProvider {
         if params.keys.contains("contextLimitTokens") {
             group.contextLimitTokens = params["contextLimitTokens"] as? Int
         }
-        store.updateGroup(group)
+        store.updateGroup(group, orderReason: "debug-rpc")
         return ["group": groupDict(group, store: store, includeMembers: true)]
     }
 
@@ -550,11 +566,17 @@ enum DebugRPCProvider {
         }
         let beforeIds = Set(store.entries(for: id).map(\.baseModel.id))
         let start = Date()
-        await store.refreshModels(for: instance)
+        let outcome = await store.refreshModels(for: instance, caller: "refreshModels(rpc)")
         let afterEntries = store.entries(for: id)
         let afterIds = Set(afterEntries.map(\.baseModel.id))
         return [
             "instanceId": id,
+            // [T-ios-model-refresh-visible] Same outcome the Refresh row shows.
+            "source": outcome.source.rawValue,
+            "vendorError": outcome.vendorError ?? NSNull(),
+            "listed": outcome.diff.total,
+            "removed": outcome.diff.removed,
+            "listIncomplete": outcome.listIncomplete,
             "added": afterIds.subtracting(beforeIds).count,
             "updated": afterIds.intersection(beforeIds).count,
             "disappeared": beforeIds.subtracting(afterIds).count,
@@ -646,14 +668,22 @@ enum DebugRPCProvider {
             "modelEntryCount": store.entries(for: instance.id).count,
         ]
         dict["customBaseURL"] = instance.customBaseURL ?? NSNull()
-        let hasKey: Bool = {
+        // [T-empty-key-compat-endpoints] `hasCredential` answers the question a
+        // caller actually asks: "is this instance usable?" That is
+        // hasAnyCredential — the same predicate every picker, router and chat
+        // path gates on — and it is true for a keyless compatible endpoint. The
+        // old raw Keychain probe reported false for a fully working keyless
+        // instance, sending agents chasing a credential the server never
+        // wanted. `hasStoredKey` keeps the raw probe for callers that really
+        // do need to know whether a secret is stored (e.g. before an export).
+        dict["hasCredential"] = instance.hasAnyCredential
+        dict["hasStoredKey"] = {
             if instance.credentialType == .apiKey {
                 return ProviderKeychainHelper.loadAPIKey(instanceId: instance.id)?.isEmpty == false
             } else {
                 return ProviderKeychainHelper.loadOAuthString(instanceId: instance.id, account: "manual-oauth-token")?.isEmpty == false
             }
-        }()
-        dict["hasCredential"] = hasKey
+        }() as Bool
         if instance.supportsImageEndpointSetting {
             dict["imageEndpointMode"] = instance.imageEndpointMode.rawValue
             if let resolved = instance.imageEndpointResolved {
@@ -848,6 +878,79 @@ enum DebugRPCProvider {
 @MainActor
 enum DebugRPCChat {
 
+    /// [T-msgidx-oob-repro] `chat.debugRemoveMessages` — TEST HOOK.
+    ///
+    /// Removes `count` UI rows from the FRONT of the LIVE view model's
+    /// `messages` array (never the trailing assistant), simulating the
+    /// external mid-loop mutations the agent loop's msgIdx resync exists to
+    /// survive: an iCloud inbound rebuild, a compaction sweep, a user delete.
+    /// Exists to deterministically reproduce (and then regression-test) the
+    /// crash family where `messages[msgIdx]` is subscripted with a stale
+    /// index after a suspension — timing the call into a stalled provider
+    /// stream lands the mutation inside the exact windows that crash in the
+    /// field (1.11(15) .ips 2026-08-15 14:02, runAgentLoop reminder path).
+    /// Deliberately mutates ONLY the UI array (not agentHistory, not the DB)
+    /// — same shape as the sync-rebuild mutation.
+    static func debugRemoveMessages(params: [String: Any]) async throws -> [String: Any] {
+        guard let sid = params["sessionId"] as? String, !sid.isEmpty else {
+            throw DebugRPCErr(-32602, "Missing required param: sessionId")
+        }
+        let count = max(1, min((params["count"] as? Int) ?? 2, 10))
+        return await MainActor.run {
+            let (vm, _) = ViewModelCache.shared.getOrCreate(for: sid)
+            let before = vm.messages.count
+            var removed = 0
+            while removed < count, vm.messages.count > 1 {
+                vm.messages.remove(at: 0)
+                removed += 1
+            }
+            AppLogger(category: "DebugRPC").warning("[MsgIdxRepro] removed \(removed) leading UI rows (\(before) → \(vm.messages.count)) sid=\(sid.prefix(8))")
+            return ["before": before, "removed": removed, "after": vm.messages.count]
+        }
+    }
+
+    /// [T-ios-delete-from-message] `chat.deleteFromMessage` — TEST HOOK.
+    ///
+    /// Drives `AIChatViewModel.deleteFromMessage` on the live view model and
+    /// reports the before/after size of all THREE stores the suffix delete has
+    /// to keep in step (UI rows, model-facing agentHistory, persisted rows), so
+    /// a test can assert they stay consistent — in particular that the surviving
+    /// history never ends on a dangling tool_use.
+    ///
+    /// `index` selects the n-th USER bubble (0-based) instead of requiring a
+    /// message UUID, which is what a script actually has on hand.
+    static func deleteFromMessage(params: [String: Any]) async throws -> [String: Any] {
+        guard let sid = params["sessionId"] as? String, !sid.isEmpty else {
+            throw DebugRPCErr(-32602, "Missing required param: sessionId")
+        }
+        let userIndex = (params["index"] as? Int) ?? 0
+        // Make sure the view model has its UI loaded — a session that isn't
+        // open in the app has an empty `messages`/`agentHistory`, and the
+        // delete would be a silent no-op.
+        let (vm, _) = await MainActor.run { ViewModelCache.shared.getOrCreate(for: sid) }
+        await vm.loadSession()
+        return await MainActor.run {
+            let userIds = vm.messages.filter { $0.role == .user }.map(\.id)
+            guard userIndex >= 0, userIndex < userIds.count else {
+                return ["error": "index \(userIndex) out of range (userBubbles=\(userIds.count))"]
+            }
+            let beforeMsgs = vm.messages.count
+            let beforeHistory = vm.agentHistory.count
+            vm.deleteFromMessage(userIds[userIndex])
+            return [
+                "userBubblesBefore": userIds.count,
+                "messagesBefore": beforeMsgs,
+                "messagesAfter": vm.messages.count,
+                "historyBefore": beforeHistory,
+                "historyAfter": vm.agentHistory.count,
+                "trailingHistoryRole": vm.agentHistory.last.map { "\($0.role)" } ?? "none",
+                "trailingHasToolUse": vm.agentHistory.last.map { entry in
+                    entry.parts.contains { if case .toolUse = $0 { return true }; return false }
+                } ?? false,
+            ]
+        }
+    }
+
     static func modelsList(params: [String: Any]) throws -> [String: Any] {
         let includeHidden = (params["includeHidden"] as? Bool) ?? false
         let includeDisabled = (params["includeDisabled"] as? Bool) ?? false
@@ -1037,7 +1140,7 @@ enum DebugRPCChat {
         }
 
         if isNewSession {
-            await vm.ensureSessionReturningId()
+            await vm.ensureSessionReturningId(reason: .debug)
         }
 
         // Apply model selection on the session BEFORE send().
@@ -1074,8 +1177,42 @@ enum DebugRPCChat {
             store.setInferenceConfig(cfg, for: sid)
         }
 
-        vm.inputText = prompt
-        vm.send()
+        // [FIX-261029-22] Shift the clock the [Current time] stamp uses, so a
+        // gap of more than 15 minutes can be driven without waiting. Sticky:
+        // it holds for every later prompt until set again (0 = real clock).
+#if DEBUG
+        if let offset = params["clockOffsetSeconds"] as? Double {
+            UserMessageTime.debugClockOffset = offset
+        }
+#endif
+
+        // [T-paste-single-split] Faithful E2E driver for the paste pipeline:
+        // each entry in `pastedTexts` is stashed exactly as PastableUITextView's
+        // paste branch would, and its `[Pasted#N]` literal lands in the prompt —
+        // at the matching `{{PASTE<i>}}` token when present, appended otherwise.
+        // The subsequent send() then exercises the real consume/persist path.
+        var effectivePrompt = prompt
+        if let pastes = params["pastedTexts"] as? [String] {
+            for (i, pasteText) in pastes.enumerated() {
+                guard let literal = vm.stashPastedText(pasteText) else { continue }
+                let token = "{{PASTE\(i)}}"
+                if effectivePrompt.contains(token) {
+                    effectivePrompt = effectivePrompt.replacingOccurrences(of: token, with: literal)
+                } else {
+                    effectivePrompt += " \(literal)"
+                }
+            }
+        }
+        vm.inputText = effectivePrompt
+        // Mirror ChatInputBar: while a turn is running, the send button becomes
+        // "queue" — send() itself guards on isProcessing and would silently
+        // drop the prompt. Routing to enqueuePrompt makes chat.prompt faithful
+        // to the UI and lets automation exercise the queued-drain path.
+        if vm.isProcessing {
+            vm.enqueuePrompt()
+        } else {
+            vm.send()
+        }
 
         let sid = vm.sessionId ?? "unknown"
         let userMessageId = vm.messages.last(where: { $0.role == .user })?.id.uuidString ?? ""
@@ -1303,7 +1440,9 @@ enum DebugRPCChat {
         let id = try require(params["sessionId"] as? String, "sessionId")
         let cachedVM = ViewModelCache.shared.get(for: id)
         let wasRunning = cachedVM?.isProcessing ?? false
-        cachedVM?.cancel()
+        // Same entry point as the composer's Stop, so the RPC reproduces what a
+        // user tap does ([T-subagent-stop-from-own-page]).
+        cachedVM?.stopByUser()
         return ["sessionId": id, "wasRunning": wasRunning, "cancelled": wasRunning]
     }
 
@@ -1335,6 +1474,15 @@ enum DebugRPCChat {
         let id = try require(params["sessionId"] as? String, "sessionId")
         let confirm = (params["confirm"] as? Bool) ?? false
         guard confirm else { throw DebugRPCErr(-32602, "confirm=true required") }
+        let all = await ChatStore.shared.sessionIdsWithDescendants([id])
+        await MainActor.run {
+            for sid in all {
+                AgentJobRegistry.shared.cancelAll(parent: sid, reason: "sessionDeleted")
+                AgentJobRegistry.shared.cancelAll(session: sid, reason: "sessionDeleted")
+                ViewModelCache.shared.remove(sessionId: sid)
+                BrowserUseOffloadBridge.releasePool(forSession: sid)
+            }
+        }
         await ChatStore.shared.deleteSession(id)
         ProviderConfigStore.shared.removeBinding(for: id)
         ProviderConfigStore.shared.removeInferenceConfig(for: id)
@@ -1361,6 +1509,7 @@ enum DebugRPCChat {
                 // invisible to every RPC-driven check — the field the feature
                 // is about could not be observed at all.
                 "desc": f.desc ?? NSNull(),
+                "autoAssign": f.autoAssign,   // [FEAT-261104-01]
                 "memberCount": memberIds.count,
                 "lastActivity": activity[f.id].map { $0.timeIntervalSince1970 } ?? NSNull(),
             ])
@@ -1371,9 +1520,10 @@ enum DebugRPCChat {
     static func foldersCreate(params: [String: Any]) async throws -> [String: Any] {
         let name = try require(params["name"] as? String, "name")
         let desc = params["desc"] as? String
-        let folder = await ChatStore.shared.createFolder(name: name, desc: desc)
+        let folder = await ChatStore.shared.createFolder(
+            name: name, desc: desc, autoAssign: params["autoAssign"] as? Bool ?? false)
         await Self.notifySessionListChanged()
-        return ["id": folder.id, "name": folder.name, "desc": folder.desc ?? NSNull()]
+        return ["id": folder.id, "name": folder.name, "desc": folder.desc ?? NSNull(), "autoAssign": folder.autoAssign]
     }
 
     /// Move sessions into a folder (or out of any folder when folderId is
@@ -1409,6 +1559,7 @@ enum DebugRPCChat {
                     "title": sess.title ?? NSNull(),
                     "category": sess.category ?? NSNull(),
                     "updatedAt": sess.updatedAt.timeIntervalSince1970,
+                    "folderSource": sess.folderSource ?? NSNull(),   // [FEAT-261104-01]
                 ])
             }
         }
@@ -1420,6 +1571,7 @@ enum DebugRPCChat {
             "color": folder.color ?? NSNull(),
             "origin": folder.origin,
             "pinned": folder.isPinned,
+            "autoAssign": folder.autoAssign,
             "createdAt": folder.createdAt.timeIntervalSince1970,
             "updatedAt": folder.updatedAt.timeIntervalSince1970,
             "memberCount": members.count,
@@ -1444,6 +1596,32 @@ enum DebugRPCChat {
         return ["folderId": id, "name": name]
     }
 
+    /// [FEAT-261030-04] The chain after a file drop on a folder card: copies
+    /// each path (absolute, or relative to the app's home directory, e.g.
+    /// "tmp/notes.md") into the shared container the way the drop does, then
+    /// hands the names to ContentView.importFilesIntoFolder.
+    static func foldersImportFiles(params: [String: Any]) async throws -> [String: Any] {
+        let id = try require(params["folder"] as? String ?? params["folderId"] as? String, "folder")
+        let paths = try require(params["paths"] as? [String], "paths")
+        guard await ChatStore.shared.getFolder(id) != nil else {
+            throw DebugRPCErr(-32602, "Unknown folder '\(id)'. Use debug.folders.list.")
+        }
+        var names: [String] = []
+        var missing: [String] = []
+        for (index, path) in paths.enumerated() {
+            let url = path.hasPrefix("/") ? URL(fileURLWithPath: path)
+                : URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(path)
+            guard FileManager.default.fileExists(atPath: url.path) else { missing.append(path); continue }
+            if let name = FolderFileImport.copyFile(url, index: index) { names.append(name) }
+        }
+        let fileNames = names
+        await MainActor.run {
+            NotificationCenter.default.post(name: .folderImportFiles, object: nil,
+                                            userInfo: ["folderId": id, "fileNames": fileNames])
+        }
+        return ["folder": id, "fileNames": fileNames, "missing": missing]
+    }
+
     /// Inject a session badge with a back-dated entry stamp — exercises the
     /// group-card 24h freshness filter from tests (real paused states need a
     /// genuine interruption, unreachable headlessly).
@@ -1460,6 +1638,222 @@ enum DebugRPCChat {
         }
         await Self.notifySessionListChanged()
         return ["sessionId": id, "state": raw, "ageHours": ageHours]
+    }
+
+    // MARK: - Unread section (FEAT-261024-04)
+
+    static func unreadList() async -> [String: Any] {
+        // [FIX-261028-10] Which marked sessions are home-list chats: the
+        // count the icon badge and the list must agree on.
+        let marked = await MainActor.run { SessionBadgeStore.shared.unreadSessionIds }
+        var visible: [String] = [], hidden: [[String: Any]] = []
+        for sid in marked.sorted() {
+            if let s = await ChatStore.shared.getSession(sid) {
+                if s.isChild { hidden.append(["sessionId": sid, "reason": "subAgent", "parentSessionId": s.parentSessionId ?? ""]) }
+                else { visible.append(sid) }
+            } else {
+                hidden.append(["sessionId": sid, "reason": "missing"])
+            }
+        }
+        var out = await unreadListState()
+        let bka = await MainActor.run { () -> (Int, Int) in
+            let m = BackgroundKeepAliveManager.shared
+            let tracker = SessionActivityTracker.shared
+            let unread = AppBadge.conversations(marked, draftAliases: tracker.draftAliases,
+                                                subAgentSessions: tracker.subAgentSessions)
+            return (m.lastBadgeTotal, unread.count)
+        }
+        out["visibleUnread"] = ["count": visible.count, "ids": visible] as [String: Any]
+        out["hiddenUnread"] = hidden
+        out["appBadge"] = ["shown": bka.0, "unreadCounted": bka.1] as [String: Any]
+        return out
+    }
+
+    private static func unreadListState() async -> [String: Any] {
+        await MainActor.run {
+            let store = SessionBadgeStore.shared
+            let model = UnreadSectionModel.shared
+            func rows(_ m: [String: Date]) -> [[String: Any]] {
+                m.sorted { $0.value > $1.value }.map {
+                    ["sessionId": $0.key, "unreadAt": $0.value.timeIntervalSince1970]
+                }
+            }
+            return [
+                "unread": rows(store.unreadTimestamps),
+                "read": store.readTimestamps.sorted { $0.value > $1.value }.map {
+                    ["sessionId": $0.key, "readAt": $0.value.timeIntervalSince1970]
+                },
+                "applied": ["unread": rows(model.snapshot.unread), "read": model.snapshot.readAt.count,
+                            "active": model.snapshot.activeAt.count, "running": model.snapshot.running.count],
+                "retentionSeconds": SessionBadgeStore.readRetention,
+                // [FEAT-261107-09] The Recent section's inputs.
+                "mode": UnreadPartition.mode == .recent ? "recent" : "unread",
+                "recent": [
+                    "windowSeconds": SessionBadgeStore.recentWindow,
+                    "activeAt": store.activeTimestamps.sorted { $0.value > $1.value }.map {
+                        ["sessionId": $0.key, "activeAt": $0.value.timeIntervalSince1970]
+                    },
+                    "running": store.runningIds.sorted(),
+                ] as [String: Any],
+                "enabled": model.isEnabled,
+                "maxVisible": model.maxVisible,
+                "collapsed": model.isCollapsed,
+                "showAll": model.showAll,
+                "listOnScreen": model.isListOnScreen,
+                // [FEAT-261028-02] Pinned chats + group cards above the date
+                // buckets: what the list counted now, and what the applied
+                // batch shows the section for.
+                "aboveFold": [
+                    "pinned": model.reportedPinned,
+                    "groups": model.reportedGroups,
+                    "count": model.reportedPinned + model.reportedGroups,
+                    "override": model.debugAboveFoldOverride.map { $0 as Any } ?? NSNull(),
+                    "enableAbove": UnreadPartition.enableAbove,
+                    "allowed": UnreadPartition.aboveFoldAllows(model.reportedPinned + model.reportedGroups),
+                    "applied": model.snapshot.aboveFold,
+                    "appliedAllowed": model.snapshot.aboveFoldAllows,
+                    "showing": model.isEnabled && model.snapshot.aboveFoldAllows,
+                ] as [String: Any],
+            ]
+        }
+    }
+
+    static func unreadMark(params: [String: Any]) async throws -> [String: Any] {
+        let id = try require(params["sessionId"] as? String, "sessionId")
+        let unread = (params["unread"] as? Bool) ?? true
+        // [FIX-261028-10] A sub agent's conversation is refused, as from any
+        // other source: looked up first so the refusal is immediate.
+        let isSubAgent = await ChatStore.shared.getSession(id)?.isChild ?? false
+        let now = await MainActor.run { () -> Bool in
+            let store = SessionBadgeStore.shared
+            if isSubAgent { store.noteSubAgentSessions([id]) }
+            if unread { store.markUnread(id) } else { store.markRead(id) }
+            return store.hasUnread(for: id)
+        }
+        return ["sessionId": id, "unread": now, "refused": unread && !now, "subAgent": isSubAgent]
+    }
+
+    static func unreadMarkAll() async -> [String: Any] {
+        let marked = await MainActor.run { SessionBadgeStore.shared.markAllRead() }
+        return ["marked": Array(marked.keys)]
+    }
+
+    /// [FEAT-261025-01] Shorten (or restore) how long read rows stay, for
+    /// this run only. seconds <= 0 or omitted: back to 15 minutes.
+    static func unreadSetRetention(params: [String: Any]) async -> [String: Any] {
+        let seconds = (params["seconds"] as? Double) ?? (params["seconds"] as? Int).map(Double.init) ?? 0
+        let value = await MainActor.run { () -> Double in
+            SessionBadgeStore.readRetention = seconds > 0 ? seconds : UnreadRetention.defaultSeconds
+            // [FEAT-261107-09] The Recent window follows, for the same run.
+            SessionBadgeStore.recentWindow = seconds > 0 ? seconds : RecentRetention.windowSeconds
+            return SessionBadgeStore.readRetention
+        }
+        let window = await MainActor.run { SessionBadgeStore.recentWindow }
+        return ["retentionSeconds": value, "recentWindowSeconds": window]
+    }
+
+    /// [FEAT-261025-01] Run the return-to-foreground check now, as a
+    /// background -> active transition would.
+    static func unreadSimulateForeground() async -> [String: Any] {
+        await MainActor.run {
+            let store = SessionBadgeStore.shared
+            let before = store.readTimestamps.count, activeBefore = store.activeTimestamps.count
+            UnreadSectionModel.shared.returnedToForeground(trigger: "debug")
+            let after = store.readTimestamps.count
+            return ["readBefore": before, "readAfter": after, "retentionSeconds": SessionBadgeStore.readRetention,
+                    "activeBefore": activeBefore, "activeAfter": store.activeTimestamps.count,
+                    "recentWindowSeconds": SessionBadgeStore.recentWindow]
+        }
+    }
+
+    /// [FEAT-261030-08] DEBUG ONLY: start a user_ask in a session as the
+    /// tool would, minus the model - kept in memory only and dropped once it
+    /// resolves, so nothing reaches the conversation or the model. For the
+    /// in-app ask banner (and the card / notification) on a device.
+    static func userAskBegin(params: [String: Any]) async throws -> [String: Any] {
+        let sid = try require(params["sessionId"] as? String, "sessionId")
+        let questions = params["questions"] as? [[String: Any]]
+            ?? [["type": "options", "question": (params["question"] as? String) ?? "Which one?",
+                 "options": (params["options"] as? [String] ?? ["Option A", "Option B"]).map { ["label": $0] }]]
+        let request: UserAskRequest
+        switch UserAskParser.parse(["questions": questions]) {
+        case .success(let r): request = r
+        case .failure(let e): throw DebugRPCErr(-32602, "\(e)")
+        }
+        let minutes = (params["timeoutMinutes"] as? Int) ?? 10
+        let title = await ChatStore.shared.getSession(sid)?.title
+        return await MainActor.run {
+            var ask = PendingAsk(requestId: UUID().uuidString, sessionId: sid, toolCallId: "debug-ask-\(UUID().uuidString)",
+                                 questions: request.questions, createdAt: Date(), timeoutMinutes: minutes)
+            ask.sessionTitle = title
+            // [FEAT-261030-09] card: true also puts the card in the chat - an
+            // assistant message holding the user_ask block, inserted in the
+            // loaded chat's messages (in memory only; a reload drops it), at
+            // message index `atMessage` (default: the end).
+            var cardAt: Int? = nil
+            if params["card"] as? Bool == true, let vm = ViewModelCache.shared.peek(sid) {
+                let block = AssistantBlock(kind: .userAskTool, content: "", toolStatus: .running, toolUseId: ask.toolCallId)
+                let at = min(max(0, (params["atMessage"] as? Int) ?? vm.messages.count), vm.messages.count)
+                vm.messages.insert(ChatMessage(role: .assistant, content: "", blocks: [block]), at: at)
+                cardAt = at
+            }
+            UserAskCenter.shared.beginEphemeralForDebug(UserAskRecord(ask: ask))
+            return ["requestId": ask.requestId, "sessionId": sid, "questions": request.questions.count,
+                    "timeoutMinutes": minutes, "cardAtMessage": cardAt as Any]
+        }
+    }
+
+    /// [FEAT-261030-08] The in-app ask banner's state.
+    static func userAskBanner() async -> [String: Any] {
+        await MainActor.run {
+            let s = UserAskBannerCenter.shared.state
+            var phase: [String: Any] = ["name": "idle"]
+            switch s.phase {
+            case .idle: break
+            case .showing(let d): phase = ["name": "showing", "secondsLeft": d - Date().timeIntervalSince1970]
+            case .expanded(let left): phase = ["name": "expanded", "secondsLeft": left]
+            }
+            func item(_ i: UserAskBannerQueue.Item) -> [String: Any] {
+                ["requestId": i.requestId, "sessionId": i.sessionId, "targetSessionId": i.targetSessionId,
+                 "questionIndex": i.questionIndex]
+            }
+            return ["current": s.current.map(item) as Any, "phase": phase, "waiting": s.queue.map(item),
+                    "waitingCount": s.waitingCount, "done": Array(s.done),
+                    "context": ["viewing": Array(s.context.viewing), "keyboardUp": s.context.keyboardUp,
+                                "background": s.context.background],
+                    "activeSessionId": AIChatViewModel.activeSessionId as Any]
+        }
+    }
+
+    /// [FEAT-261107-09] Put a chat into (or take it out of) the tracker's
+    /// running set, as a loop starting or ending would: the spinner, the
+    /// Recent section's run start / end activity and its normal colour,
+    /// without a model. For devices with no working provider.
+    static func unreadSimulateRun(params: [String: Any]) async throws -> [String: Any] {
+        let id = try require(params["sessionId"] as? String, "sessionId")
+        let running = (params["running"] as? Bool) ?? true
+        return await MainActor.run {
+            let tracker = SessionActivityTracker.shared
+            if running { tracker.activeSessions.insert(id) } else { tracker.activeSessions.remove(id) }
+            return ["sessionId": id, "running": tracker.activeSessions.contains(id),
+                    "storeRunning": SessionBadgeStore.shared.runningIds.contains(id)]
+        }
+    }
+
+    static func unreadSetSettings(params: [String: Any]) async -> [String: Any] {
+        await MainActor.run {
+            let model = UnreadSectionModel.shared
+            if let v = params["enabled"] as? Bool { model.isEnabled = v }
+            if let v = params["maxVisible"] as? Int, UnreadSectionModel.sizeChoices.contains(v) { model.maxVisible = v }
+            if let v = params["collapsed"] as? Bool { model.isCollapsed = v }
+            if let v = params["showAll"] as? Bool { model.showAll = v }
+            // [FEAT-261107-09] Above-fold count override for the gate test;
+            // a negative number goes back to the list's real count.
+            if let v = params["aboveFoldOverride"] as? Int { model.debugAboveFoldOverride = v >= 0 ? v : nil }
+            return ["enabled": model.isEnabled, "maxVisible": model.maxVisible,
+                    "collapsed": model.isCollapsed, "showAll": model.showAll,
+                    "aboveFoldOverride": model.debugAboveFoldOverride.map { $0 as Any } ?? NSNull()]
+        }
     }
 
     /// Set the app's Theme override (mirrors Settings → Appearance → Theme:
@@ -1497,13 +1891,45 @@ enum DebugRPCChat {
         return ["folderId": id, "pinned": pinned]
     }
 
+    /// [T-titlegen-regenerate-folder] Drive the manual "regenerate title"
+    /// action for tests — the real entry point is a session-row long-press
+    /// menu the tap synthesizer can't reach. Returns the resulting title and
+    /// folder id so folder-suggestion behavior is directly assertable.
+    static func titleRegenerate(params: [String: Any]) async throws -> [String: Any] {
+        let sessionId = try require(params["sessionId"] as? String, "sessionId")
+        try await AIChatViewModel.regenerateSessionTitle(sessionId: sessionId)
+        guard let session = await ChatStore.shared.getSession(sessionId) else {
+            throw DebugRPCErr(-32602, "Session not found after regenerate")
+        }
+        await notifySessionListChanged()
+        return [
+            "sessionId": sessionId,
+            "title": session.title ?? NSNull(),
+            "folderId": session.folderId ?? NSNull(),
+        ]
+    }
+
     /// Toggle the auto-grouping setting (Settings → Appearance → Grouping)
     /// for tests — the toggle lives in a sheet the tap synthesizer can't
     /// reach, and title-generation reads this defaults key directly.
     static func foldersSetAutoGrouping(params: [String: Any]) async throws -> [String: Any] {
         let enabled = try require(params["enabled"] as? Bool, "enabled")
-        UserDefaults.standard.set(enabled, forKey: "autoGroupingEnabled")
+        UserDefaults.standard.set(enabled, forKey: AutoGroupingSetting.key)
         return ["enabled": enabled]
+    }
+
+    /// [FEAT-261104-01] Switch one folder's auto-grouping on or off.
+    /// [FEAT-261108-19] Deprecated: the column is kept for compatibility with
+    /// older builds; no UI sets it and auto-grouping no longer reads it.
+    static func foldersSetAutoAssign(params: [String: Any]) async throws -> [String: Any] {
+        let id = try require(params["folderId"] as? String, "folderId")
+        let on = try require(params["autoAssign"] as? Bool, "autoAssign")
+        guard await ChatStore.shared.getFolder(id) != nil else {
+            throw DebugRPCErr(-32602, "Unknown folderId '\(id)'. Use debug.folders.list.")
+        }
+        await ChatStore.shared.setFolderAutoAssign(id, on)
+        await Self.notifySessionListChanged()
+        return ["folderId": id, "autoAssign": on]
     }
 
     /// Kick the sidebar's existing external-mutation refresh channel — the
@@ -1591,7 +2017,15 @@ enum DebugRPCChat {
 
         let beforeMarkers = await ChatStore.shared.compactMarkers(sessionId: sid).count
 
+        // [T-ios-compact-task-binding] Deliberately still an inline await rather
+        // than startCompactTask: this RPC's contract is to block until the
+        // compaction settles, and it does that by polling isCompacting below.
+        // Wrapping it in a Task would return here immediately and race that
+        // poll. The origin is still stamped so that if the user hits Stop mid-
+        // RPC, cancel() applies the right cleanup (no promptQueue rollback).
+        await MainActor.run { vm.compactOrigin = .debugRPC }
         await vm.compactBefore(msgUUID, includesBoundary: includesBoundary)
+        await MainActor.run { vm.compactOrigin = nil }
 
         // compactBefore is async + drives an LLM call internally. Poll until
         // isCompacting / isProcessing both clear (or timeout).
@@ -1687,6 +2121,88 @@ enum DebugRPCChat {
             "blockCount": blockCount,
             "role": role.rawValue,
         ]
+    }
+
+    /// [PERF-261020-03] Create a NEW session filled with a synthetic agent
+    /// history of about `targetTokens` estimated tokens, for measuring how the
+    /// send path scales with context length. Shaped like a real tool-heavy
+    /// session: every iteration is assistant(thinking + short text + toolUse)
+    /// followed by user(toolResult), with a user text turn every
+    /// `iterationsPerTurn` iterations. All content is generated filler marked
+    /// SYNTHETIC; nothing is copied from real sessions.
+    static func perfSeedSession(params: [String: Any]) async throws -> [String: Any] {
+        let targetTokens = max(500, (params["targetTokens"] as? Int) ?? 100_000)
+        let toolResultChars = max(100, (params["toolResultChars"] as? Int) ?? 6_000)
+        let thinkingChars = max(0, (params["thinkingChars"] as? Int) ?? 1_200)
+        let iterationsPerTurn = max(1, (params["iterationsPerTurn"] as? Int) ?? 6)
+        let modelId = (params["modelId"] as? String) ?? "synthetic-perf"
+        let title = (params["title"] as? String) ?? "[SYNTHETIC perf] ~\(targetTokens / 1000)K tokens"
+
+        let entryId = params["modelEntryId"] as? String
+        if let entryId, ProviderConfigStore.shared.entry(for: entryId) == nil {
+            throw DebugRPCErr(-32602, "Unknown modelEntryId: \(entryId)")
+        }
+        let session = await ChatStore.shared.createSession(modelId: modelId, title: title, source: "debug-perf-seed")
+        let sid = session.id
+        if let entryId {
+            ProviderConfigStore.shared.setBinding(SessionModelBinding(
+                sessionId: sid, primarySource: .directEntry(modelEntryId: entryId)), for: sid)
+        }
+        let vocab = ["synthetic", "filler", "build", "log", "line", "value", "index", "result", "path",
+                     "status", "ok", "field", "record", "count", "token", "\u{5408}\u{6210}", "\u{6570}\u{636E}",
+                     "\u{6D4B}\u{8BD5}", "\u{884C}", "\u{7ED3}\u{679C}"]
+        var rng = SeededLCG(seed: UInt64((params["seed"] as? Int) ?? 0x5E4D))
+        func filler(_ chars: Int, prefix: String) -> String {
+            var out = prefix
+            out.reserveCapacity(chars + 64)
+            var line = 0
+            while out.count < chars {
+                line += 1
+                out += "\n[\(line)] "
+                for _ in 0..<12 { out += vocab[Int(rng.next()) % vocab.count] + " " }
+            }
+            return out
+        }
+
+        var batch: [RawMessage] = []
+        var tokens = 0, messageCount = 0, iteration = 0
+        var stamp = Date().addingTimeInterval(-86_400)
+        func push(_ role: MessageRole, _ parts: [ContentPart], reasoning: String? = nil) {
+            stamp = stamp.addingTimeInterval(2)
+            batch.append(RawMessage(id: UUID().uuidString.lowercased(), sessionId: sid, role: role, parts: parts,
+                                    createdAt: stamp, tokenUsage: nil, reasoningContent: reasoning,
+                                    streamInterruptCount: 0, sortOrder: 0))
+            messageCount += 1
+        }
+        while tokens < targetTokens {
+            if iteration % iterationsPerTurn == 0 {
+                let ask = "SYNTHETIC user turn \(iteration / iterationsPerTurn + 1): run the next synthetic step."
+                push(.user, [.text(ask)])
+                tokens += ContextSizeMeter.estimateTokens(ask)
+            }
+            let callId = "call_perf_\(iteration)"
+            let thinking = thinkingChars > 0 ? filler(thinkingChars, prefix: "SYNTHETIC thinking \(iteration).") : nil
+            let note = "SYNTHETIC step \(iteration)."
+            let input = "{\"command\":\"echo synthetic \(iteration)\",\"tool_title\":\"Synthetic step \(iteration)\"}"
+            push(.assistant, [.text(note), .toolUse(ToolUse(toolUseId: callId, name: "shell_execute", input: input,
+                                                             description: "Synthetic step \(iteration)", thoughtSignature: nil))],
+                 reasoning: thinking)
+            let output = filler(toolResultChars, prefix: "SYNTHETIC tool output \(iteration).")
+            push(.user, [.toolResult(ToolResult(toolUseId: callId, output: output, success: true, mediaRef: nil,
+                                                snapshot: nil, pageURL: nil, status: "success"))])
+            tokens += ContextSizeMeter.estimateTokens(note) + ContextSizeMeter.estimateTokens(input)
+                + ContextSizeMeter.estimateTokens(output) + (thinking.map { ContextSizeMeter.estimateTokens($0) } ?? 0)
+            iteration += 1
+            if batch.count >= 200 {
+                await ChatStore.shared.appendMessages(batch)
+                batch.removeAll(keepingCapacity: true)
+            }
+        }
+        let closing = "SYNTHETIC final answer for the seeded history."
+        push(.assistant, [.text(closing)])
+        await ChatStore.shared.appendMessages(batch)
+        return ["sessionId": sid, "messages": messageCount, "iterations": iteration,
+                "estimatedTokens": tokens, "title": title]
     }
 
     /// Build a markdown blob whose total length is roughly `targetChars`,

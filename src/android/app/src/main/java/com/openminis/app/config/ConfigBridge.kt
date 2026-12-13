@@ -3,6 +3,9 @@ package com.openminis.app.config
 import com.openminis.app.config.audit.ConfigAuditActor
 import com.openminis.app.config.audit.ConfigAuditEntry
 import com.openminis.app.config.audit.ConfigAuditLog
+import com.openminis.app.config.readable.ConfigReadableRenderer
+import com.openminis.app.config.readable.ReadableSummary
+import com.openminis.app.config.readable.RedactedConfigValue
 import com.openminis.app.config.audit.ConfigAuditStatus
 import com.openminis.app.config.confirm.ConfigConfirmationGate
 import com.openminis.app.config.confirm.ConfirmOutcome
@@ -70,6 +73,17 @@ object ConfigBridge {
 
     // -- list-topics / topic-help --
 
+    /**
+     * [T-config-path-dotted-id] OpenMinis#390. For a collection topic, how to
+     * write a child path — surfaced by `topic-help` next to the field list,
+     * whose example paths now carry raw ids. Null for flat topics. Same text
+     * as iOS `ConfigOffloadBridge.pathNoteForTopic` (cef38f13b).
+     */
+    fun pathNoteForTopic(topic: String): String? {
+        if (ConfigRegistry.get().collection(topic) == null) return null
+        return "Child paths are $topic.<entry_id>.<field>. Use entry_id exactly as `minis-config get $topic` prints it — dots and slashes need no escaping."
+    }
+
     fun allTopics(): JSONArray =
         JSONArray().also { arr -> for (t in ConfigRegistry.get().topics()) arr.put(t) }
 
@@ -84,6 +98,8 @@ object ConfigBridge {
                     put("access", f.access.name.lowercase())
                     put("risk", f.risk.name.lowercase())
                     put("revertable", f.revertable)
+                    // [FEAT-261125-39] `set` runs something; nothing is stored.
+                    if (f is ConfigActionField) put("action", true)
                 })
             }
         }
@@ -193,8 +209,17 @@ object ConfigBridge {
         if (!MinisConfigPermissionStore.isEnabled) return disabledErrorEnvelope()
         val field = ConfigRegistry.get().resolveField(path) ?: return JSONObject().apply {
             put("ok", false)
-            put("error", "unknown_path")
-            put("reason", "No registered field at '$path'.")
+            // [FEAT-261129-01] A collection may say the entry itself is
+            // missing (`get mcp.<unknown>`): not_found, not unknown_path.
+            val missing = ConfigRegistry.get().missingEntryReason(path)
+            if (missing != null) {
+                put("error", "not_found")
+                put("reason", missing)
+            } else {
+                put("error", "unknown_path")
+                // [T-config-path-dotted-id] Says which part was wrong.
+                put("reason", ConfigRegistry.get().explainUnknownPath(path))
+            }
         }
         if (field.access == ConfigAccess.HIDDEN) return JSONObject().apply {
             put("ok", false)
@@ -311,6 +336,12 @@ object ConfigBridge {
         //    or hidden path before bothering the user.
         val resolved = ArrayList<Resolved>(items.length())
         val resolvedItems = ArrayList<PendingConfigChangeItem>(items.length())
+        // [T-config-readable] One user-facing description per resolved item,
+        // index-aligned with `resolved`. Rendered HERE, before the dialog and
+        // before any write, so a record about to be removed is still named.
+        // Goes to the dialog row and the audit row ONLY — never into the CLI
+        // response (applied[], errors, user_message stay as they were).
+        val readables = ArrayList<ReadableSummary>(items.length())
         for (i in 0 until items.length()) {
             val raw = items.optJSONObject(i) ?: continue
             val rawPath = raw.optString("path", "")
@@ -357,7 +388,9 @@ object ConfigBridge {
                 // the displayed / audit-logged copy is masked. A `$$ENV`
                 // reference passes through (it's a pointer, not the
                 // secret). Mirrors iOS ConfigOffloadBridge:435-441.
-                val redactedNewValue = if (isAppend) parsedValue.redactingSecrets() else parsedValue
+                // [FEAT-261129-01] Through the collection, which may mask
+                // more than SECRET_KEYS (MCP header / env values).
+                val redactedNewValue = if (isAppend) coll.redactAddPayload(parsedValue) else parsedValue
                 resolved.add(
                     Resolved(
                         field = null,
@@ -372,6 +405,15 @@ object ConfigBridge {
                         auditNewValue = redactedNewValue,
                     )
                 )
+                val readable = if (isAppend) {
+                    ConfigReadableRenderer.forCollectionAdd(coll, RedactedConfigValue.payload(redactedNewValue))
+                } else {
+                    ConfigReadableRenderer.forCollectionRemove(
+                        coll,
+                        (parsedValue as? ConfigValue.Str)?.value ?: parsedValue.displayString,
+                    )
+                }
+                readables.add(readable)
                 resolvedItems.add(
                     PendingConfigChangeItem(
                         displayName = coll.displayName,
@@ -380,6 +422,7 @@ object ConfigBridge {
                         newDisplay = if (isAppend) redactedNewValue.displayString else "",
                         verb = if (isAppend) "add" else "remove",
                         risk = coll.risk,
+                        readable = readable,
                     )
                 )
                 continue
@@ -389,7 +432,8 @@ object ConfigBridge {
                 ?: return JSONObject().apply {
                     put("ok", false)
                     put("error", "unknown_path")
-                    put("reason", "No registered field at '$rawPath'.")
+                    // [T-config-path-dotted-id] Says which part was wrong.
+                    put("reason", ConfigRegistry.get().explainUnknownPath(resolvePath))
                 }
 
             // [T-android-config-feature-unavailable] Feature-unavailable gate
@@ -478,8 +522,13 @@ object ConfigBridge {
                     displayNew = ""
                 }
                 else -> {
-                    try {
-                        field.valueSchema.validate(parsedValue)
+                    // [FEAT-261021-03] normalize -> schema -> field checks,
+                    // all before the confirmation dialog.
+                    val normalized = try {
+                        field.normalize(parsedValue).also {
+                            field.valueSchema.validate(it)
+                            field.validate(it)
+                        }
                     } catch (e: ConfigError) {
                         return JSONObject().apply {
                             put("ok", false)
@@ -487,7 +536,7 @@ object ConfigBridge {
                             put("reason", e.message ?: e.toString())
                         }
                     }
-                    newValue = parsedValue
+                    newValue = normalized
                     displayVerb = "set"
                     displayPath = field.path
                     displayOld = oldValue.displayString
@@ -503,7 +552,12 @@ object ConfigBridge {
             // secret); only audit / display copies are masked. `$$ENV`
             // references are preserved by redactingSecrets.
             val isSecretField = field.path.substringAfterLast('.') in ConfigValue.SECRET_KEYS
-            val redactedNewValue = if (isSecretField) maskScalarSecret(newValue) else newValue
+            // [FEAT-261129-01] A field may mask secrets inside a structured
+            // value (MCP headers / env); the writer still gets newValue.
+            val shownOld = field.redactForDisplay(oldValue)
+            val shownNew = field.redactForDisplay(newValue)
+            val redactedNewValue = if (isSecretField) maskScalarSecret(newValue) else shownNew
+            val masksNew = isSecretField || shownNew != newValue
             resolved.add(
                 Resolved(
                     field = field,
@@ -513,17 +567,31 @@ object ConfigBridge {
                     scope = field.scope,
                     oldValue = oldValue,
                     newValue = newValue,
-                    auditNewValue = if (isSecretField) redactedNewValue else null,
+                    auditNewValue = if (masksNew) redactedNewValue else null,
+                    // [FEAT-261129-01] e.g. a restore reference instead of a
+                    // redacted map, so audit-revert can restore the secret.
+                    auditOldValue = field.auditOldValue(oldValue).takeIf { it != oldValue },
                 )
             )
+            // [T-config-readable] Both sides go through RedactedConfigValue —
+            // the same masking as the audit copy — so no secret can reach the
+            // rendered text.
+            val fieldLeaf = field.path.substringAfterLast('.')
+            val readable = ConfigReadableRenderer.forFieldWrite(
+                field,
+                old = RedactedConfigValue.field(fieldLeaf, shownOld),
+                new = RedactedConfigValue.field(fieldLeaf, shownNew),
+            )
+            readables.add(readable)
             resolvedItems.add(
                 PendingConfigChangeItem(
                     displayName = field.displayName,
                     path = displayPath,
-                    oldDisplay = displayOld,
-                    newDisplay = if (isSecretField) redactedNewValue.displayString else displayNew,
+                    oldDisplay = if (shownOld != oldValue) shownOld.displayString else displayOld,
+                    newDisplay = if (masksNew && displayVerb == "set") redactedNewValue.displayString else displayNew,
                     verb = displayVerb,
                     risk = field.risk,
+                    readable = readable,
                 )
             )
         }
@@ -544,16 +612,17 @@ object ConfigBridge {
         return when (outcome) {
             is ConfirmOutcome.TimedOut -> {
                 val now = System.currentTimeMillis()
-                for (r in resolved) {
+                for ((i, r) in resolved.withIndex()) {
                     audit.append(
                         ConfigAuditEntry(
                             id = UUID.randomUUID().toString(),
                             at = now, actor = actor, sessionId = sessionId,
                             scope = r.scope, key = r.rawPath,
-                            oldValueJSON = r.oldValue.jsonString(),
-                            newValueJSON = r.newValue.jsonString(),
+                            oldValueJSON = (r.auditOldValue ?: r.oldValue).jsonString(),
+                            newValueJSON = (r.auditNewValue ?: r.newValue).jsonString(),
                             confirmedAt = null, status = ConfigAuditStatus.TIMEOUT,
                             revertOf = null, caption = caption,
+                            readable = readables.getOrNull(i),
                         )
                     )
                 }
@@ -566,16 +635,17 @@ object ConfigBridge {
             }
             is ConfirmOutcome.Rejected -> {
                 val now = System.currentTimeMillis()
-                for (r in resolved) {
+                for ((i, r) in resolved.withIndex()) {
                     audit.append(
                         ConfigAuditEntry(
                             id = UUID.randomUUID().toString(),
                             at = now, actor = actor, sessionId = sessionId,
                             scope = r.scope, key = r.rawPath,
-                            oldValueJSON = r.oldValue.jsonString(),
-                            newValueJSON = r.newValue.jsonString(),
+                            oldValueJSON = (r.auditOldValue ?: r.oldValue).jsonString(),
+                            newValueJSON = (r.auditNewValue ?: r.newValue).jsonString(),
                             confirmedAt = now, status = ConfigAuditStatus.REJECTED,
                             revertOf = null, caption = caption,
+                            readable = readables.getOrNull(i),
                         )
                     )
                 }
@@ -586,7 +656,7 @@ object ConfigBridge {
                     put("user_message", "Change cancelled.")
                 }
             }
-            is ConfirmOutcome.Approved -> {
+            is ConfirmOutcome.Approved -> ConfigWriteWarnings.collect {
                 val now = System.currentTimeMillis()
                 val applied = JSONArray()
                 val auditIds = JSONArray()
@@ -596,31 +666,37 @@ object ConfigBridge {
                 // that as the call's primary error so the agent's
                 // contract holds even when the user pre-approved.
                 var earlyError: JSONObject? = null
+                // [FEAT-261125-39] `{path, result}` of each action that ran
+                // and did not succeed (see ConfigActionField).
+                val failedActions = ArrayList<JSONObject>()
                 for ((idx, row) in outcome.items.withIndex()) {
                     if (idx >= resolved.size) continue
                     val r = resolved[idx]
+                    val readable = readables.getOrNull(idx)
                     if (!row.isApproved) {
                         val auditId = UUID.randomUUID().toString()
                         audit.append(
                             ConfigAuditEntry(
                                 id = auditId, at = now, actor = actor, sessionId = sessionId,
                                 scope = r.scope, key = r.rawPath,
-                                oldValueJSON = r.oldValue.jsonString(),
-                                newValueJSON = r.newValue.jsonString(),
+                                oldValueJSON = (r.auditOldValue ?: r.oldValue).jsonString(),
+                                newValueJSON = (r.auditNewValue ?: r.newValue).jsonString(),
                                 confirmedAt = now, status = ConfigAuditStatus.REJECTED,
                                 revertOf = null, caption = caption,
+                                readable = readable,
                             )
                         )
                         continue
                     }
                     try {
                         // Two op kinds: field write vs collection add/remove.
-                        var effectiveOldJSON = r.oldValue.jsonString()
+                        var effectiveOldJSON = (r.auditOldValue ?: r.oldValue).jsonString()
                         var effectiveNewJSON = r.newValue.jsonString()
-                        var effectiveOldDisplay = r.oldValue.displayString
+                        var effectiveOldDisplay = (r.field?.redactForDisplay(r.oldValue) ?: r.oldValue).displayString
                         var effectiveNewDisplay = r.newValue.displayString
                         val displayName: String
                         val displayPath: String
+                        var actionResult: JSONObject? = null
                         if (r.collection != null && r.collectionVerb != null) {
                             when (r.collectionVerb) {
                                 CollectionVerb.APPEND -> {
@@ -653,6 +729,23 @@ object ConfigBridge {
                             }
                             displayName = r.collection.displayName
                             displayPath = r.rawPath
+                        } else if (r.field is ConfigActionField) {
+                            // [FEAT-261125-39] An action: run it, and record
+                            // what it did where a write records its new value.
+                            // It is audited as applied whether or not it
+                            // succeeded - it ran, and may have changed things.
+                            val result = r.field.perform(r.newValue)
+                            actionResult = result.toJson()
+                            displayName = r.field.displayName
+                            displayPath = r.field.path
+                            effectiveOldJSON = ConfigValue.Null.jsonString()
+                            effectiveOldDisplay = ""
+                            effectiveNewJSON = actionResult.toString()
+                            effectiveNewDisplay = if (result.ok) "done" else "failed"
+                            if (!result.ok) {
+                                failedActions.add(JSONObject().put("path", r.field.path).put("result", actionResult))
+                                AppLogger.warning(TAG, "${r.rawPath}: action failed (${result.error})")
+                            }
                         } else if (r.field != null) {
                             r.field.write(r.newValue)
                             displayName = r.field.displayName
@@ -677,6 +770,7 @@ object ConfigBridge {
                                 newValueJSON = effectiveNewJSON,
                                 confirmedAt = now, status = ConfigAuditStatus.APPLIED,
                                 revertOf = null, caption = caption,
+                                readable = readable,
                             )
                         )
                         auditIds.put(auditId)
@@ -685,6 +779,7 @@ object ConfigBridge {
                             put("display_name", displayName)
                             put("old", effectiveOldDisplay)
                             put("new", effectiveNewDisplay)
+                            if (actionResult != null) put("result", actionResult)
                         })
                     } catch (e: ConfigError.AlreadyExists) {
                         if (earlyError == null) {
@@ -734,7 +829,11 @@ object ConfigBridge {
                         put("audit_url", "minis://settings/logs?tab=config-audit")
                         put("user_message", "Settings updated. Review or revert at [Logs → Config Changes](minis://settings/logs?tab=config-audit).")
                     }
-                }
+                }.let { ConfigActionResult.finish(it, failedActions) }
+            }.let { (response, warnings) ->
+                // [T-envvar-disable] Non-fatal notes raised during the writes.
+                if (warnings.isNotEmpty()) response.put("warnings", JSONArray(warnings))
+                response
             }
         }
     }
@@ -761,6 +860,9 @@ object ConfigBridge {
         // collection's add(). null = no redaction needed (use newValue
         // for both surfaces).
         val auditNewValue: ConfigValue? = null,
+        // [FEAT-261129-01] When non-null, the audit row's old value (what
+        // audit-revert writes back) instead of `oldValue`.
+        val auditOldValue: ConfigValue? = null,
     )
 
     private enum class CollectionVerb { APPEND, REMOVE }
@@ -803,6 +905,8 @@ object ConfigBridge {
      * decides what's honored on replay.
      */
     private fun snapshotCollectionChild(coll: ConfigCollection, childId: String): ConfigValue {
+        // [FEAT-261129-01] A collection may record its own snapshot.
+        coll.removalSnapshot(childId)?.let { return it }
         val out = LinkedHashMap<String, ConfigValue>()
         out["entry_id"] = ConfigValue.Str(childId)
         for (field in coll.fields(forId = childId)) {
@@ -841,6 +945,15 @@ object ConfigBridge {
         }
     }
 
+    /**
+     * The CLI / agent view of an audit row — an explicit allow-list.
+     *
+     * [T-config-readable] `e.readable` (the human-readable description) is
+     * deliberately NOT emitted: it is for the user only (confirmation dialog
+     * + Logs → Config Changes) and must never reach the model. Keep this a
+     * field-by-field list; never serialize the whole entry. Guarded by
+     * ConfigReadableLeakTest.
+     */
     private fun auditEntryDict(e: ConfigAuditEntry): JSONObject = JSONObject().apply {
         put("id", e.id)
         put("at", isoFormatter.format(Date(e.at)))
@@ -923,13 +1036,17 @@ object ConfigBridge {
                 // Translate the snapshot's leaf field names back into
                 // collection.add() payload keys. For ModelsCollection
                 // we need provider_id + model_id + display_name.
-                val replay = LinkedHashMap<String, ConfigValue>()
-                oldVal["providerInstanceId"]?.let { replay["instance_id"] = it }
-                oldVal["modelId"]?.let { replay["model_id"] = it }
-                oldVal["displayName"]?.let { replay["display_name"] = it }
+                // [FEAT-261129-01] A collection may build its own replay.
+                val replay: ConfigValue = coll.revertPayloadForRemoval(oldVal) ?: run {
+                    val m = LinkedHashMap<String, ConfigValue>()
+                    oldVal["providerInstanceId"]?.let { m["instance_id"] = it }
+                    oldVal["modelId"]?.let { m["model_id"] = it }
+                    oldVal["displayName"]?.let { m["display_name"] = it }
+                    ConfigValue.Obj(m)
+                }
                 JSONArray().put(JSONObject().apply {
                     put("path", "${coll.basePath}.append")
-                    put("value_json", ConfigValue.Obj(replay).jsonString())
+                    put("value_json", replay.jsonString())
                 })
             }
         } else {

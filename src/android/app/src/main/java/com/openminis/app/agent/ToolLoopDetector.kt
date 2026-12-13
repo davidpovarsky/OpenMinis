@@ -18,6 +18,8 @@ data class ToolCallRecord(
     val unknownToolName: String? = null,
     val toolCallId: String? = null,
     val timestamp: Long = System.currentTimeMillis(),
+    /** [FIX-261030-17] Class of an argument-validation error, or null. */
+    val validationSignature: String? = null,
 )
 
 enum class Level { NONE, WARNING, CRITICAL }
@@ -44,9 +46,22 @@ data class ToolLoopConfig(
     val unknownToolThreshold: Int = 10,
     val criticalThreshold: Int = 20,
     val globalCircuitBreakerThreshold: Int = 30,
+    /**
+     * [T-tool-title-reminder] Remind about a missing `tool_title` on the 1st,
+     * (N+1)th, (2N+1)th… missing-title call. Mirrors iOS.
+     */
+    val toolTitleReminderEvery: Int = 10,
+    /**
+     * [FIX-261030-17] repeated_validation_error: the same argument-validation
+     * error from one tool this many times in a row (arguments may differ)
+     * appends a stop warning, again on every further multiple.
+     */
+    val repeatedValidationErrorThreshold: Int = 3,
 ) {
     init {
         require(warningThreshold > 0) { "warningThreshold must be positive" }
+        require(repeatedValidationErrorThreshold > 0) { "repeatedValidationErrorThreshold must be positive" }
+        require(toolTitleReminderEvery > 0) { "toolTitleReminderEvery must be positive" }
         require(warningThreshold < criticalThreshold) {
             "warningThreshold ($warningThreshold) must be < criticalThreshold ($criticalThreshold)"
         }
@@ -68,25 +83,110 @@ data class ToolLoopConfig(
  *   2. global_circuit_breaker    — same args + same result, ≥30 across any tool.
  *   3. known_poll_no_progress    — poll-style tool with frozen results.
  *   4. generic_repeat            — same args ≥10, regardless of result.
+ *   5. repeated_validation_error — [FIX-261030-17] the same validation error
+ *      3 times in a row from one tool, arguments varying (record() only).
  *
- * One detector instance per Session. Not thread-safe; serialize calls
- * through the agent loop's existing single-threaded dispatch.
+ * One detector instance per Session.
+ *
+ * [T-android-concurrent-tools] Thread-safe by an instance lock. This class used
+ * to say "serialize calls through the agent loop's existing single-threaded
+ * dispatch" — and that dispatch is no longer single-threaded: a turn's tool
+ * calls now run concurrently, so several threads reach [check] and [record] on
+ * the same detector at once.
+ *
+ * The failure was not theoretical. On a Pixel 6 a sub agent died with
+ * "Attempt to invoke virtual method 'String ToolCallRecord.getToolName()' on a
+ * null object reference": ArrayDeque is unsynchronized, so a concurrent
+ * `addLast` that grows the backing array leaves a transiently-null slot, and
+ * the scans below dereference it. The whole run was lost — the parent got
+ * "the agent ended with status failed before writing a final answer".
+ *
+ * Every public entry point takes the lock. Contention is irrelevant here: the
+ * work is hashing a small map and scanning a 30-element window, next to tool
+ * calls that take seconds.
  */
 class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
+
+    /** [T-android-concurrent-tools] Guards [history] and [warningBuckets]. */
+    private val lock = Any()
 
     private val history = ArrayDeque<ToolCallRecord>()
     // warningKey -> last bucket index already emitted, used to throttle warnings
     // so the LLM doesn't get the same warning attached on every single tool call.
     private val warningBuckets = HashMap<String, Int>()
 
+    /**
+     * [T-tool-title-reminder] Cumulative count of titled tool calls that came
+     * back without a `tool_title`. Not windowed like [history]; cleared by
+     * [reset] with everything else.
+     */
+    private var missingTitleCount = 0
+
+    /**
+     * [T-loop-reminder-scheduled-exempt] 1 after a scheduled-task fire, until
+     * the next recorded call consumes it. Never above 1, never below 0.
+     */
+    private var scheduledFireExemption = 0
+
     /** Drop all in-flight state. Call on session reset / new chat. */
-    fun reset() {
+    fun reset() = synchronized(lock) {
         history.clear()
         warningBuckets.clear()
+        missingTitleCount = 0
+        scheduledFireExemption = 0
+    }
+
+    /**
+     * [T-tool-title-reminder] Called after a tool ran, next to [record]. Counts
+     * calls of a tool that declares `tool_title` but arrived without a usable
+     * one, and returns the soft reminder when one is due: on the 1st, 11th,
+     * 21st… such call ([ToolLoopConfig.toolTitleReminderEvery]). The caller
+     * appends it to the model-facing tool result exactly like a loop warning.
+     * Same lock, same [warningBuckets] throttle, same [reset] lifecycle.
+     * Mirrors iOS `ToolLoopDetector.recordToolTitle`.
+     *
+     * [FIX-261031-16] A call that put its title under `title` gets the
+     * wrong-key note every time instead, and is not counted as missing.
+     */
+    fun recordToolTitle(args: JSONObject, titleDeclared: Boolean): String? {
+        if (!titleDeclared || !com.openminis.app.ui.chat.ToolTitleReminder.isMissingTitle(args)) return null
+        if (com.openminis.app.ui.chat.ToolTitleReminder.usesWrongKey(args)) {
+            AppLogger.info("ToolLoopDetector", "loop-detector: tool_title under the wrong key (title) — reminder due")
+            return com.openminis.app.ui.chat.ToolTitleReminder.WRONG_KEY_TEXT
+        }
+        return synchronized(lock) {
+            missingTitleCount += 1
+            if (!shouldEmitEvery("title:missing", missingTitleCount, config.toolTitleReminderEvery)) {
+                null
+            } else {
+                AppLogger.info("ToolLoopDetector", "loop-detector: tool_title missing count=$missingTitleCount — soft reminder due")
+                com.openminis.app.ui.chat.ToolTitleReminder.TEXT
+            }
+        }
+    }
+
+    /**
+     * [T-loop-reminder-scheduled-exempt] Called when a scheduled task (a
+     * `minis-scheduled` timer / loop) fires into this session. Polling on a
+     * schedule repeats the same call by design — e.g. reading the same terminal
+     * screen every 2 minutes — and each fire used to add one identical call to
+     * the window, so ten fires raised "[LOOP WARNING] ... identical arguments"
+     * (and 30 unchanged screens the global circuit breaker): a false positive
+     * that also polluted the model's context.
+     *
+     * Decrements the repeat count by one per fire, floored at zero: the next
+     * recorded call is not counted. The exemption does not stack (it is 0 or
+     * 1), so fires that make no tool call cannot bank credit for later user
+     * turns, and a fire that runs away within itself is still caught from its
+     * second call. Same semantics as iOS ToolLoopDetector
+     * `exemptNextCallForScheduledFire()`.
+     */
+    fun exemptNextCallForScheduledFire() = synchronized(lock) {
+        scheduledFireExemption = 1
     }
 
     /** Test-only window inspection. */
-    internal fun historySnapshot(): List<ToolCallRecord> = history.toList()
+    internal fun historySnapshot(): List<ToolCallRecord> = synchronized(lock) { history.toList() }
 
     // ─── before-execution hook ────────────────────────────────────────────────
 
@@ -95,7 +195,7 @@ class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
      * skip tool execution and surface `result.message` as a tool-error result
      * when `result.level == CRITICAL`.
      */
-    fun check(toolName: String, params: Map<String, Any?>): LoopCheckResult {
+    fun check(toolName: String, params: Map<String, Any?>): LoopCheckResult = synchronized(lock) {
         val argsHash = argsHashFor(toolName, params)
 
         // 1. unknown_tool_repeat — most specific signal, runs first.
@@ -172,10 +272,19 @@ class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
         result: String?,
         errorMessage: String? = null,
         toolCallId: String? = null,
-    ): LoopCheckResult {
+    ): LoopCheckResult = synchronized(lock) {
+        // [T-loop-reminder-scheduled-exempt] A scheduled fire's call is its
+        // expected repeat (the poll it exists to run): not counted, so fire
+        // after fire of the same command never adds up to a loop warning.
+        if (scheduledFireExemption > 0) {
+            scheduledFireExemption -= 1
+            AppLogger.info("ToolLoopDetector", "loop-detector: $toolName exempted (scheduled fire) — not counted")
+            return@synchronized LoopCheckResult.NONE
+        }
         val argsHash = argsHashFor(toolName, params)
         val resultHash = resultHashFor(result, errorMessage)
         val unknownToolName = extractUnknownToolName(errorMessage)
+        val validationSignature = validationSignatureFor(toolName, result, errorMessage)
 
         history.addLast(ToolCallRecord(
             toolName = toolName,
@@ -183,8 +292,26 @@ class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
             resultHash = resultHash,
             unknownToolName = unknownToolName,
             toolCallId = toolCallId,
+            validationSignature = validationSignature,
         ))
         while (history.size > config.historySize) history.removeFirst()
+
+        // [FIX-261030-17] repeated_validation_error. GH #493: user_ask rejected
+        // a confirm's filler `options` and the model rephrased the payload
+        // again and again; every retry differed a little, so generic_repeat
+        // (identical arguments) never fired.
+        if (validationSignature != null) {
+            val streak = countValidationStreakFromTail(toolName, validationSignature)
+            if (streak % config.repeatedValidationErrorThreshold == 0) {
+                AppLogger.info("ToolLoopDetector", "loop-detector: repeated_validation_error tool=$toolName streak=$streak")
+                return LoopCheckResult(
+                    Level.WARNING,
+                    "[LOOP WARNING] $toolName rejected the same field $streak times in a row; " +
+                        "stop rephrasing the payload and report the problem instead.",
+                    "validation:$toolName:${sha256(validationSignature).take(16)}",
+                )
+            }
+        }
 
         // Re-evaluate poll/generic warnings on the post-record window so the
         // warning text reflects the current count (including the call we just
@@ -257,6 +384,45 @@ class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
         return streak
     }
 
+    /**
+     * [FIX-261030-17] Consecutive tail records of [toolName] carrying
+     * [signature]. Other tools' records are skipped (concurrent calls
+     * interleave); a record of this tool with no or another signature (a
+     * success, a different error) ends the streak.
+     */
+    private fun countValidationStreakFromTail(toolName: String, signature: String): Int {
+        var streak = 0
+        for (rec in history.reversed()) {
+            if (rec.toolName != toolName) continue
+            if (rec.validationSignature != signature) break
+            streak++
+        }
+        return streak
+    }
+
+    /**
+     * [FIX-261030-17] The class of an argument-validation error, or null for
+     * any other outcome. Only errors that are validation by construction:
+     *  - an offload's `"code":"invalid_args"` envelope (any tool, e.g. a
+     *    shell_execute running apple-healthkit), classed by its message;
+     *  - a user_ask failure, which is always its parser rejecting the call.
+     * Array indices and numbers are folded so `questions[0]` and
+     * `questions[1]` hitting the same rule are one class; names (fields,
+     * options) are kept, so a different field is a different class. Ordinary
+     * failures (a non-zero exit, a missing file) never match.
+     */
+    private fun validationSignatureFor(toolName: String, result: String?, errorMessage: String?): String? {
+        val text = errorMessage ?: result ?: return null
+        val message = if (INVALID_ARGS_RE.containsMatchIn(text)) {
+            "invalid_args:" + (ENVELOPE_MESSAGE_RE.find(text)?.groupValues?.get(1) ?: "")
+        } else if (toolName == "user_ask" && errorMessage != null && errorMessage.startsWith("Error: ")) {
+            "user_ask:" + errorMessage.removePrefix("Error: ")
+        } else {
+            return null
+        }
+        return message.replace(INDEX_RE, "[]").replace(DIGITS_RE, "#")
+    }
+
     private fun isPollTool(toolName: String, params: Map<String, Any?>): Boolean {
         if (toolName == "command_status") return true
         if (toolName == "process") {
@@ -271,6 +437,15 @@ class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
      * so a 30-call repeat loop emits only at counts 10, 20, 30 — not on every
      * tool turn after threshold is crossed.
      */
+    private fun shouldEmitEvery(warningKey: String, count: Int, period: Int): Boolean {
+        // [T-tool-title-reminder] First-hit buckets: fires on 1, period+1, …
+        val bucket = (count - 1) / period.coerceAtLeast(1)
+        val last = warningBuckets[warningKey]
+        if (last != null && last >= bucket) return false
+        warningBuckets[warningKey] = bucket
+        return true
+    }
+
     private fun shouldEmitWarning(warningKey: String, currentCount: Int): Boolean {
         val bucket = currentCount / config.warningThreshold
         val last = warningBuckets[warningKey]
@@ -414,5 +589,11 @@ class ToolLoopDetector(private val config: ToolLoopConfig = ToolLoopConfig()) {
             RegexOption.IGNORE_CASE,
         )
         private val HEX = "0123456789abcdef".toCharArray()
+
+        // [FIX-261030-17] validationSignatureFor
+        private val INVALID_ARGS_RE = Regex(""""code"\s*:\s*"invalid_args"""")
+        private val ENVELOPE_MESSAGE_RE = Regex(""""message"\s*:\s*"((?:[^"\\]|\\.)*)"""")
+        private val INDEX_RE = Regex("""\[\d+]""")
+        private val DIGITS_RE = Regex("""\d+""")
     }
 }

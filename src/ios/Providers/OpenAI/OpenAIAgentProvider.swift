@@ -29,14 +29,82 @@ final class OpenAIAgentProvider: AgentProvider {
     /// AND same model id.
     static let responsesAPIProviderKind: String = "openai-responses"
 
+    /// [T-responses-reasoning-inherit issue #368] Identity an encrypted
+    /// reasoning item may be replayed to.
+    ///
+    /// `providerKind` alone is a FAMILY tag, so two unrelated relays both
+    /// speaking the Responses protocol share it; `model.id` alone changes on
+    /// every model-group fallback hop even when the upstream is the same relay.
+    /// Neither is the right question. What actually has to match is the
+    /// endpoint that minted the blob, because `encrypted_content` is opaque and
+    /// only that endpoint can decrypt it.
+    ///
+    /// So identity is the base URL (nil for official OpenAI). A fallback hop
+    /// between two entries on the SAME instance now keeps its reasoning instead
+    /// of silently dropping the head off a turn that still carries
+    /// `function_call` items — the shape that produced the 400 in #368. A hop
+    /// to a genuinely different upstream still degrades rather than replaying a
+    /// foreign blob.
+    var reasoningUpstreamIdentity: String {
+        provider.customBaseURL ?? "openai-official"
+    }
+
     let provider: OpenAIProvider
 
     var name: String { provider.name }
     var model: LLMModel { provider.model }
     var defaultMaxTokens: Int { provider.usesChatCompletionsAPI ? 16_384 : 32_768 }
 
+    /// [T-sse-idle-timeout] The provider's own setting, on both API paths.
+    /// [FIX-261029-08] The Responses path used to be fixed at 120 s, so a
+    /// local server behind the Responses format could not be given longer.
+    /// Codex sign-in shows no setting, so it reads the default.
+    var responseIdleTimeout: TimeInterval {
+        TimeInterval(ResponseIdleTimeoutSetting.seconds(forInstanceId: provider.providerInstanceId))
+    }
+
+    // BEGIN ChatCompletionsReasoningActivity
+    /// [T-sse-idle-timeout] Does this chunk's `delta` carry reasoning the model
+    /// actually produced? Used to keep the stall watchdog fed while the
+    /// thinking level is off: such reasoning is accumulated but not streamed
+    /// to the UI, so without this a model that reasons for two minutes looked
+    /// exactly like a dead stream.
+    ///
+    /// Only real output counts. An empty string, a missing field, a role-only
+    /// delta and an SSE comment / keepalive line do not - a relay can send
+    /// those forever after its upstream has died.
+    static func deltaCarriesReasoning(_ delta: [String: Any], interleavedField: String?) -> Bool {
+        var fields = ["reasoning_content", "reasoning", "reasoning_text"]
+        if let f = interleavedField, !f.isEmpty, !fields.contains(f) { fields.append(f) }
+        for f in fields {
+            if let s = delta[f] as? String, !s.isEmpty { return true }
+        }
+        if let details = delta["reasoning_details"] as? [[String: Any]] {
+            for item in details {
+                switch item["type"] as? String {
+                case "reasoning.text": if let s = item["text"] as? String, !s.isEmpty { return true }
+                case "reasoning.summary": if let s = item["summary"] as? String, !s.isEmpty { return true }
+                case "reasoning.encrypted": if let s = item["data"] as? String, !s.isEmpty { return true }
+                default: break
+                }
+            }
+        }
+        return false
+    }
+    // END ChatCompletionsReasoningActivity
+
     init(provider: OpenAIProvider) {
         self.provider = provider
+    }
+
+    /// [T-ctx-count-reasoning] Chat Completions sends a captured
+    /// `reasoning_content` back on every past assistant turn whatever the
+    /// thinking level ("presence is the trigger"), except where the field is
+    /// forbidden. The Responses API replays encrypted items instead.
+    /// Keep in step with `forbidReasoningField` in
+    /// flattenChatCompletionsMessages.
+    func echoesReasoningContent(thinkingLevel: ThinkingLevel) -> Bool {
+        provider.usesChatCompletionsAPI && !(provider.isMistral || provider.isCerebras)
     }
 
     func streamAgentMessageClamped(
@@ -93,16 +161,26 @@ final class OpenAIAgentProvider: AgentProvider {
             "model": model.id,
             "messages": allMessages,
             "stream": true,
-            // [T-codex-prompt-cache-headers] Same stable per-conversation key the
-            // Responses path sends. OpenAI's prompt-caching guide states that on
-            // GPT-5.6+ you *must* set `prompt_cache_key` to get the more reliable
-            // prefix matching, and this path had no key at all — so any GPT-5.x
-            // model reached over an OpenAI-compatible chat-completions endpoint
-            // was matching on the weaker heuristic. Vendors that don't recognise
-            // the field ignore it (it is an unknown extra key, not a mode
-            // switch), so this is safe for the non-OpenAI providers on this path.
-            "prompt_cache_key": Self.derivePromptCacheKey(from: messages),
         ]
+        // [T-codex-prompt-cache-headers] Same stable per-conversation key the
+        // Responses path sends. OpenAI's prompt-caching guide states that on
+        // GPT-5.6+ you *must* set `prompt_cache_key` to get the more reliable
+        // prefix matching, and this path had no key at all — so any GPT-5.x
+        // model reached over an OpenAI-compatible chat-completions endpoint
+        // was matching on the weaker heuristic.
+        //
+        // [T-ios-prompt-cache-key-400] Gated as of this fix. The original
+        // version sent the key UNCONDITIONALLY on the assumption that vendors
+        // which don't recognise it would ignore it as a harmless extra key.
+        // That assumption is false: strict-schema third-party gateways reject
+        // unknown request fields outright with
+        // `400 UNKNOWN_FIELD: 未知请求字段：prompt_cache_key`, which fails the
+        // whole request rather than degrading to an uncached one. Only the
+        // official OpenAI endpoint gets the key on this path.
+        if Self.sendsPromptCacheKey(for: provider, modelId: model.id) {
+            body["prompt_cache_key"] = Self.promptCacheKey(for: provider, modelId: model.id,
+                                                           systemPrompt: systemPrompt, messages: messages)
+        }
         if provider.useOpenRouterCompat {
             body["max_tokens"] = maxTokens
         } else {
@@ -153,11 +231,21 @@ final class OpenAIAgentProvider: AgentProvider {
             // site, and it can no longer be lost when a second injection path is added
             // (which is exactly how the Responses API path ended up ungated, 37bab14c).
             let offEffort = Self.explicitOffEffort(for: provider, model: model, level: thinkingLevel)
-            Self.injectThinkingParams(into: &body, model: model, level: thinkingLevel, isOpenRouter: provider.useOpenRouterCompat, maxTokens: maxTokens, offEffort: offEffort, unifiedReasoningEffort: provider.usesUnifiedReasoningEffort, isMistral: provider.isMistral, isXAI: provider.isXAI, providerInstanceId: provider.providerInstanceId)
+            Self.injectThinkingParams(into: &body, model: model, level: thinkingLevel, isOpenRouter: provider.useOpenRouterCompat, maxTokens: maxTokens, offEffort: offEffort, unifiedReasoningEffort: provider.usesUnifiedReasoningEffort, isMistral: provider.isMistral, isXAI: provider.isXAI, isDashScope: provider.isDashScope, isCerebras: provider.isCerebras, providerInstanceId: provider.providerInstanceId)
+        }
+
+        // [T-xai-priority-processing] xAI Priority Processing, agent Chat
+        // Completions path. This is the one that matters in practice: xAI is an
+        // OpenAI-compatible Chat Completions provider, so normal Grok chat flows
+        // through here rather than the Responses builders.
+        if provider.sendsPriorityServiceTier {
+            body["service_tier"] = "priority"
         }
 
         let (lineStream, _) = try await provider.streamRaw(body: body, isResponsesAPI: false)
 
+        // [FEAT-261031-01] Record only: the stream's trace (StreamTrace).
+        let trace = StreamTraceRecorder.current
         return AsyncThrowingStream { continuation in
             let task = Task {
                 var emittedTextStart = false
@@ -171,6 +259,17 @@ final class OpenAIAgentProvider: AgentProvider {
                 // round-trip that empty value back as history rather than fabricating
                 // placeholder text the model would learn to imitate.
                 var sawReasoningFieldEver = false
+                // [T-openai-done-overwrite] GH#263. Set once a finish_reason chunk
+                // has yielded `.done`. OpenRouter (and OpenAI) always follow it
+                // with `data: [DONE]`, and the [DONE] branch used to yield a
+                // SECOND `.done(.endTurn)` — which the consumer let win, so a
+                // truncated reply (`length` → .maxTokens) or a content-filter
+                // block (.refusal) was reported as "Model returned an empty
+                // response". The first terminal reason is the real one.
+                var emittedDone = false
+                // [T-openrouter-reasoning-details] Count of opaque
+                // `reasoning.encrypted` items seen, for the finish log line.
+                var encryptedReasoningChunks = 0
                 // [T-ios-think-prefix-live-stream] Parser for content-embedded
                 // <think> prefixes (MiniMax M-series, Qwen, …): streams the
                 // reasoning live and trims the post-</think> body.
@@ -189,6 +288,8 @@ final class OpenAIAgentProvider: AgentProvider {
                 var diagDataLineCount = 0
                 var diagYieldedAnyContent = false
                 let diagCaptureLimit = 8
+                // [T-agent-model-identity] Chunk-level `model`, reported once.
+                var reportedModel: String? = nil
 
                 // Emit a (thinking, visible) pair from the think parser:
                 // thinking accumulates for end-of-turn persistence and streams
@@ -197,9 +298,17 @@ final class OpenAIAgentProvider: AgentProvider {
                 func emitParsed(_ out: (thinking: String, visible: String)) {
                     if !out.thinking.isEmpty {
                         reasoningContent += out.thinking
-                        if thinkingLevel.isEnabled { continuation.yield(.thinkingDelta(out.thinking)) }
+                        trace?.raw(.think); trace?.count("think_tag")   // [FEAT-261031-01]
+                        if thinkingLevel.isEnabled {
+                            continuation.yield(.thinkingDelta(out.thinking))
+                        } else {
+                            // [T-sse-idle-timeout] Hidden <think> text is still output.
+                            continuation.yield(.streamActivity)
+                            trace?.count("activity")
+                        }
                     }
                     if !out.visible.isEmpty {
+                        trace?.raw(.text)   // [FEAT-261031-01]
                         if !emittedTextStart {
                             continuation.yield(.contentBlockStart(.text))
                             emittedTextStart = true
@@ -224,8 +333,13 @@ final class OpenAIAgentProvider: AgentProvider {
                             if sawReasoningFieldEver || !reasoningContent.isEmpty {
                                 continuation.yield(.reasoningContent(reasoningContent))
                             }
-                            let reason: AgentStopReason = hasToolCalls ? .toolUse : .endTurn
-                            continuation.yield(.done(stopReason: reason))
+                            // A proxy that sends no finish_reason still needs
+                            // [DONE] to end the turn.
+                            if !emittedDone {
+                                let reason: AgentStopReason = hasToolCalls ? .toolUse : .endTurn
+                                continuation.yield(.done(stopReason: reason))
+                                emittedDone = true
+                            }
                             break
                         }
 
@@ -240,27 +354,30 @@ final class OpenAIAgentProvider: AgentProvider {
                             throw LLMError.providerError(message: "[\(code ?? -1)] \(message)")
                         }
 
+                        // [T-agent-model-identity] Every chunk carries the served
+                        // model id; yield the first non-empty one.
+                        if reportedModel == nil, let m = event["model"] as? String, !m.isEmpty {
+                            reportedModel = m
+                            continuation.yield(.responseModel(m))
+                            trace?.raw(.meta("chunk.model"))   // [FEAT-261031-01]
+                        }
+
                         // Usage
                         if let usage = event["usage"] as? [String: Any] {
-                            let details = usage["prompt_tokens_details"] as? [String: Any]
-                            // DeepSeek reports cache hits at `usage.prompt_cache_hit_tokens`
-                            // instead of the OpenAI-native `prompt_tokens_details.cached_tokens`.
-                            let cacheRead = (details?["cached_tokens"] as? Int)
-                                ?? (usage["prompt_cache_hit_tokens"] as? Int)
-                            let promptTokens = usage["prompt_tokens"] as? Int ?? 0
-                            // `prompt_tokens` is the FULL input (cached + fresh); subtract the
-                            // cached portion so `inputTokens` is fresh-only — matching
-                            // OpenAIProvider.parseChatCompletionsUsage(). Without this,
-                            // latestContextTokens = inputTokens + cacheReadTokens double-counts
-                            // the cached tokens, inflating "Input (incl. cache)" by ~2x.
-                            let freshInput = (cacheRead.map { promptTokens - $0 }).flatMap { $0 >= 0 ? $0 : nil } ?? promptTokens
-                            let u = LLMUsage(
-                                inputTokens: freshInput,
-                                outputTokens: usage["completion_tokens"] as? Int ?? 0,
-                                cacheCreationInputTokens: details?["cache_creation_input_tokens"] as? Int,
-                                cacheReadInputTokens: cacheRead
-                            )
-                            continuation.yield(.usage(u))
+                            // [T-usage-metrics] One parser for every Chat Completions
+                            // service (UsageWire.normalize, spec §2.1): `prompt_tokens`
+                            // is the FULL input, so read (largest of OpenAI
+                            // `prompt_tokens_details.cached_tokens`, DeepSeek
+                            // `prompt_cache_hit_tokens`, Kimi top-level `cached_tokens`)
+                            // and write (OpenRouter `cache_write_tokens`,
+                            // `cache_creation_input_tokens`) come out of it, never
+                            // below zero. Reasoning feeds the [dsml-leak] token gap.
+                            continuation.yield(.usage(LLMUsage(UsageWire.normalize(usage, protocol: .openAIChat))))
+                            // [FEAT-261031-01] Record only: thinking that was billed.
+                            trace?.raw(.meta("usage"))
+                            if let rt = (usage["completion_tokens_details"] as? [String: Any])?["reasoning_tokens"] as? Int {
+                                trace?.note("reasoning_tokens", String(rt))
+                            }
                         }
 
                         guard let choices = event["choices"] as? [[String: Any]],
@@ -273,27 +390,82 @@ final class OpenAIAgentProvider: AgentProvider {
                         // Preserve empty strings — DeepSeek V4 emits them legitimately
                         // and round-tripping the empty value avoids fabricating placeholder
                         // text that the model would otherwise learn to imitate.
+                        // [T-copilot-reasoning-fields] GitHub Copilot streams its
+                        // reasoning as `delta.reasoning_text`; the Responses API
+                        // branch has handled `response.reasoning_text.delta` all
+                        // along, and the chat-completions path (the one Copilot
+                        // takes) reads it here too.
+                        //
+                        // [FIX-261104-04] GH#507. Gateways that follow OpenRouter
+                        // (Bifrost and other aliasing proxies) send the SAME text
+                        // under `reasoning` and `reasoning_content` in one delta.
+                        // Each spelling used to be appended, so every fragment
+                        // showed twice and was stored twice. One string per delta.
                         var sawReasoningField = false
-                        if let rc = delta["reasoning_content"] as? String {
-                            sawReasoningField = true
+                        let stringReasoning = ReasoningDeltaFields.pick(delta)
+                        if stringReasoning.sawField { sawReasoningField = true }
+                        if let rc = stringReasoning.text {
                             reasoningContent += rc
                             if thinkingLevel.isEnabled, !rc.isEmpty { continuation.yield(.thinkingDelta(rc)) }
                         }
-                        if let rc = delta["reasoning"] as? String {
-                            sawReasoningField = true
-                            reasoningContent += rc
-                            if thinkingLevel.isEnabled, !rc.isEmpty { continuation.yield(.thinkingDelta(rc)) }
+                        // [T-openrouter-reasoning-details] GH#263. OpenRouter also
+                        // (and for some models ONLY) streams reasoning as a
+                        // structured array:
+                        //
+                        //   "reasoning_details":[{"type":"reasoning.text","text":"…"},
+                        //                        {"type":"reasoning.summary","summary":"…"},
+                        //                        {"type":"reasoning.encrypted","data":"…"}]
+                        //
+                        // None of the string reads above see it, so a model that
+                        // spent its whole budget reasoning this way ended with
+                        // text empty AND reasoning empty — "empty response".
+                        //
+                        // When the same chunk already carried non-empty string
+                        // reasoning, OpenRouter is sending the SAME text twice
+                        // (string + details); reading both would double it.
+                        let chunkHadStringReasoning = (stringReasoning.text ?? "").isEmpty == false
+                        var chunkHadReasoningText = chunkHadStringReasoning
+                        if !chunkHadStringReasoning,
+                           let details = delta["reasoning_details"] as? [[String: Any]] {
+                            for item in details {
+                                let text: String?
+                                switch item["type"] as? String {
+                                case "reasoning.text": text = item["text"] as? String
+                                case "reasoning.summary": text = item["summary"] as? String
+                                case "reasoning.encrypted":
+                                    // Opaque: nothing to show, but the model did reason.
+                                    sawReasoningField = true
+                                    encryptedReasoningChunks += 1
+                                    text = nil
+                                default: text = nil
+                                }
+                                guard let rc = text else { continue }
+                                sawReasoningField = true
+                                if !rc.isEmpty { chunkHadReasoningText = true }
+                                reasoningContent += rc
+                                if thinkingLevel.isEnabled, !rc.isEmpty { continuation.yield(.thinkingDelta(rc)) }
+                            }
                         }
-                        // Also check model-specific interleaved field (e.g. "reasoning_details")
+                        // Also check model-specific interleaved field. [FIX-261107-08]
+                        // GH#507: skipped when this delta already produced
+                        // reasoning text above (one more spelling of it).
                         if thinkingLevel.isEnabled,
-                           let field = self.model.interleavedReasoningField,
-                           field != "reasoning_content",
-                           let rc = delta[field] as? String {
+                           let rc = ReasoningDeltaFields.custom(delta, field: self.model.interleavedReasoningField,
+                                                                chunkHadReasoningText: chunkHadReasoningText) {
                             sawReasoningField = true
                             reasoningContent += rc
                             if !rc.isEmpty { continuation.yield(.thinkingDelta(rc)) }
                         }
                         if sawReasoningField { sawReasoningFieldEver = true }
+                        if sawReasoningField { trace?.raw(.think); trace?.note("reasoning_field", "1") }   // [FEAT-261031-01]
+                        // [T-sse-idle-timeout] With thinking off none of the
+                        // reasoning reads above yields anything, so the agent
+                        // loop saw silence while the model was reasoning.
+                        if !thinkingLevel.isEnabled,
+                           Self.deltaCarriesReasoning(delta, interleavedField: self.model.interleavedReasoningField) {
+                            continuation.yield(.streamActivity)
+                            trace?.count("activity")   // [FEAT-261031-01]
+                        }
 
                         // Text delta — route through the think-prefix parser so
                         // models that embed reasoning in content (MiniMax
@@ -331,11 +503,13 @@ final class OpenAIAgentProvider: AgentProvider {
                                     toolCallAccum[index] = (id: id, name: name, json: "")
                                     continuation.yield(.contentBlockStart(.toolUse(id: id, name: name)))
                                     diagYieldedAnyContent = true
+                                    trace?.raw(.toolStart)   // [FEAT-261031-01]
                                 }
 
                                 if let argDelta = fn["arguments"] as? String,
                                    var entry = toolCallAccum[index] {
                                     entry.json += argDelta
+                                    trace?.raw(.toolArg(chars: argDelta.count))   // [FEAT-261031-01]
                                     toolCallAccum[index] = entry
                                     continuation.yield(.toolInputDelta(name: entry.name, accumulated: entry.json))
                                 }
@@ -355,7 +529,7 @@ final class OpenAIAgentProvider: AgentProvider {
                             // Flush the think parser's tail (idempotent — the
                             // [DONE] handler may flush again harmlessly).
                             emitParsed(thinkParser.finishTurn())
-                            logger.info("SSE finish_reason=\(fr) hasToolCalls=\(hasToolCalls) emittedTextStart=\(emittedTextStart) reasoningLen=\(reasoningContent.count)")
+                            logger.info("SSE finish_reason=\(fr) hasToolCalls=\(hasToolCalls) emittedTextStart=\(emittedTextStart) reasoningLen=\(reasoningContent.count) encryptedReasoningChunks=\(encryptedReasoningChunks)")
                             // Emit completed tool calls
                             for (_, entry) in toolCallAccum.sorted(by: { $0.key < $1.key }) {
                                 let args = Self.parseJsonToDict(entry.json)
@@ -385,7 +559,10 @@ final class OpenAIAgentProvider: AgentProvider {
                                 reason = .refusal
                             default: reason = hasToolCalls ? .toolUse : .endTurn
                             }
-                            continuation.yield(.done(stopReason: reason))
+                            if !emittedDone {
+                                continuation.yield(.done(stopReason: reason))
+                                emittedDone = true
+                            }
                         }
                     }
                     // Empty-stream diagnostic. The "no content, no stop reason"
@@ -403,7 +580,11 @@ final class OpenAIAgentProvider: AgentProvider {
                     continuation.finish(throwing: self.provider.mapError(error))
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { termination in
+                // [FIX-261107-01] Diagnostics only: the consumer cancelled this stream.
+                if case .cancelled = termination { NetCancelLog.note(.streamCancelled, site: "OpenAIAgentProvider.stream#1") }
+                task.cancel()
+            }
         }
     }
 
@@ -427,14 +608,24 @@ final class OpenAIAgentProvider: AgentProvider {
             "store": false,
             "parallel_tool_calls": true,
             "input": inputMessages,
-            // Stable per-conversation key so the Responses API can hit prompt cache
-            // across turns. Codex CLI sets this to its conversation_id; we don't have
-            // one at this layer, so we derive a stable hash from the first user
-            // message's text, which is prepended every turn of the same chat.
-            // Required for custom/third-party endpoints (e.g. sub2api) that do not
-            // synthesize a fallback key server-side — see Wei-Shaw/sub2api#1134.
-            "prompt_cache_key": Self.derivePromptCacheKey(from: messages),
         ]
+        // Stable per-conversation key so the Responses API can hit prompt cache
+        // across turns. Codex CLI sets this to its conversation_id; we don't have
+        // one at this layer, so we derive a stable hash from the first user
+        // message's text, which is prepended every turn of the same chat.
+        // Required for custom/third-party endpoints (e.g. sub2api) that do not
+        // synthesize a fallback key server-side — see Wei-Shaw/sub2api#1134.
+        //
+        // [T-ios-prompt-cache-key-400] Now gated. Unlike the chat path this one
+        // deliberately KEEPS the key for `forceResponsesAPI` relays: that flag
+        // is an explicit "this base speaks the Responses API" opt-in, sub2api is
+        // the documented reason the field was added here, and those relays need
+        // it because they synthesize no server-side fallback. What is excluded
+        // is the un-opted-in custom base — the case that produced the 400.
+        if Self.sendsPromptCacheKey(for: provider, modelId: model.id) {
+            body["prompt_cache_key"] = Self.promptCacheKey(for: provider, modelId: model.id,
+                                                           systemPrompt: systemPrompt, messages: messages)
+        }
         // Thinking level → Responses API `reasoning.effort`.
         // Applies to every Responses flavor (Codex OAuth + forceResponsesAPI +
         // custom-base). Previously only Codex honored the user's level, so
@@ -513,24 +704,64 @@ final class OpenAIAgentProvider: AgentProvider {
         // OpenAIProvider.buildResponsesAPIRequest covers only the offload /
         // non-agent paths, which is why the first device trace showed Codex
         // requests without the field. Wire value: codex_cli_rs sends
-        // service_tier="priority" for its Fast mode. Broadened per user
-        // request from Codex-OAuth-only to every Responses-API flavor (this
+        // service_tier="priority" for its Fast mode. Broadened
+        // from Codex-OAuth-only to every Responses-API flavor (this
         // function IS the Responses path — incl. forceResponsesAPI relays
         // like sub2api, which pass service_tier through) gated on a
         // gpt-family model id, mirroring the official fast catalog.
-        if UserDefaults.standard.bool(forKey: OpenAIProvider.fastModeDefaultsKey),
-           model.id.lowercased().contains("gpt") {
+        // [T-codex-speed-tier] Value follows the chosen tier; Ultrafast only
+        // for a whitelisted model, Fast otherwise (SpeedTierSettings).
+        if let tier = SpeedTierSettings.responsesServiceTier(
+            stored: SpeedTierSettings.storedTier(), modelId: model.id) {
+            body["service_tier"] = tier
+        }
+        // [T-ultrafast-unsupported-log] Say so when Ultrafast was chosen but is
+        // not what this model / account supports.
+        if let note = SpeedTierSettings.ultrafastUnsupportedNote(
+            stored: SpeedTierSettings.storedTier(), modelId: model.id) {
+            logger.info("[SpeedTier] \(note)")
+        }
+        // [T-xai-priority-processing] xAI Priority Processing, agent Responses
+        // path. Reads the same global Fast Mode toggle as the block above; the
+        // two are mutually exclusive in practice (that one requires a gpt-family
+        // model id, this one an xAI host) and would write the identical value
+        // anyway, so they cannot conflict.
+        if provider.sendsPriorityServiceTier {
             body["service_tier"] = "priority"
         }
+        // [T-codex-speed-tier] What was asked for, logged next to the tier the
+        // response echoes in response.completed.
+        let requestedServiceTier = body["service_tier"] as? String
 
         let (lineStream, _) = try await provider.streamRaw(body: body, isResponsesAPI: true)
 
+        // [FEAT-261031-01] Record only: the stream's trace (StreamTrace).
+        let trace = StreamTraceRecorder.current
         return AsyncThrowingStream { continuation in
             let task = Task {
                 var emittedTextStart = false
                 var hasToolCalls = false
-                // Track current function call items: [item_id: (call_id, name, accumulatedJSON)]
-                var functionCallAccum: [String: (callId: String, name: String, json: String)] = [:]
+                // [T-ios-responses-empty-args] Function calls being assembled
+                // from their stream events; see ResponsesFunctionCallAssembler.
+                var functionCalls = ResponsesFunctionCallAssembler()
+                func logFunctionCallNotes() {
+                    for note in functionCalls.takeNotes() { logger.warning("[RespArgs] \(note)") }
+                }
+                func yieldFunctionCall(_ call: ResponsesFunctionCallAssembler.Completed, source: String) {
+                    let combinedId = Self.combineResponsesAPIIds(callId: call.callId, fcId: call.itemId)
+                    if !call.announced {
+                        emittedTextStart = false
+                        hasToolCalls = true
+                        continuation.yield(.contentBlockStart(.toolUse(id: combinedId, name: call.name)))
+                    }
+                    let args = Self.parseJsonToDict(call.json)
+                    if args.isEmpty {
+                        Self.diagEmptyToolArgs(rawJson: call.json, toolName: call.name, toolId: combinedId, model: self.model.id, source: source)
+                    }
+                    continuation.yield(.toolCallComplete(
+                        id: combinedId, name: call.name, args: args, metadata: nil
+                    ))
+                }
 
                 // Per-item streamed summary text. Keyed by reasoning item id.
                 // OpenAI Responses API can emit multiple reasoning items in a
@@ -556,6 +787,36 @@ final class OpenAIAgentProvider: AgentProvider {
                               let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
 
                         let type = event["type"] as? String ?? ""
+
+                        // [FEAT-261031-01] Record only (StreamTrace): when each
+                        // kind of event first came, and what it carried. The
+                        // switch below is the one that acts.
+                        if let trace {
+                            trace.mark(type)
+                            switch type {
+                            case "response.created": trace.raw(.meta("response.created"))
+                            case "response.in_progress": trace.raw(.meta("response.in_progress"))
+                            case "response.reasoning_text.delta", "response.reasoning_summary_text.delta": trace.raw(.think)
+                            case "response.output_text.delta": trace.raw(.text)
+                            case "response.function_call_arguments.delta":
+                                trace.raw(.toolArg(chars: (event["delta"] as? String)?.count ?? 0))
+                            case "response.output_item.added":
+                                let itemType = (event["item"] as? [String: Any])?["type"] as? String ?? "other"
+                                trace.mark("item_added." + itemType)
+                                if itemType == "function_call" { trace.raw(.toolStart) }
+                            case "response.output_item.done":
+                                if let item = event["item"] as? [String: Any], item["type"] as? String == "reasoning" {
+                                    trace.note("enc", item["encrypted_content"] is String ? "1" : "0")
+                                    trace.note("summary_empty", ((item["summary"] as? [Any])?.isEmpty ?? true) ? "1" : "0")
+                                }
+                            case "response.completed":
+                                let usage = (event["response"] as? [String: Any])?["usage"] as? [String: Any]
+                                if let rt = (usage?["output_tokens_details"] as? [String: Any])?["reasoning_tokens"] as? Int {
+                                    trace.note("reasoning_tokens", String(rt))
+                                }
+                            default: break
+                            }
+                        }
 
                         switch type {
                         // Reasoning text deltas (Responses API)
@@ -587,13 +848,20 @@ final class OpenAIAgentProvider: AgentProvider {
                             }
 
                         case "response.function_call_arguments.delta":
-                            if let itemId = event["item_id"] as? String,
-                               let delta = event["delta"] as? String,
-                               var entry = functionCallAccum[itemId] {
-                                entry.json += delta
-                                functionCallAccum[itemId] = entry
-                                continuation.yield(.toolInputDelta(name: entry.name, accumulated: entry.json))
+                            if let delta = event["delta"] as? String,
+                               let progress = functionCalls.delta(
+                                itemId: event["item_id"] as? String,
+                                outputIndex: event["output_index"] as? Int, delta: delta) {
+                                continuation.yield(.toolInputDelta(name: progress.name, accumulated: progress.accumulated))
                             }
+                            logFunctionCallNotes()
+
+                        case "response.function_call_arguments.done":
+                            functionCalls.argumentsDone(
+                                itemId: event["item_id"] as? String,
+                                outputIndex: event["output_index"] as? Int,
+                                arguments: event["arguments"] as? String)
+                            logFunctionCallNotes()
 
                         case "response.output_item.done":
                             if let item = event["item"] as? [String: Any],
@@ -609,8 +877,8 @@ final class OpenAIAgentProvider: AgentProvider {
                                 // ReasoningEcho at response.completed and
                                 // round-tripped to the same model on next
                                 // turn — UI hiding is decoupled from chain-
-                                // of-thought continuity. Matches Hermes Agent
-                                // (NousResearch) and Codex CLI behavior.
+                                // of-thought continuity. Matches Codex CLI
+                                // behavior.
                                 let itemId = item["id"] as? String ?? ""
                                 if currentReasoningItemId == itemId {
                                     currentReasoningItemId = nil
@@ -618,17 +886,13 @@ final class OpenAIAgentProvider: AgentProvider {
                             } else if let item = event["item"] as? [String: Any],
                                let itemType = item["type"] as? String,
                                itemType == "function_call",
-                               let itemId = item["id"] as? String,
-                               let entry = functionCallAccum[itemId] {
-                                let combinedId = Self.combineResponsesAPIIds(callId: entry.callId, fcId: itemId)
-                                let args = Self.parseJsonToDict(entry.json)
-                                if args.isEmpty {
-                                    Self.diagEmptyToolArgs(rawJson: entry.json, toolName: entry.name, toolId: combinedId, model: self.model.id, source: "responsesAPI.outputItemDone")
+                               let itemId = item["id"] as? String {
+                                if let call = functionCalls.itemDone(
+                                    itemId: itemId, callId: item["call_id"] as? String,
+                                    name: item["name"] as? String, arguments: item["arguments"] as? String) {
+                                    yieldFunctionCall(call, source: "responsesAPI.outputItemDone")
                                 }
-                                continuation.yield(.toolCallComplete(
-                                    id: combinedId, name: entry.name, args: args, metadata: nil
-                                ))
-                                functionCallAccum.removeValue(forKey: itemId)
+                                logFunctionCallNotes()
                             }
 
                         case "response.output_item.added":
@@ -653,7 +917,8 @@ final class OpenAIAgentProvider: AgentProvider {
                                 emittedTextStart = false
                                 hasToolCalls = true
                                 let combinedId = Self.combineResponsesAPIIds(callId: callId, fcId: itemId)
-                                functionCallAccum[itemId] = (callId: callId, name: name, json: "")
+                                functionCalls.added(itemId: itemId, callId: callId, name: name,
+                                                    outputIndex: event["output_index"] as? Int)
                                 continuation.yield(.contentBlockStart(.toolUse(id: combinedId, name: name)))
                             }
 
@@ -692,8 +957,18 @@ final class OpenAIAgentProvider: AgentProvider {
                                        ? " — output hit max_output_tokens; raise the model's Max Output Tokens or shorten the request."
                                        : ""))
 
+                        case "response.created":
+                            // [T-agent-model-identity] The served model, named by
+                            // the API as soon as the response object exists.
+                            if let m = (event["response"] as? [String: Any])?["model"] as? String, !m.isEmpty {
+                                continuation.yield(.responseModel(m))
+                            }
+
                         case "response.completed":
                             let response = event["response"] as? [String: Any]
+                            if let m = response?["model"] as? String, !m.isEmpty {
+                                continuation.yield(.responseModel(m))
+                            }
                             let apiStatus = response?["status"] as? String
                             let apiStopReason = response?["stop_reason"] as? String
                                 ?? (response?["incomplete_details"] as? [String: Any])?["reason"] as? String
@@ -712,6 +987,12 @@ final class OpenAIAgentProvider: AgentProvider {
                             // account/model isn't eligible.
                             let effectiveTier = response?["service_tier"] as? String
                             logger.info("response.completed — status: \(apiStatus ?? "nil"), stop_reason: \(apiStopReason ?? "nil"), service_tier: \(effectiveTier ?? "nil"), hasToolCalls: \(hasToolCalls), reasoningItems: \(reasoningItems.count), reasoningTokens: \(reasoningTokens)")
+                            // [T-codex-ultrafast-echo] Logged side by side, with
+                            // no verdict: under ChatGPT auth the echoed tier is
+                            // not a reliable record of what ran (see SpeedTier).
+                            if let requestedServiceTier {
+                                logger.info("[SpeedTier] requested service_tier=\(requestedServiceTier); server echoed service_tier=\(effectiveTier ?? "nil") (not verifiable for ChatGPT auth)")
+                            }
 
                             // Aggregate per-item streamed summary text into a
                             // single `reasoningContent` field on the assistant
@@ -739,8 +1020,10 @@ final class OpenAIAgentProvider: AgentProvider {
 
                             // Capture native reasoning items (id + encrypted_content
                             // + summary[]) for in-memory multi-turn replay. These
-                            // are echoed back to the SAME model id only — cross-
-                            // model switches strip them in convertMessagesResponsesAPI.
+                            // are echoed back to the SAME upstream only — a hop to a
+                            // different relay degrades to an id-only item in
+                            // convertMessagesResponsesAPI rather than replaying a
+                            // blob that endpoint cannot decrypt.
                             // See ReasoningEcho for the isolation contract.
                             if !reasoningItems.isEmpty {
                                 let captured: [ReasoningEcho.Item] = reasoningItems.compactMap { item in
@@ -749,15 +1032,33 @@ final class OpenAIAgentProvider: AgentProvider {
                                     let summary: [String] = ((item["summary"] as? [[String: Any]]) ?? []).compactMap { part in
                                         part["text"] as? String
                                     }
-                                    // Drop items with neither encrypted content nor any
-                                    // summary text — nothing useful to echo or display.
-                                    if encrypted == nil && summary.isEmpty { return nil }
+                                    // [T-responses-keep-id-only-echo] An item with
+                                    // neither encrypted content nor summary text used
+                                    // to be dropped here as "nothing useful to echo".
+                                    // That was backwards: what it carries is the
+                                    // server-minted `id`, and a real id is the ONLY
+                                    // thing that may legally appear as `reasoning.id`
+                                    // in a later request. Dropping it emptied the echo,
+                                    // which sent the turn down the placeholder path —
+                                    // the path that used to fabricate an id and 404.
+                                    //
+                                    // Measured on the live endpoint (store:false):
+                                    // replaying a real id with no `encrypted_content`
+                                    // returns 200, so keeping these is safe as well as
+                                    // useful. Reasoning summaries are off by default,
+                                    // and relays commonly strip `encrypted_content`,
+                                    // so this is a frequent shape, not a rare one.
                                     return .openaiReasoning(id: id, encryptedContent: encrypted, summary: summary)
                                 }
                                 if !captured.isEmpty {
                                     let echo = ReasoningEcho(
                                         providerKind: Self.responsesAPIProviderKind,
                                         modelId: self.model.id,
+                                        // [T-responses-reasoning-inherit issue #368]
+                                        // Stamp the minting upstream so a fallback
+                                        // hop between two entries on the SAME relay
+                                        // can still replay this.
+                                        upstreamIdentity: self.reasoningUpstreamIdentity,
                                         items: captured
                                     )
                                     continuation.yield(.reasoningEcho(echo))
@@ -765,8 +1066,6 @@ final class OpenAIAgentProvider: AgentProvider {
                             }
                             // Usage
                             if let usage {
-                                let inputDetails = usage["input_tokens_details"] as? [String: Any]
-                                let cacheRead = inputDetails?["cached_tokens"] as? Int
                                 // `input_tokens` is the FULL input and ALREADY INCLUDES the
                                 // cached portion, so subtract it to keep `inputTokens`
                                 // fresh-only — the convention every other consumer assumes
@@ -779,16 +1078,24 @@ final class OpenAIAgentProvider: AgentProvider {
                                 // 17497 for a context that was really 9817.
                                 // Matches OpenAIProvider.parseResponsesAPIUsageDict and
                                 // parseChatCompletionsUsage, which both already subtract.
-                                let totalInput = usage["input_tokens"] as? Int ?? 0
-                                let freshInput = (cacheRead.map { totalInput - $0 }).flatMap { $0 >= 0 ? $0 : nil } ?? totalInput
-                                let u = LLMUsage(
-                                    inputTokens: freshInput,
-                                    outputTokens: usage["output_tokens"] as? Int ?? 0,
-                                    cacheCreationInputTokens: nil,
-                                    cacheReadInputTokens: cacheRead
-                                )
-                                continuation.yield(.usage(u))
+                                // [T-usage-metrics] Via UsageWire.normalize, which also
+                                // reads `output_tokens_details.reasoning_tokens`.
+                                continuation.yield(.usage(LLMUsage(UsageWire.normalize(usage, protocol: .openAIResponses))))
                             }
+                            // [T-ios-responses-empty-args] Calls whose
+                            // output_item.done never arrived, completed from
+                            // the response's own output items.
+                            var outputArguments: [String: String] = [:]
+                            for item in outputItems where (item["type"] as? String) == "function_call" {
+                                if let id = item["id"] as? String, let a = item["arguments"] as? String {
+                                    outputArguments[id] = a
+                                }
+                            }
+                            for call in functionCalls.flush(outputArguments: outputArguments) {
+                                yieldFunctionCall(call, source: "responsesAPI.completedFlush")
+                            }
+                            logFunctionCallNotes()
+
                             // Use the API's actual stop reason to decide loop continuation.
                             // Codex models may emit text + function_calls in the same response;
                             // relying on hasToolCalls alone could miss edge cases.
@@ -814,11 +1121,92 @@ final class OpenAIAgentProvider: AgentProvider {
                     continuation.finish(throwing: self.provider.mapError(error))
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { termination in
+                // [FIX-261107-01] Diagnostics only: the consumer cancelled this stream.
+                if case .cancelled = termination { NetCancelLog.note(.streamCancelled, site: "OpenAIAgentProvider.stream#2") }
+                task.cancel()
+            }
         }
     }
 
     // MARK: - Prompt Cache Key
+
+    /// [T-ios-prompt-cache-key-400] Whether this provider may receive the
+    /// `prompt_cache_key` request field.
+    ///
+    /// ALLOWLIST, not blanket — same shape as `explicitOffEffort`. The field is
+    /// a pure cache-locality hint with no behavioural meaning, so the cost of
+    /// omitting it is a weaker cache hit rate, while the cost of sending it to a
+    /// vendor that doesn't know it can be total request failure: strict-schema
+    /// gateways answer `400 UNKNOWN_FIELD: 未知请求字段：prompt_cache_key`
+    /// (reported against self-hosted deepseek-v4 endpoints) instead of ignoring
+    /// the extra key. That asymmetry is why the default must be "don't send".
+    ///
+    /// Allowed:
+    ///   • official OpenAI base (`customBaseURL == nil`, non-Azure) — the vendor
+    ///     that defines the field; required on GPT-5.6+ for reliable prefix
+    ///     matching.
+    ///   • `forceResponsesAPI` relays — an explicit user opt-in declaring the
+    ///     base speaks the Responses API (sub2api and friends). These need the
+    ///     key because they synthesize no server-side fallback
+    ///     (Wei-Shaw/sub2api#1134), and opting in is the user asserting
+    ///     Responses-API compatibility.
+    ///
+    /// Everyone else — plain custom-base OpenAI-compatible endpoints, Azure —
+    /// gets the field omitted, which is the pre-regression behaviour.
+    ///
+    /// TODO: if a specific non-`forceResponsesAPI` gateway is later confirmed to
+    /// handle the field correctly, add it here by base-URL match rather than
+    /// widening the default.
+    static func shouldSendPromptCacheKey(for provider: OpenAIProvider) -> Bool {
+        if provider.customBaseURL == nil && !provider.isAzure { return true }
+        return provider.forceResponsesAPI
+    }
+
+    // BEGIN AzureSharedPromptCacheKey
+    /// [FIX-261029-10] GH #504: on Azure GPT-5.6+ / GPT-6 every new chat
+    /// starts with the same long system prompt, but its key came from the
+    /// chat's first user message, so each new chat landed on a cold cache:
+    /// measured on one deployment, same key 2,948 of 2,963 tokens cached,
+    /// different key 0 (all written again). For these models the key names
+    /// the model and the system prompt instead, so new chats share the
+    /// cached system prompt (the server still checks that the prefix really
+    /// matches; the key only routes). Owner decision D5.
+    ///
+    /// Recognised from the model id: "gpt-6", "gpt-6.1-sol", "gpt-5.6-terra",
+    /// "gpt-5.7", optionally behind a "vendor/" prefix. An Azure deployment
+    /// named something else keeps the per-conversation key (the caution is
+    /// on the safe side: no key change for a model we cannot place).
+    static func azureSharesPromptCacheKey(isAzure: Bool, modelId: String) -> Bool {
+        guard isAzure else { return false }
+        let id = modelId.lowercased().split(separator: "/").last.map(String.init) ?? modelId.lowercased()
+        guard id.hasPrefix("gpt-") else { return false }
+        let version = id.dropFirst(4).prefix { $0.isNumber || $0 == "." }
+        let nums = version.split(separator: ".").compactMap { Int($0) }
+        guard let major = nums.first else { return false }
+        if major >= 6 { return true }
+        return major == 5 && (nums.dropFirst().first ?? 0) >= 6
+    }
+    // END AzureSharedPromptCacheKey
+
+    /// [FIX-261029-10] The gate the two request builders use: the endpoints
+    /// `shouldSendPromptCacheKey` allows, plus Azure for the models above
+    /// (Azure documents the field; it is still an allowlist, never a blanket
+    /// default - see `shouldSendPromptCacheKey` for the 400 it avoids).
+    static func sendsPromptCacheKey(for provider: OpenAIProvider, modelId: String) -> Bool {
+        shouldSendPromptCacheKey(for: provider)
+            || azureSharesPromptCacheKey(isAzure: provider.isAzure, modelId: modelId)
+    }
+
+    /// [FIX-261029-10] The key: model + system prompt on Azure GPT-5.6+ /
+    /// GPT-6 (shared by new chats), otherwise the per-conversation key.
+    static func promptCacheKey(for provider: OpenAIProvider, modelId: String,
+                               systemPrompt: String?, messages: [AgentMessage]) -> String {
+        if azureSharesPromptCacheKey(isAzure: provider.isAzure, modelId: modelId) {
+            return cacheKey(hashing: "azure-prefix|\(modelId)|\(systemPrompt ?? "")")
+        }
+        return derivePromptCacheKey(from: messages)
+    }
 
     /// Derives a stable per-conversation `prompt_cache_key` for the Responses API.
     ///
@@ -852,8 +1240,8 @@ final class OpenAIAgentProvider: AgentProvider {
             let shape = first.parts.map { part -> String in
                 switch part {
                 case .text(let t): return "t:\(t.count)"
-                case .toolUse(let id, let name, _): return "tu:\(name):\(id)"
-                case .toolResult(let id, let name, _, _, _, _, _, _): return "tr:\(name):\(id)"
+                case .toolUse(let id, let name, _, _): return "tu:\(name):\(id)"
+                case .toolResult(let id, let name, _, _, _, _, _, _, _): return "tr:\(name):\(id)"
                 case .imageData(_, let mime, _): return "img:\(mime)"
                 }
             }.joined(separator: "|")
@@ -962,7 +1350,7 @@ final class OpenAIAgentProvider: AgentProvider {
     ///
     /// PHASE 1 SCOPE: OpenAI-compatible endpoints only. Gemini and Anthropic keep their
     /// own emitters and are not routed through the resolver yet.
-    static func injectThinkingParams(into body: inout [String: Any], model: LLMModel, level: ThinkingLevel, isOpenRouter: Bool = false, maxTokens: Int = 0, offEffort: String? = nil, unifiedReasoningEffort: Bool = false, isMistral: Bool = false, isXAI: Bool = false, providerInstanceId: String? = nil) {
+    static func injectThinkingParams(into body: inout [String: Any], model: LLMModel, level: ThinkingLevel, isOpenRouter: Bool = false, maxTokens: Int = 0, offEffort: String? = nil, unifiedReasoningEffort: Bool = false, isMistral: Bool = false, isXAI: Bool = false, isDashScope: Bool = false, isCerebras: Bool = false, providerInstanceId: String? = nil) {
         // [T-thinking-rules-phase2] Load this instance's user-authored rules. Absent an
         // instance id (title-gen references, tests) or with no rules stored, this is []
         // and resolution is byte-for-byte the Phase 1 behaviour.
@@ -979,6 +1367,8 @@ final class OpenAIAgentProvider: AgentProvider {
             isOpenRouter: isOpenRouter,
             usesUnifiedReasoningEffort: unifiedReasoningEffort,
             isMistral: isMistral,
+            isDashScope: isDashScope,
+            isCerebras: isCerebras,
             offEffort: offEffort,
             userRules: userRules
         )
@@ -1000,7 +1390,7 @@ final class OpenAIAgentProvider: AgentProvider {
             + " noEffortTiers=\(model.declaresNoEffortTiers.map(String.init(describing:)) ?? "nil")"
             + " offEffort=\(offEffort ?? "nil")"
             + " endpoint=[openrouter=\(isOpenRouter) unified=\(unifiedReasoningEffort)"
-            + " mistral=\(isMistral) xai=\(isXAI)]"
+            + " mistral=\(isMistral) xai=\(isXAI) dashscope=\(isDashScope)]"
             + " userRules=\(userRules.count)"
         )
         let trace = ThinkingRuleResolver.apply(to: &body, ctx: ctx)
@@ -1111,13 +1501,14 @@ final class OpenAIAgentProvider: AgentProvider {
     // MARK: - Chat Completions Message Conversion
 
     private func convertMessagesChatCompletions(_ messages: [AgentMessage]) -> [[String: Any]] {
-        messages.map { msg in
+        let wireIds = WireToolIds(messages: messages)
+        return messages.map { msg in
             let role = msg.role == .user ? "user" : "assistant"
             var result: [String: Any] = ["role": role]
 
             // Check if this is a tool_result message
             let toolResults = msg.parts.compactMap { part -> (String, String, Bool)? in
-                if case .toolResult(let id, _, let content, let isError, _, _, _, _) = part {
+                if case .toolResult(let id, _, let content, let isError, _, _, _, _, _) = part {
                     return (id, content, isError)
                 }
                 return nil
@@ -1129,7 +1520,7 @@ final class OpenAIAgentProvider: AgentProvider {
                 for (id, content, _) in toolResults {
                     toolMessages.append([
                         "role": "tool",
-                        "tool_call_id": Self.capChatId(id),
+                        "tool_call_id": wireIds.wire(id),
                         "content": content,
                     ])
                 }
@@ -1142,7 +1533,7 @@ final class OpenAIAgentProvider: AgentProvider {
 
             // Check for tool_use parts (assistant message with function calls)
             let toolUses = msg.parts.compactMap { part -> (String, String, [String: Any])? in
-                if case .toolUse(let id, let name, let input) = part { return (id, name, input) }
+                if case .toolUse(let id, let name, let input, _) = part { return (id, name, input) }
                 return nil
             }
 
@@ -1151,21 +1542,20 @@ final class OpenAIAgentProvider: AgentProvider {
                 for (id, name, input) in toolUses {
                     let argsJSON = (try? JSONSerialization.data(withJSONObject: input)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                     toolCalls.append([
-                        "id": Self.capChatId(id),
+                        "id": wireIds.wire(id),
                         "type": "function",
                         "function": ["name": name, "arguments": argsJSON],
                     ])
                 }
                 result["tool_calls"] = toolCalls
 
-                // Also include any text parts
+                // Also include any text parts. `content` is always present
+                // ("" for a tool-only turn); see convertSingleMessageChatCompletions.
                 let textParts = msg.parts.compactMap { part -> String? in
                     if case .text(let t) = part { return t }
                     return nil
                 }
-                if !textParts.isEmpty {
-                    result["content"] = textParts.joined()
-                }
+                result["content"] = textParts.joined()
             } else {
                 // Pure text or mixed content
                 let supportsImages = model.capabilities.supportedModalities.contains(.imageInput)
@@ -1181,6 +1571,13 @@ final class OpenAIAgentProvider: AgentProvider {
                                 "type": "image_url",
                                 "image_url": ["url": "data:\(mimeType);base64,\(base64)"],
                             ])
+                            // [T-ios-image-path-metadata] Where the visible
+                            // image lives, so file-level follow-ups are
+                            // possible. The note says it is the SAME image
+                            // shown above, not another one.
+                            if let note = VisionGroupResolver.visionImagePathNote(linuxPath: linuxPath) {
+                                contentParts.append(["type": "text", "text": note])
+                            }
                         } else {
                             // [T-ios-vision-group-t264 #182] Points the model at
                             // read_image (with the real path) when a Vision Group
@@ -1233,7 +1630,17 @@ final class OpenAIAgentProvider: AgentProvider {
         // thinking level or where the history came from. Same detection the
         // thinking-param skip already uses (provider.isMistral, base URL
         // contains mistral.ai).
-        let forbidReasoningField = provider.isMistral
+        // [T-ios-cerebras-reasoning-400] Cerebras (OpenMinis#361) has the same
+        // closed assistant schema: echoing a captured reasoning_content answers
+        // `400 … property 'messages.N.assistant.reasoning_content' is
+        // unsupported`, so turn 1 works and turn 2 onwards always fails.
+        //
+        // Deliberately gated on the ENDPOINT, not on thinking level or model:
+        // the injection below is intentionally independent of `includeReasoning`
+        // (Mimo V2.5 400s when the field is ABSENT — see the note there), so
+        // this suppression is the only correct lever, and it must stay narrow
+        // enough that Mimo / DeepSeek keep receiving the field.
+        let forbidReasoningField = provider.isMistral || provider.isCerebras
         // Placeholder is a subset of the echo path. Two triggers:
         //  1. forced-reasoning model with thinking enabled (legacy: tool-call turns
         //     where reasoning wasn't captured),
@@ -1246,6 +1653,13 @@ final class OpenAIAgentProvider: AgentProvider {
             (modelAlwaysReasons || model.interleavedReasoningField != nil)
 
         let supportsImages = model.capabilities.supportedModalities.contains(.imageInput)
+        // [B02-wire-tool-id] Wire ids for the whole request: no `|`, at most
+        // 40 chars, and two raw ids sharing a call_id kept apart. The dedupe
+        // below still renames a raw id that genuinely repeats.
+        let wireIds = WireToolIds(messages: messages)
+        if let summary = wireIds.lengthSummary {
+            logger.info("[ToolId] protocol=chat \(summary)")
+        }
         var result: [[String: Any]] = []
         for msg in messages {
             // Destructure WITH imageData so vision-capable models can see images
@@ -1258,7 +1672,7 @@ final class OpenAIAgentProvider: AgentProvider {
             // see the original .toolResult(.., imageData) untouched.
             // [T-openai-tool-result-image]
             let toolResults = msg.parts.compactMap { part -> (id: String, name: String, content: String, isError: Bool, imageData: Data?, imageMime: String?)? in
-                if case .toolResult(let id, let name, let content, let isError, let imageData, let imageMime, _, _) = part {
+                if case .toolResult(let id, let name, let content, let isError, let imageData, let imageMime, _, _, _) = part {
                     return (id, name, content, isError, imageData, imageMime)
                 }
                 return nil
@@ -1268,7 +1682,7 @@ final class OpenAIAgentProvider: AgentProvider {
                 for tr in toolResults {
                     result.append([
                         "role": "tool",
-                        "tool_call_id": Self.capChatId(tr.id),
+                        "tool_call_id": wireIds.wire(tr.id),
                         "content": tr.content,
                     ])
                     // Attach the image (if any) as a synthetic user message
@@ -1285,6 +1699,21 @@ final class OpenAIAgentProvider: AgentProvider {
                             ]] as [[String: Any]],
                         ])
                     }
+                }
+                // [T-404-summary-after-tool-results] Text that shares a message
+                // with tool results (the compaction summary after the anchor,
+                // a reminder) used to be dropped here: only role:tool entries
+                // were emitted. Send it as a user message after the replies -
+                // sanitizeToolCallAdjacency still moves every role:tool entry
+                // directly under its tool_calls, so this lands after them.
+                let texts = msg.parts.compactMap { part -> String? in
+                    if case .text(let t) = part, !t.isEmpty { return t }
+                    return nil
+                }
+                if texts.count == 1 {
+                    result.append(["role": "user", "content": texts[0]])
+                } else if !texts.isEmpty {
+                    result.append(["role": "user", "content": texts.map { ["type": "text", "text": $0] }])
                 }
             } else {
                 // Defensive: drop assistant messages that carry no echoable
@@ -1303,6 +1732,7 @@ final class OpenAIAgentProvider: AgentProvider {
                 }
                 result.append(convertSingleMessageChatCompletions(
                     msg,
+                    wireIds: wireIds,
                     includeReasoning: includeReasoning,
                     injectReasoningPlaceholder: placeholderAllowed,
                     forbidReasoningField: forbidReasoningField
@@ -1347,8 +1777,8 @@ final class OpenAIAgentProvider: AgentProvider {
         var renamedCount = 0
 
         // Build a `{trimmedBase}-{N}` id that still fits within the Chat
-        // Completions id length cap. capChatId() has already trimmed raw
-        // ids to 40 chars upstream, so a naive `"\(raw)-\(n)"` could
+        // Completions id length cap. wireToolId() has already capped raw
+        // ids at 40 chars upstream, so a naive `"\(raw)-\(n)"` could
         // overflow. Trim the base just enough to leave room for the
         // suffix.
         func renamedId(rawId: String, n: Int) -> String {
@@ -1480,6 +1910,7 @@ final class OpenAIAgentProvider: AgentProvider {
 
     private func convertSingleMessageChatCompletions(
         _ msg: AgentMessage,
+        wireIds: WireToolIds,
         includeReasoning: Bool = false,
         injectReasoningPlaceholder: Bool = false,
         forbidReasoningField: Bool = false
@@ -1545,7 +1976,7 @@ final class OpenAIAgentProvider: AgentProvider {
         }
 
         let toolUses = msg.parts.compactMap { part -> (String, String, [String: Any])? in
-            if case .toolUse(let id, let name, let input) = part { return (id, name, input) }
+            if case .toolUse(let id, let name, let input, _) = part { return (id, name, input) }
             return nil
         }
 
@@ -1554,19 +1985,23 @@ final class OpenAIAgentProvider: AgentProvider {
             for (id, name, input) in toolUses {
                 let argsJSON = (try? JSONSerialization.data(withJSONObject: input)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 toolCalls.append([
-                    "id": Self.capChatId(id),
+                    "id": wireIds.wire(id),
                     "type": "function",
                     "function": ["name": name, "arguments": argsJSON],
                 ])
             }
             result["tool_calls"] = toolCalls
+            // [FIX-261024-04] `content` is always present, "" when the turn
+            // had no text (TG 95907: some OpenAI-compatible servers reject an
+            // assistant message without the key). Not null: llama.cpp and xAI
+            // reject null there, while OpenAI, DeepSeek, Qwen, vLLM, Ollama and
+            // OpenRouter accept "" - which is also what an empty stored text
+            // part already sent.
             let textParts = msg.parts.compactMap { part -> String? in
                 if case .text(let t) = part { return t }
                 return nil
             }
-            if !textParts.isEmpty {
-                result["content"] = textParts.joined()
-            }
+            result["content"] = textParts.joined()
         } else {
             let supportsImages = model.capabilities.supportedModalities.contains(.imageInput)
             var contentParts: [[String: Any]] = []
@@ -1581,6 +2016,13 @@ final class OpenAIAgentProvider: AgentProvider {
                             "type": "image_url",
                             "image_url": ["url": "data:\(mimeType);base64,\(base64)"],
                         ])
+                        // [T-ios-image-path-metadata] Where the visible
+                        // image lives, so file-level follow-ups are
+                        // possible. The note says it is the SAME image
+                        // shown above, not another one.
+                        if let note = VisionGroupResolver.visionImagePathNote(linuxPath: linuxPath) {
+                            contentParts.append(["type": "text", "text": note])
+                        }
                     } else {
                         // [T-ios-vision-group-t264 #182] See the sibling site in
                         // convertMessagesChatCompletions.
@@ -1602,9 +2044,59 @@ final class OpenAIAgentProvider: AgentProvider {
 
     // MARK: - Responses API Message Conversion
 
-    private func convertMessagesResponsesAPI(_ messages: [AgentMessage]) -> [[String: Any]] {
+    // Internal rather than private ONLY so ToolResultImageWireTests can pin the
+    // tool-result image contract directly. See [T-openai-tool-result-image].
+    func convertMessagesResponsesAPI(_ messages: [AgentMessage]) -> [[String: Any]] {
         var result: [[String: Any]] = []
+        // [FIX-261102-09] One map for the request, so a function_call and its
+        // output stay paired when an id has to be rewritten.
+        let wireIds = ResponsesWireIds(calls: messages.flatMap(\.parts).compactMap { part in
+            switch part {
+            case .toolUse(let id, _, _, _), .toolResult(let id, _, _, _, _, _, _, _, _):
+                let (callId, fcId) = Self.splitResponsesAPIIds(id)
+                return (Self.capResponsesId(callId), fcId.map { Self.capResponsesId($0) })
+            default:
+                return nil
+            }
+        })
+        if wireIds.rewrittenCount > 0 {
+            logger.info("[ToolId] protocol=responses rewritten=\(wireIds.rewrittenCount)")
+        }
+
+        // [T-openai-tool-result-image] Tool-result images are carried by a
+        // synthetic role:"user" input_image item, because function_call_output
+        // items cannot hold pixels. Those carriers must NOT be emitted inline,
+        // immediately after the output they belong to: with PARALLEL tool calls
+        // (three results, an image on the second) that splits the run of
+        // function_call_output items —
+        //   output(call_01), output(call_02), user(input_image), output(call_03)
+        // — and a strict Responses-compatible relay rejects the split run the
+        // same way DeepSeek rejects it on Chat Completions ("No tool output
+        // found for tool call call_…", Android 030d059cb). Chat Completions only
+        // survives the identical inline emission because
+        // `sanitizeToolCallAdjacency` runs afterwards and pulls every tool reply
+        // back next to its tool_calls; the Responses path has no such pass.
+        //
+        // So carriers are BUFFERED while a run of function_call_output items is
+        // being emitted and flushed once the run closes — at the first non-output
+        // item, at the end of the message, and at the end of the conversion.
+        // Buffer order is emission order, so two images among three results
+        // still arrive in tool-result order. With a single tool result (or none)
+        // the flush happens immediately after the one output, i.e. the wire bytes
+        // are unchanged from the inline form.
+        var pendingImageCarriers: [[String: Any]] = []
+        func flushImageCarriers() {
+            guard !pendingImageCarriers.isEmpty else { return }
+            result.append(contentsOf: pendingImageCarriers)
+            pendingImageCarriers.removeAll()
+        }
+
         for msg in messages {
+            /// [T-responses-reasoning-inherit issue #368] Whether this assistant
+            /// turn already put a reasoning item on the wire. Drives the
+            /// placeholder below, which only fires for a turn that carries tool
+            /// calls and has nothing to replay.
+            var emittedReasoningForTurn = false
             // Replay native reasoning items at the head of this assistant turn.
             // Order matters: Responses API rejects reasoning items that appear
             // after function_call items belonging to the same turn. Cross-model
@@ -1612,8 +2104,25 @@ final class OpenAIAgentProvider: AgentProvider {
             // model-specific and meaningless (often 400-inducing) elsewhere.
             if msg.role == .assistant,
                let echo = msg.reasoningEcho,
-               echo.providerKind == Self.responsesAPIProviderKind,
-               echo.modelId == self.model.id {
+               echo.providerKind == Self.responsesAPIProviderKind {
+                // [T-responses-reasoning-inherit issue #368] Replay the blob only
+                // to the upstream that minted it; otherwise keep the item but drop
+                // the payload. Dropping the whole HEAD was the bug: the turn's
+                // `function_call` items are emitted regardless, and a validating
+                // relay answers
+                //   400 The `reasoning_text` in the thinking mode must be passed
+                //       back to the API.
+                // when it sees a function_call with no reasoning ahead of it.
+                //
+                // `upstreamIdentity == nil` is history from before this field
+                // existed: fall back to the old model-id test so behaviour is
+                // unchanged for it rather than newly permissive.
+                let sameUpstream: Bool = {
+                    if let recorded = echo.upstreamIdentity {
+                        return recorded == self.reasoningUpstreamIdentity
+                    }
+                    return echo.modelId == self.model.id
+                }()
                 for item in echo.items {
                     if case .openaiReasoning(let id, let encrypted, let summary) = item {
                         // `summary` is a required field on input reasoning items
@@ -1626,26 +2135,76 @@ final class OpenAIAgentProvider: AgentProvider {
                             "id": id,
                             "summary": summary.map { ["type": "summary_text", "text": $0] },
                         ]
-                        if let encrypted, !encrypted.isEmpty {
+                        if sameUpstream, let encrypted, !encrypted.isEmpty {
                             entry["encrypted_content"] = encrypted
                         }
+                        flushImageCarriers()
                         result.append(entry)
+                        emittedReasoningForTurn = true
                     }
                 }
+            }
+
+            // [T-responses-reasoning-fallback issue #368,
+            //  T-responses-no-synthetic-item-id] Placeholder head for a
+            // tool-calling assistant turn we have no reasoning for at all.
+            //
+            // The echo does not always survive (see ReasoningEcho): a turn can
+            // reach here with `reasoningEcho == nil` while its `function_call`
+            // items survive, and a relay that validates passback answers
+            //   400 The `reasoning_text` in the thinking mode must be passed
+            //       back to the API.
+            // to a `function_call` with no reasoning ahead of it.
+            //
+            // CRITICAL — this item carries NO `id`. It used to synthesize one
+            // (`rs_syn_<call_id>`), which made every request from an affected
+            // session fail with
+            //   404 Item with id 'rs_syn_…' not found. Items are not persisted
+            //       when `store` is set to false.
+            // because `rs_…` is not a local label: it is a SERVER-OWNED resource
+            // key, and we send `store: false`, so an id the server never minted
+            // can only be a dangling reference. (`function_call.id` tolerates the
+            // same trick — `fc_syn_` below — only because it is a per-request
+            // label whose real pairing key is `call_id`.)
+            //
+            // Measured against the live endpoint (gpt-5.6-sol, store:false),
+            // replaying this exact history shape:
+            //   • synthetic `rs_syn_…` id      → 404   (the reported failure)
+            //   • well-formed but foreign id   → 404   (so no id is "safe")
+            //   • NO id, `summary: []`         → 200   ← what we send
+            //   • no reasoning item at all     → 200
+            // An id-less item asserts "here is reasoning submitted with this
+            // request", not "look up this stored item", which is exactly true
+            // and is what keeps both the strict relay and the official endpoint
+            // happy without either side having to be identified.
+            //
+            // `summary` stays required even with no id (omitting it measured
+            // 400 Missing required parameter: 'input[N].summary'), and
+            // `encrypted_content` is still never fabricated — there is nothing
+            // to decrypt and a made-up blob is what a strict endpoint rejects.
+            if msg.role == .assistant, !emittedReasoningForTurn,
+               msg.parts.contains(where: { if case .toolUse = $0 { return true }; return false }) {
+                flushImageCarriers()
+                result.append([
+                    "type": "reasoning",
+                    "summary": [] as [[String: Any]],
+                ])
+                logger.info("emitted id-less reasoning head for tool turn (no echo available)")
             }
             for part in msg.parts {
                 switch part {
                 case .text(let text):
                     let role = msg.role == .user ? "user" : "assistant"
+                    flushImageCarriers()
                     result.append(["role": role, "content": text])
 
-                case .toolUse(let id, let name, let input):
+                case .toolUse(let id, let name, let input, _):
                     let argsStr = (try? JSONSerialization.data(withJSONObject: input)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                     let (callId, fcId) = Self.splitResponsesAPIIds(id)
                     let safeCallId = Self.capResponsesId(callId)
                     var entry: [String: Any] = [
                         "type": "function_call",
-                        "call_id": safeCallId,
+                        "call_id": wireIds.call(safeCallId),
                         "name": name,
                         "arguments": argsStr,
                     ]
@@ -1657,25 +2216,19 @@ final class OpenAIAgentProvider: AgentProvider {
                     // Responses-compatible forward layers, or earlier turns;
                     // the `call_id` itself remains valid because it is how
                     // `function_call_output` links back. Sanitize: reuse the
-                    // captured fcId only when it has the `fc_` prefix,
-                    // otherwise synthesize a deterministic `fc_syn_` id from
-                    // the call_id so the API accepts the replay.
-                    let safeFcId = fcId.map { Self.capResponsesId($0) }
-                    if let safeFcId, safeFcId.hasPrefix("fc_") {
-                        entry["id"] = safeFcId
-                    } else {
-                        if let safeFcId {
-                            logger.info("sanitizing non-fc_ function_call id in replay: '\(safeFcId.prefix(40))' → fc_syn_…")
-                        }
-                        entry["id"] = "fc_syn_\(safeCallId.suffix(24))"
-                    }
+                    // captured fcId only when it is legal, otherwise synthesize
+                    // a deterministic `fc_syn_` id from the call_id so the API
+                    // accepts the replay. [FIX-261102-09] Legal covers the
+                    // characters too, not just the prefix (ResponsesWireIds).
+                    entry["id"] = wireIds.item(callId: safeCallId, fcId: fcId.map { Self.capResponsesId($0) })
+                    flushImageCarriers()
                     result.append(entry)
 
-                case .toolResult(let id, _, let content, _, let imageData, let imageMime, _, _):
+                case .toolResult(let id, _, let content, _, let imageData, let imageMime, _, _, _):
                     let (callId, _) = Self.splitResponsesAPIIds(id)
                     result.append([
                         "type": "function_call_output",
-                        "call_id": Self.capResponsesId(callId),
+                        "call_id": wireIds.call(Self.capResponsesId(callId)),
                         "output": content,
                     ])
                     // Same trick as Chat Completions: Responses API's
@@ -1684,11 +2237,16 @@ final class OpenAIAgentProvider: AgentProvider {
                     // role:"user" item with input_image. Gated on vision
                     // support so we don't poison text-only o-mini variants.
                     // [T-openai-tool-result-image]
+                    //
+                    // BUFFERED rather than appended here: see
+                    // `pendingImageCarriers` at the top of this function —
+                    // emitting it inline would split the function_call_output run
+                    // whenever several tool calls ran in parallel.
                     if let data = imageData,
                        model.capabilities.supportedModalities.contains(.imageInput) {
                         let mime = imageMime ?? "image/jpeg"
                         let base64 = data.base64EncodedString()
-                        result.append([
+                        pendingImageCarriers.append([
                             "role": "user",
                             "content": [
                                 ["type": "input_image", "image_url": "data:\(mime);base64,\(base64)"],
@@ -1696,20 +2254,166 @@ final class OpenAIAgentProvider: AgentProvider {
                         ])
                     }
 
-                case .imageData(let data, let mimeType, _):
+                case .imageData(let data, let mimeType, let linuxPath):
+                    flushImageCarriers()
                     if model.capabilities.supportedModalities.contains(.imageInput) {
                         let base64 = data.base64EncodedString()
+                        // [T-ios-image-path-metadata] Pixels plus the path they
+                        // came from, in ONE item so the note cannot be read as a
+                        // separate image. Responses uses input_text/input_image
+                        // rather than text/image_url.
+                        var content: [[String: Any]] = [
+                            ["type": "input_image", "image_url": "data:\(mimeType);base64,\(base64)"],
+                        ]
+                        if let note = VisionGroupResolver.visionImagePathNote(linuxPath: linuxPath) {
+                            content.append(["type": "input_text", "text": note])
+                        }
                         result.append([
                             "role": msg.role == .user ? "user" : "assistant",
-                            "content": [
-                                ["type": "input_image", "image_url": "data:\(mimeType);base64,\(base64)"],
-                            ],
+                            "content": content,
                         ])
                     }
                 }
             }
+            // The run closes at the message boundary too: a tool-result message
+            // whose LAST part carried the image has nothing following it inside
+            // the loop, and the next message starts a new turn.
+            flushImageCarriers()
         }
-        return result
+        // Belt and braces — a trailing tool-result message is the common case, so
+        // its carriers are flushed by the loop above; this covers any future
+        // early-exit path that skips it.
+        flushImageCarriers()
+        return Self.sanitizeResponsesToolPairing(result, logger: logger)
+    }
+
+    /// [T-responses-orphan-tool-output] Last gate before a Responses request
+    /// goes out: every `function_call_output` must have a `function_call` with
+    /// the same `call_id` EARLIER in the array, and vice versa.
+    ///
+    /// Field report (2026-09): the upstream answered
+    ///     No tool call found for function call output with call_id call_… .
+    ///     (invalid_request_error)
+    /// and, because the request array is rebuilt deterministically, it repeated
+    /// on every retry and every fallback model until the session was cleared.
+    ///
+    /// Chat Completions has had `sanitizeToolCallAdjacency` for exactly this
+    /// since forever; the Responses builder had NO pairing pass at all — a gap
+    /// this file's own comment noted ("the Responses path has no such pass")
+    /// without closing it. `function_call_output` was emitted unconditionally,
+    /// so every upstream mechanism that can strand a tool result reached the
+    /// wire unchecked.
+    ///
+    /// `AIChatViewModel.dropOrphanedToolParts` repairs the history one layer up
+    /// and catches most of this, but it cannot be the only defence:
+    ///
+    ///   * it compares `AgentMessage` ids, while the wire ids are those ids
+    ///     split on "|" and capped — a different equality (now aligned, see
+    ///     [T-responses-tool-id-normalize], but the layers can drift again);
+    ///   * several orphan sources bypass it entirely — `ChatStore.pruneOldMessages`
+    ///     deletes rows with no pairing awareness, and iCloud merges message
+    ///     records one at a time, so an assistant row can be skipped while its
+    ///     tool-result sibling lands.
+    ///
+    /// Repair mirrors the Chat Completions pass:
+    ///   * orphaned `function_call_output` → DROP. Its call is gone and nothing
+    ///     can reconstruct it.
+    ///   * orphaned `function_call` → synthesize an error output rather than
+    ///     deleting the call, which would silently discard the assistant's own
+    ///     turn. The trailing run is EXEMPT: a request ending on a
+    ///     `function_call` is exactly what the API expects mid-round, and
+    ///     fabricating a failure there would tell the model a tool it is about
+    ///     to run has already failed.
+    ///
+    /// Ordering is preserved. This deliberately does NOT re-splice items the
+    /// way the Chat Completions pass does: the Responses builder already emits
+    /// reasoning → function_call → function_call_output in the required order,
+    /// and the buffered image carriers ([T-openai-tool-result-image]) depend on
+    /// the output run staying contiguous. Moving items here would break that
+    /// invariant to fix a problem this path does not have.
+    static func sanitizeResponsesToolPairing(_ items: [[String: Any]],
+                                             logger: AppLogger) -> [[String: Any]] {
+        func callId(_ item: [String: Any], _ type: String) -> String? {
+            guard (item["type"] as? String) == type else { return nil }
+            return item["call_id"] as? String
+        }
+
+        var callIds: Set<String> = []
+        var answeredIds: Set<String> = []
+        // [T-responses-dedupe-tool-output] A call_id answered more than once
+        // (a duplicate tool-result row left by a retry / resume / sync merge)
+        // is sent with every copy, which the API can reject as a whole. Keep
+        // the FIRST output, like the Chat Completions sanitizer does.
+        var duplicateOutputs = 0
+        for item in items {
+            if let id = callId(item, "function_call") { callIds.insert(id) }
+            if let id = callId(item, "function_call_output") {
+                if !answeredIds.insert(id).inserted { duplicateOutputs += 1 }
+            }
+        }
+
+        // Trailing calls are legitimately unanswered — the loop is between
+        // "model asked" and "results appended". Walk back over the final run of
+        // function_call items (plus the reasoning head that precedes them) and
+        // exempt those ids.
+        var trailingCallIds: Set<String> = []
+        for item in items.reversed() {
+            let type = item["type"] as? String
+            if type == "function_call" {
+                if let id = item["call_id"] as? String { trailingCallIds.insert(id) }
+                continue
+            }
+            if type == "reasoning" { continue }
+            break
+        }
+
+        let orphanedOutputs = answeredIds.subtracting(callIds)
+        let unansweredCalls = callIds.subtracting(answeredIds).subtracting(trailingCallIds)
+        guard !orphanedOutputs.isEmpty || !unansweredCalls.isEmpty || duplicateOutputs > 0 else { return items }
+
+        logger.warning("[sanitize-responses] orphan tool items in OUTGOING request — repairing. duplicateOutputs=\(duplicateOutputs) orphanedOutputs=\(orphanedOutputs.count) [\(orphanedOutputs.sorted().prefix(3).joined(separator: ","))] unansweredCalls=\(unansweredCalls.count) [\(unansweredCalls.sorted().prefix(3).joined(separator: ","))] itemCount=\(items.count)")
+
+        var out: [[String: Any]] = []
+        out.reserveCapacity(items.count)
+        // Placeholders are emitted once the RUN of function_call items closes,
+        // never inline after the individual call. With parallel tool calls the
+        // API expects
+        //     function_call ×N, function_call_output ×N
+        // and splitting that with an output in the middle is the same wire
+        // defect [T-openai-tool-result-image] buffers image carriers to avoid.
+        var pendingPlaceholders: [[String: Any]] = []
+        func flushPlaceholders() {
+            guard !pendingPlaceholders.isEmpty else { return }
+            out.append(contentsOf: pendingPlaceholders)
+            pendingPlaceholders.removeAll()
+        }
+
+        var emittedOutputIds: Set<String> = []
+        for item in items {
+            if let id = callId(item, "function_call_output"), orphanedOutputs.contains(id) {
+                continue
+            }
+            if let id = callId(item, "function_call_output"), !emittedOutputIds.insert(id).inserted {
+                logger.warning("[sanitize-responses] dropping duplicate function_call_output call_id=\(id)")
+                continue
+            }
+            // A real output for this turn closes the call run just as well as a
+            // placeholder does, so the placeholders must land BEFORE it to keep
+            // every output for the turn in one contiguous block.
+            if (item["type"] as? String) != "function_call" { flushPlaceholders() }
+            out.append(item)
+            if let id = callId(item, "function_call"), unansweredCalls.contains(id) {
+                let name = (item["name"] as? String) ?? "unknown"
+                logger.warning("[sanitize-responses] injecting placeholder output for orphan function_call id=\(id) name=\(name)")
+                pendingPlaceholders.append([
+                    "type": "function_call_output",
+                    "call_id": id,
+                    "output": "Tool execution result is unavailable (history was truncated or interrupted).",
+                ])
+            }
+        }
+        flushPlaceholders()
+        return out
     }
 
     // MARK: - Tool Conversion
@@ -1718,6 +2422,13 @@ final class OpenAIAgentProvider: AgentProvider {
         tools.map { tool in
             var properties: [String: [String: Any]] = [:]
             for (name, param) in tool.parameters {
+                // [T-user-ask] A structured param renders its nested schema.
+                if let schema = param.schema {
+                    var prop = schema.jsonSchema()
+                    prop["description"] = param.description
+                    properties[name] = prop
+                    continue
+                }
                 var prop: [String: Any] = [
                     "type": param.type.rawValue,
                     "description": param.description,
@@ -1747,6 +2458,13 @@ final class OpenAIAgentProvider: AgentProvider {
         tools.map { tool in
             var properties: [String: [String: Any]] = [:]
             for (name, param) in tool.parameters {
+                // [T-user-ask] A structured param renders its nested schema.
+                if let schema = param.schema {
+                    var prop = schema.jsonSchema()
+                    prop["description"] = param.description
+                    properties[name] = prop
+                    continue
+                }
                 var prop: [String: Any] = [
                     "type": param.type.rawValue,
                     "description": param.description,
@@ -1962,7 +2680,7 @@ final class OpenAIAgentProvider: AgentProvider {
     // MARK: - Responses API Dual ID Helpers
 
     /// Maximum tool call ID lengths enforced by OpenAI's APIs.
-    private static let maxChatCompletionsIdLength = 40
+    private static let maxChatCompletionsIdLength = wireToolIdMaxLength
     private static let maxResponsesAPIIdLength = 64
 
     /// Combine call_id and fc_id (item id) into a single string for transport through the agent loop.
@@ -1982,13 +2700,188 @@ final class OpenAIAgentProvider: AgentProvider {
         return (combined, nil)
     }
 
-    /// Cap a tool ID to the Chat Completions limit (40 chars).
-    private static func capChatId(_ id: String) -> String {
-        id.count <= maxChatCompletionsIdLength ? id : String(id.prefix(maxChatCompletionsIdLength))
-    }
-
     /// Cap a tool ID to the Responses API limit (64 chars).
     private static func capResponsesId(_ id: String) -> String {
         id.count <= maxResponsesAPIIdLength ? id : String(id.prefix(maxResponsesAPIIdLength))
     }
 }
+
+// MARK: - Responses API function-call assembly
+
+// BEGIN ResponsesFunctionCallAssembler
+/// [T-ios-responses-empty-args] Builds each Responses API `function_call`
+/// from its stream events.
+///
+/// The stream used to take a call's arguments ONLY from the
+/// `function_call_arguments.delta` events keyed by `item_id`. An upstream that
+/// never streams deltas (some relays and compatible endpoints send the full
+/// arguments only on `output_item.done`), or whose deltas name a different
+/// `item_id`, left the buffer empty, and the call went out as `{}` — which the
+/// tool preflight then blocks with `chunkCount=0`.
+///
+/// Arguments are now picked, first non-empty wins:
+///   1. `arguments` on the `output_item.done` item (authoritative full value),
+///   2. `arguments` on `function_call_arguments.done`,
+///   3. the concatenated deltas.
+/// Each item completes at most once; calls still open at `response.completed`
+/// are flushed from the response's `output` array. Pure value type (Foundation
+/// only) so a standalone test compiles this exact block.
+struct ResponsesFunctionCallAssembler {
+    struct Completed: Equatable {
+        let itemId: String
+        let callId: String
+        let name: String
+        let json: String
+        /// "item", "argumentsDone" or "deltas" — where `json` came from.
+        let source: String
+        /// False when no `output_item.added` announced this call, so the caller
+        /// still owes the UI its block start.
+        let announced: Bool
+    }
+
+    private struct Pending {
+        let callId: String
+        let name: String
+        let announced: Bool
+        var deltas = ""
+        var argumentsDone: String?
+    }
+
+    private var pending: [String: Pending] = [:]
+    private var order: [String] = []
+    private var itemIdByOutputIndex: [Int: String] = [:]
+    private var completedIds: Set<String> = []
+    private var rerouteNoted: Set<String> = []
+    private var notes: [String] = []
+
+    /// Diagnostics gathered since the last call, for the caller to log.
+    mutating func takeNotes() -> [String] {
+        defer { notes.removeAll() }
+        return notes
+    }
+
+    mutating func added(itemId: String, callId: String, name: String, outputIndex: Int?) {
+        guard pending[itemId] == nil, !completedIds.contains(itemId) else { return }
+        pending[itemId] = Pending(callId: callId, name: name, announced: true)
+        order.append(itemId)
+        if let outputIndex { itemIdByOutputIndex[outputIndex] = itemId }
+    }
+
+    /// The open call an event refers to: its own `item_id`, else the call at
+    /// its `output_index`, else the only open call.
+    private func resolve(itemId: String?, outputIndex: Int?) -> String? {
+        if let itemId, pending[itemId] != nil { return itemId }
+        if let outputIndex, let id = itemIdByOutputIndex[outputIndex], pending[id] != nil { return id }
+        if pending.count == 1 { return pending.keys.first }
+        return nil
+    }
+
+    /// Returns the call's name and arguments so far (for `.toolInputDelta`),
+    /// or nil when the delta matches no open call.
+    mutating func delta(itemId: String?, outputIndex: Int?, delta: String) -> (name: String, accumulated: String)? {
+        guard let id = resolve(itemId: itemId, outputIndex: outputIndex), var entry = pending[id] else {
+            notes.append("arguments delta for unknown item_id=\(itemId ?? "nil") output_index=\(outputIndex.map(String.init) ?? "nil") dropped (\(delta.utf8.count) bytes)")
+            return nil
+        }
+        if id != itemId, rerouteNoted.insert(itemId ?? "nil").inserted {
+            notes.append("arguments delta item_id=\(itemId ?? "nil") matches no call; routed to \(id)")
+        }
+        entry.deltas += delta
+        pending[id] = entry
+        return (entry.name, entry.deltas)
+    }
+
+    mutating func argumentsDone(itemId: String?, outputIndex: Int?, arguments: String?) {
+        guard let arguments else { return }
+        guard let id = resolve(itemId: itemId, outputIndex: outputIndex) else {
+            if let itemId, completedIds.contains(itemId) { return }
+            notes.append("function_call_arguments.done for unknown item_id=\(itemId ?? "nil") ignored (\(arguments.utf8.count) bytes)")
+            return
+        }
+        pending[id]?.argumentsDone = arguments
+    }
+
+    /// `output_item.done` for a function_call. `callId` / `name` from the item
+    /// let a call whose `output_item.added` never arrived still be delivered.
+    mutating func itemDone(itemId: String, callId: String?, name: String?, arguments: String?) -> Completed? {
+        guard !completedIds.contains(itemId) else {
+            notes.append("duplicate output_item.done for \(itemId) ignored")
+            return nil
+        }
+        var entry = pending.removeValue(forKey: itemId)
+        if entry == nil {
+            guard let callId, !callId.isEmpty, let name, !name.isEmpty else {
+                notes.append("output_item.done for unannounced item \(itemId) without call_id/name dropped")
+                return nil
+            }
+            notes.append("output_item.done for unannounced item \(itemId); delivering it anyway")
+            entry = Pending(callId: callId, name: name, announced: false)
+        }
+        order.removeAll { $0 == itemId }
+        completedIds.insert(itemId)
+        return finish(itemId: itemId, entry!, itemArguments: arguments)
+    }
+
+    /// `response.completed`: deliver calls whose `output_item.done` never came,
+    /// in announcement order. `outputArguments` maps item id → `arguments` from
+    /// the response's `output` array.
+    mutating func flush(outputArguments: [String: String]) -> [Completed] {
+        let ids = order
+        order.removeAll()
+        return ids.compactMap { id in
+            guard let entry = pending.removeValue(forKey: id) else { return nil }
+            completedIds.insert(id)
+            notes.append("call \(id) had no output_item.done; completed at response.completed")
+            return finish(itemId: id, entry, itemArguments: outputArguments[id])
+        }
+    }
+
+    private mutating func finish(itemId: String, _ entry: Pending, itemArguments: String?) -> Completed {
+        func nonEmpty(_ s: String?) -> String? {
+            guard let s, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return s
+        }
+        let json: String, source: String
+        if let a = nonEmpty(itemArguments) { (json, source) = (a, "item") }
+        else if let a = nonEmpty(entry.argumentsDone) { (json, source) = (a, "argumentsDone") }
+        else { (json, source) = (entry.deltas, "deltas") }
+        // Only worth a line when the deltas alone would have produced a different call.
+        if source != "deltas", json != entry.deltas {
+            notes.append("call \(itemId) name=\(entry.name) arguments from \(source) (\(json.utf8.count) bytes); streamed deltas had \(entry.deltas.utf8.count) bytes")
+        }
+        return Completed(itemId: itemId, callId: entry.callId, name: entry.name, json: json,
+                         source: source, announced: entry.announced)
+    }
+}
+// END ResponsesFunctionCallAssembler
+
+// BEGIN ReasoningDeltaFields
+/// [FIX-261104-04] The reasoning text of one chat-completions delta.
+enum ReasoningDeltaFields {
+    /// Read in this order; a delta can carry several of them for the same text.
+    static let keys = ["reasoning_content", "reasoning", "reasoning_text"]
+
+    /// The first non-empty string among `keys`; an empty string when only empty
+    /// ones are present (DeepSeek V4 sends `reasoning_content: ""` and round-trips
+    /// it); nil when there is none. `sawField` is true when any of them is a
+    /// string, empty or not.
+    static func pick(_ delta: [String: Any]) -> (text: String?, sawField: Bool) {
+        var text: String?
+        for key in keys {
+            guard let value = delta[key] as? String else { continue }
+            if (text ?? "").isEmpty { text = value }
+        }
+        return (text, text != nil)
+    }
+
+    /// [FIX-261107-08] GH#507: the model's custom interleaved field, or nil when
+    /// it is one of `keys` (read by `pick`; [T-copilot-reasoning-fields]) or when
+    /// this delta already produced reasoning text from `keys` or
+    /// `reasoning_details` - aliasing gateways send the same text under it too.
+    /// A delta that carries only the custom field is read as before.
+    static func custom(_ delta: [String: Any], field: String?, chunkHadReasoningText: Bool) -> String? {
+        guard !chunkHadReasoningText, let field, !keys.contains(field) else { return nil }
+        return delta[field] as? String
+    }
+}
+// END ReasoningDeltaFields

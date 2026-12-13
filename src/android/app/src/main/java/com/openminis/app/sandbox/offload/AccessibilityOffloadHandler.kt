@@ -8,13 +8,17 @@ import android.graphics.Rect
 import android.os.Build
 import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
+import com.openminis.app.accessibility.AccessibilityKeepOnline
 import com.openminis.app.accessibility.AccessibilityRecoveryManager
+import com.openminis.app.accessibility.AccessibilityStateMonitor
 import com.openminis.app.accessibility.MinisAccessibilityService
 import com.openminis.app.accessibility.NodeRegistry
+import com.openminis.app.accessibility.RestrictedSettingsManager
 import com.openminis.app.logging.AppLogger
 import com.openminis.app.sandbox.NativeOffloadHandler
 import com.openminis.app.sandbox.NativeOffloadRequest
 import com.openminis.app.sandbox.NativeOffloadResult
+import com.openminis.app.sandbox.PRootKernel
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -32,17 +36,39 @@ class AccessibilityOffloadHandler(private val context: Context) : NativeOffloadH
         private const val TAG = "A11yOffload"
         private const val TOOL = "android-a11y-cli"
 
+        /**
+         * [T-android-a11y-screenshot-mount] Where `ui screenshot` writes its PNG.
+         *
+         * It must be a path PRoot bind-mounts into the guest, or the agent
+         * cannot read back what it just captured. The previous location,
+         * `getExternalFilesDir("a11y_screenshots")`, is mounted nowhere:
+         * `ExecutionCoordinator.buildSessionBindMounts` only exposes
+         * `/var/minis/{attachments,offloads,workspace,browser}` (per session)
+         * and `/var/minis/{memory,skills,shared,mcp-servers}` (global), so the
+         * returned host path resolved through `resolveHostPath`'s rootfs
+         * fallback to a file that does not exist and `read_image` answered
+         * "File not found".
+         *
+         * `attachments` is the right namespace rather than `workspace`: it is
+         * session-scoped, it is what the system prompt already documents for
+         * media the model may render inline, and it is where the sibling
+         * producers write (`ImageBudget` spillover, user uploads). The
+         * `screenshots/` subdir keeps captures separate from those.
+         */
+        private const val VAR_MINIS_ATTACHMENTS = "/var/minis/attachments"
+        private const val A11Y_SHOT_SUBDIR = "screenshots"
+
         private const val TOP_HELP = """android-a11y-cli — UI-layer automation via Android AccessibilityService.
 
 Usage:
   android-a11y-cli <group> <subcommand> [flags]
 
 Groups:
-  ui        dump | find | info | node | screenshot
+  ui        dump | find | info | node | screenshot | displays
   tap       node | xy | text | id
   input     text | clear | key
   scroll    node | xy | to-text
-  gesture   swipe | pinch | path
+  gesture   swipe | pinch | path | drag
   wait      appear | disappear | stable | activity
   event     watch | once
   notify    watch | once
@@ -53,10 +79,50 @@ Groups:
 Output: JSON envelope { ok, data | error: { code, message } }.
 Use --compact to emit on a single line; --quiet to strip the envelope.
 
+--display <id>  act on another display (Android 11+): ui dump/find/info/node,
+                tap, input text/clear, scroll, gesture, wait, dialog, extract.
+                Ids from `ui displays` (displayId, windowCount, foreground
+                package, name, size); `ui info` windows carry displayId.
+                Unknown id -> DISPLAY_NOT_FOUND; older Android, input key
+                (BACK/HOME are default-display only), event, notify ->
+                NOT_SUPPORTED. Coordinates are that display's own.
+                --display is NOT verified on virtual displays yet.
+
+Gestures: --duration <ms> is spread over the path's LENGTH (constant speed),
+not over its points: repeated points get no time, so one swipe or plain path
+cannot stay still and then move. For "long-press to pick up, then drag":
+  gesture drag <x1> <y1> <x2> <y2> [--hold-ms 1500] [--duration 600]
+                                   [--end-hold-ms 0]
+      presses x1,y1 without moving for --hold-ms, moves to x2,y2 in
+      --duration, rests --end-hold-ms, then lifts. One finger, never lifted.
+  gesture path "x,y:x,y:..." [--duration ms] [--hold-ms N]
+      one constant-speed stroke; --hold-ms presses the first point first.
+  gesture path "x,y:x,y@ms:x,y@ms"
+      timed path: @ms is the time to reach that point from the one before;
+      repeat a point to hold there ("600,1000:600,1000@1500:300,400@600").
+      Every point after the first needs @ms; --duration does not apply.
+A second command always starts with a new touch: `tap --long` followed by a
+swipe drops what the long press picked up. Each timed part lasts at most
+60000 ms, the whole gesture 120000 ms; the command returns when it is done.
+
+Permission: PERMISSION_DENIED carries error.reason - level_not_allowed,
+denied_by_session_cache, dialog_denied, timeout or no_turn. Dismissing the
+permission prompt denies only that call; the next call asks again.
+
 First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 """
         private const val SERVICE_HELP = "service status | ping\n"
-        private const val UI_HELP = """ui dump | find | info | node | screenshot
+        private const val UI_HELP = """ui dump | find | info | node | screenshot | displays
+
+  ui displays                  Every display (Android 11+): displayId,
+                               windowCount (0 = not visible to
+                               accessibility), foregroundPackage, name,
+                               width, height.
+  ui info                      Each window also reports its displayId
+                               (Android 11+).
+  --display <int>              dump / find / info / node act on that
+                               display; node ids already carry theirs, so
+                               `ui node` only checks the display exists.
 
   ui screenshot                Capture a system-wide screenshot via
                                AccessibilityService.takeScreenshot (API 30+).
@@ -65,14 +131,25 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
     --display <int>            Display id to capture (default 0 = default).
     --inline | -b              Return base64 PNG inline instead of writing
                                to a file. Otherwise the PNG is written to
-                               <externalFilesDir>/a11y_screenshots/<ts>.png
-                               and the path is returned.
+                               /var/minis/attachments/screenshots/a11y_<ts>.png
+                               and the reply carries `path` (that Linux path,
+                               ready for read_image), `minis_url`
+                               (minis://attachments/screenshots/<file>) and
+                               `host_path` (the Android-side path, for
+                               debugging only — tools cannot read it).
 """
-        private const val TAP_HELP = "tap node <id> | tap xy <x> <y> | tap text <s> | tap id <res>\n"
-        private const val INPUT_HELP = "input text <s> [--node id] [--clear|--append] | input clear | input key BACK|HOME|RECENTS|NOTIFICATIONS\n"
-        private const val SCROLL_HELP = "scroll node <id> [--direction up|down|left|right] [--times n] | scroll xy <x> <y> | scroll to-text <s>\n"
-        private const val GESTURE_HELP = "gesture swipe <x1> <y1> <x2> <y2> | gesture pinch <cx> <cy> [--scale f] | gesture path \"x,y:x,y\"\n"
-        private const val WAIT_HELP = "wait appear | disappear | stable | activity\n"
+        private const val TAP_HELP = "tap node <id> | tap xy <x> <y> | tap text <s> | tap id <res>  [--display id]\n"
+        private const val INPUT_HELP = "input text <s> [--node id] [--clear|--append] | input clear  [--display id] | input key BACK|HOME|RECENTS|NOTIFICATIONS (default display only)\n"
+        private const val SCROLL_HELP = "scroll node <id> [--direction up|down|left|right] [--times n] | scroll xy <x> <y> | scroll to-text <s>  [--display id]\n"
+        private const val GESTURE_HELP = """gesture swipe <x1> <y1> <x2> <y2> [--duration ms]
+gesture pinch <cx> <cy> [--scale f] [--duration ms]
+gesture path "x,y:x,y:..." [--duration ms] [--hold-ms N]
+gesture path "x,y:x,y@ms:x,y@ms"      timed: @ms = time to reach that point; repeat a point to hold
+gesture drag <x1> <y1> <x2> <y2> [--hold-ms 1500] [--duration 600] [--end-hold-ms 0]
+  [--display id] on all. --duration is spread over the path's length, not its
+  points. drag / --hold-ms / @ms keep one finger down from start to end.
+"""
+        private const val WAIT_HELP = "wait appear | disappear | stable | activity  [--display id]\n"
         private const val EVENT_HELP = "event watch [--type T] [--package P] [--duration ms] | event once [--type T] [--timeout ms]\n"
         private const val NOTIFY_HELP = "notify watch [--package P] [--text-contains S] [--duration ms] | notify once [--timeout ms]\n"
         private const val DIALOG_HELP = "dialog detect | dialog dismiss [--confirm|--deny|--button TEXT]\n"
@@ -99,11 +176,21 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         // a curious developer) can still verify the service runs even when
         // the agent surface is blocked.
         if (sub != "service" && sub != "--version") {
-            if (!OffloadGate.allow("a11y_cli", "android-a11y-cli", request)) {
+            // [FEAT-261111-01] The reply carries why (additive `error.reason`)
+            // and the refusal is logged here, at the deny site only - err()
+            // stays silent, or every NODE_NOT_FOUND of a polling loop would log.
+            val decision = OffloadGate.decide("a11y_cli", "android-a11y-cli", request)
+            if (!decision.allowed) {
+                AppLogger.warning(
+                    TAG,
+                    "PERMISSION_DENIED ($sub) sid=${request.sessionId?.take(8) ?: "none"} " +
+                        "reason=${decision.reason?.wire} source=${decision.source}",
+                )
                 return err(
                     args,
                     "PERMISSION_DENIED",
                     "Agent is not allowed to use android-a11y-cli. Open Settings → Permissions → Integrations to change.",
+                    reason = decision.reason?.wire,
                 )
             }
         }
@@ -127,16 +214,20 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         // AccessibilityRecoveryManager.PROMPT_TIMEOUT_MS so this can never
         // block the worker indefinitely.
         if (sub != "service" && sub != "--version") {
-            val usable = kotlinx.coroutines.runBlocking {
+            val check = kotlinx.coroutines.runBlocking {
                 AccessibilityRecoveryManager.ensureGrantOrPrompt(context)
             }
-            if (!usable) {
+            if (check != AccessibilityRecoveryManager.GrantCheck.USABLE) {
+                // [T-android-restricted-settings] Distinguish the reasons the
+                // grant can be missing: a flagged install, a service that was
+                // never enabled, and a grant that was lost.
                 return err(
                     args,
                     "SERVICE_NOT_RUNNING",
-                    "Accessibility permission was revoked (this happens after a force-stop). " +
-                        "Re-enable Minis under Settings → Accessibility, or use Settings → " +
-                        "Permissions → Integrations to repair it with Shizuku.",
+                    AccessibilityRecoveryManager.failureMessage(
+                        check,
+                        restricted = RestrictedSettingsManager.isRestricted(context),
+                    ),
                     exit = 77,
                 )
             }
@@ -154,8 +245,27 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
             statusForSubAction(sub, args.positional.getOrNull(1), args),
         )
         return try {
+            // [FEAT-261111-04] `--display <id>`: chosen once here, read by every
+            // window / gesture / foreground lookup below via display(). Without
+            // the option nothing is set and every command runs its legacy path.
+            when (val sel = selectDisplay(sub, args)) {
+                is A11yDisplay.Selection.Error -> return err(args, sel.code, sel.message)
+                is A11yDisplay.Selection.On -> currentDisplay.set(sel.displayId)
+                A11yDisplay.Selection.Legacy -> currentDisplay.remove()
+            }
             when (sub) {
-                "ui"        -> uiSub(args)
+                // [T-android-a11y-helper-mount] Resolve screenshots against the
+                // session whose attachments dir the guest has MOUNTED: for a
+                // helper that is its parent (ExecutionCoordinator binds
+                // `fsSessionId ?: sessionId`), not the MINIS_CHAT_SESSION_ID it
+                // exports. Otherwise the PNG lands where neither the helper's
+                // shell nor read_image can find it.
+                "ui"        -> uiSub(
+                    args,
+                    request.sessionId?.let {
+                        com.openminis.app.sandbox.ExecutionCoordinator.mountedSessionIdFor(it)
+                    },
+                )
                 "tap"       -> tapSub(args)
                 "input"     -> inputSub(args)
                 "scroll"    -> scrollSub(args)
@@ -176,7 +286,62 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         } catch (e: Throwable) {
             AppLogger.warning(TAG, "uncaught: ${e.javaClass.simpleName} ${e.message}")
             err(args, "INTERNAL", "${e.javaClass.simpleName}: ${e.message ?: ""}")
+        } finally {
+            currentDisplay.remove()
         }
+    }
+
+    // ── [FEAT-261111-04] --display ───────────────────────────────────────
+
+    /**
+     * The display of the call running on this thread, or null for the legacy
+     * path. One handler instance serves concurrent calls, each on its own
+     * offload worker thread, so the choice is per thread and cleared when
+     * the call returns.
+     */
+    private val currentDisplay = ThreadLocal<Int?>()
+
+    private fun display(): Int? = currentDisplay.get()
+
+    private fun selectDisplay(sub: String, args: OffloadArgs): A11yDisplay.Selection {
+        val verb = args.positional.getOrNull(1)
+        return A11yDisplay.select(
+            raw = args.get("display"),
+            missingValue = args.hasFlag("display"),
+            sdk = Build.VERSION.SDK_INT,
+            command = listOfNotNull(sub, verb).joinToString(" "),
+            support = A11yDisplay.support(sub, verb),
+            knownIds = { svcOrThrow().windowsByDisplay().keys },
+        )
+    }
+
+    /** `ui displays`: every display accessibility or DisplayManager knows. */
+    private fun uiDisplays(args: OffloadArgs): NativeOffloadResult {
+        if (Build.VERSION.SDK_INT < A11yDisplay.MIN_SDK) {
+            return err(args, "NOT_SUPPORTED",
+                "ui displays needs Android 11 (API ${A11yDisplay.MIN_SDK}); this device runs API ${Build.VERSION.SDK_INT}.")
+        }
+        val svc = svcOrThrow()
+        val a11y = svc.windowsByDisplay().mapValues { (id, ws) ->
+            A11yDisplay.A11ySide(ws.size, svc.foregroundPackage(id).first)
+        }
+        val dm = runCatching {
+            val manager = context.getSystemService(android.hardware.display.DisplayManager::class.java)
+            manager?.displays.orEmpty().map { d ->
+                val mode = runCatching { d.mode }.getOrNull()
+                A11yDisplay.DmSide(d.displayId, d.name, mode?.physicalWidth, mode?.physicalHeight)
+            }
+        }.getOrDefault(emptyList())
+        val arr = JSONArray()
+        for (row in A11yDisplay.mergeDisplays(a11y, dm)) {
+            val o = JSONObject().put("displayId", row.displayId).put("windowCount", row.windowCount)
+            row.foregroundPackage?.let { o.put("foregroundPackage", it) }
+            row.name?.let { o.put("name", it) }
+            row.width?.let { o.put("width", it) }
+            row.height?.let { o.put("height", it) }
+            arr.put(o)
+        }
+        return ok(args, JSONObject().put("count", arr.length()).put("displays", arr))
     }
 
     // ── service ──────────────────────────────────────────────────────────
@@ -188,16 +353,40 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
                 val svc = MinisAccessibilityService.getInstance()
                 val data = JSONObject()
                     .put("running", svc != null)
+                    .put("state", AccessibilityStateMonitor.state.value.name)
+                    .put("lastLoss", AccessibilityRecoveryManager.lastLoss(context)?.let {
+                        JSONObject().put("kind", it.loss.name).put("atMs", it.atMs)
+                    } ?: JSONObject.NULL)
+                    .put("keepOnline", JSONObject()
+                        .put("switchOn", AccessibilityKeepOnline.on.value)
+                        .put("permissionHeld", AccessibilityKeepOnline.holdsPermission(context))
+                        .put("lastAutoRepair", AccessibilityKeepOnline.lastRepair(context)?.let {
+                            JSONObject().put("ok", it.ok).put("atMs", it.atMs)
+                        } ?: JSONObject.NULL))
                     .put("serviceName", MinisAccessibilityService.SERVICE_ID)
                     .put("capabilities", JSONArray().apply {
                         put("retrieveWindowContent"); put("performGestures"); put("watchEvents")
                     })
                     .put("androidVersion", android.os.Build.VERSION.SDK_INT)
+                    // [T-android-restricted-settings] `service status` is the
+                    // documented way to diagnose why the service won't start,
+                    // so report the OS-level block explicitly — otherwise the
+                    // only visible fact is running=false, which looks
+                    // identical to "the user never enabled it".
+                    .put("restrictedSettings", RestrictedSettingsManager.isRestricted(context))
                 ok(args, data)
             }
             "ping" -> {
                 if (MinisAccessibilityService.getInstance() != null)
                     NativeOffloadResult(0, "✓ Accessibility service is running\n")
+                else if (RestrictedSettingsManager.isRestricted(context))
+                    NativeOffloadResult(
+                        77,
+                        "✗ Accessibility service is not running — Android has flagged this " +
+                            "install as \"Restricted setting\" and the toggle is greyed out. " +
+                            "Allow it from Android's prompt, or find \"Allow restricted settings\" " +
+                            "on the app info page (it may be under the ⋮ menu).\n",
+                    )
                 else
                     NativeOffloadResult(77, "✗ Accessibility service is not running — go to Settings → Accessibility → Minis to enable\n")
             }
@@ -207,14 +396,22 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 
     // ── ui ───────────────────────────────────────────────────────────────
 
-    private fun uiSub(args: OffloadArgs): NativeOffloadResult {
+    /**
+     * [T-android-a11y-screenshot-mount] `sessionId` is threaded in only for
+     * `screenshot`, which must resolve the calling chat's own
+     * `/var/minis/attachments` rather than whichever session wrote the global
+     * bind-mount map last. Null when the call did not come from an agent shell
+     * (e.g. the interactive terminal).
+     */
+    private fun uiSub(args: OffloadArgs, sessionId: String?): NativeOffloadResult {
         return when (args.positional.getOrNull(1)) {
             null         -> NativeOffloadResult(2, UI_HELP)
             "dump"       -> uiDump(args)
             "find"       -> uiFind(args)
             "info"       -> uiInfo(args)
             "node"       -> uiNode(args)
-            "screenshot" -> uiScreenshot(args)
+            "screenshot" -> uiScreenshot(args, sessionId)
+            "displays"   -> uiDisplays(args)
             else         -> NativeOffloadResult(2, "$TOOL ui: unknown action\n$UI_HELP")
         }
     }
@@ -225,7 +422,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val compact = args.hasFlag("compact")
         val visibleOnly = args.getBool("visible-only") ?: true
         val arr = JSONArray()
-        for (root in svc.rootNodes()) {
+        for (root in svc.rootNodes(display())) {
             walkNode(svc.nodeRegistry, root, 0, maxDepth, visibleOnly, compact, arr)
         }
         return ok(args, JSONObject().put("count", arr.length()).put("nodes", arr))
@@ -285,7 +482,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val limit = args.getInt("limit") ?: 50
         val depth = args.getInt("depth") ?: 30
         val matches = ArrayList<AccessibilityNodeInfo>()
-        for (root in svc.rootNodes()) {
+        for (root in svc.rootNodes(display())) {
             findMatching(root, args, depth, 0, matches, limit)
             if (matches.size >= limit) break
         }
@@ -329,8 +526,8 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 
     private fun uiInfo(args: OffloadArgs): NativeOffloadResult {
         val svc = svcOrThrow()
-        val (pkg, cls) = svc.foregroundPackage()
-        val windows = svc.windowInfos()
+        val (pkg, cls) = svc.foregroundPackage(display())
+        val windows = svc.windowInfos(display())
         val winArr = JSONArray()
         for (w in windows) {
             winArr.put(JSONObject().apply { for ((k, v) in w) put(k, v ?: JSONObject.NULL) })
@@ -365,7 +562,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         return ok(args, data)
     }
 
-    private fun uiScreenshot(args: OffloadArgs): NativeOffloadResult {
+    private fun uiScreenshot(args: OffloadArgs, sessionId: String?): NativeOffloadResult {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return err(args, "NOT_SUPPORTED",
                 "ui screenshot requires Android 11 (API 30); use `android-shizuku-cli exec screencap` instead.")
@@ -412,12 +609,50 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
             return ok(args, data)
         }
 
-        val dir = (context.getExternalFilesDir("a11y_screenshots") ?: java.io.File(context.cacheDir, "a11y_screenshots"))
+        // [T-android-a11y-screenshot-mount] Resolve the SESSION's attachments
+        // directory, not the global bind-mount map's current answer.
+        //
+        // PRootKernel.bindMounts is process-global mutable state that
+        // ExecutionCoordinator.buildSessionBindMounts overwrites every time ANY
+        // session boots a shell, so resolveHostPath is last-writer-wins. Using
+        // it alone would drop this chat's screenshot into a different chat's
+        // attachments directory whenever two sessions are active — the capture
+        // would then be unreadable here and would leak into an unrelated
+        // conversation. resolveSessionHostPath bypasses that map for the
+        // per-session subdirs and is the API the chat link resolver and
+        // read_image already use for exactly this reason.
+        //
+        // The global map remains the fallback for a call with no session (the
+        // interactive terminal), where last-writer-wins is the only answer
+        // available and nothing is being attributed to a chat.
+        val attachmentsHostDir: java.io.File? = sessionId
+            ?.let { PRootKernel.resolveSessionHostPath(it, VAR_MINIS_ATTACHMENTS, context) }
+            ?: PRootKernel.resolveHostPath(VAR_MINIS_ATTACHMENTS)
+
+        if (attachmentsHostDir == null) {
+            // Do NOT silently fall back to a private directory the way the old
+            // `?: cacheDir` chain did: that produced a path the agent cannot
+            // read and reported success, which is the whole bug. Fail loudly
+            // and name the one flag that still works without a mount.
+            return err(args, "NO_ATTACHMENTS_MOUNT",
+                "cannot resolve $VAR_MINIS_ATTACHMENTS; run from an agent shell, or pass --inline for base64")
+        }
+
+        val dir = java.io.File(attachmentsHostDir, A11Y_SHOT_SUBDIR)
         if (!dir.exists()) dir.mkdirs()
-        val file = java.io.File(dir, "a11y_${System.currentTimeMillis()}.png")
+        val filename = "a11y_${System.currentTimeMillis()}.png"
+        val file = java.io.File(dir, filename)
         return try {
             java.io.FileOutputStream(file).use { it.write(pngBytes) }
-            data.put("path", file.absolutePath)
+            val linuxPath = "$VAR_MINIS_ATTACHMENTS/$A11Y_SHOT_SUBDIR/$filename"
+            // `path` is the guest path so it can be handed straight to
+            // read_image / the shell. This replaces the host absolute path the
+            // old code returned, which no agent-side tool could open.
+            data.put("path", linuxPath)
+            data.put("minis_url", "minis://attachments/$A11Y_SHOT_SUBDIR/$filename")
+            // Kept for debugging and for any caller that genuinely wants the
+            // Android-side location; it is NOT readable from the sandbox.
+            data.put("host_path", file.absolutePath)
             ok(args, data)
         } catch (t: Throwable) {
             AppLogger.warning(TAG, "screenshot write failed: ${t.message}")
@@ -470,10 +705,10 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
             moveTo(x.toFloat(), y.toFloat())
             lineTo(x.toFloat() + 0.1f, y.toFloat() + 0.1f)
         }
-        val gestureOk = svc.dispatchSimpleGesture(path, 0L, duration)
+        val gestureOk = svc.dispatchSimpleGesture(path, 0L, duration, displayId = display())
         if (args.hasFlag("double")) {
             Thread.sleep(80)
-            svc.dispatchSimpleGesture(path, 0L, duration)
+            svc.dispatchSimpleGesture(path, 0L, duration, displayId = display())
         }
         return if (gestureOk) ok(args, JSONObject().put("x", x).put("y", y).put("action", "tap"))
         else err(args, "GESTURE_FAILED", "dispatchGesture returned cancelled / timed out")
@@ -486,7 +721,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val contains = args.hasFlag("contains")
         val index = args.getInt("index") ?: 0
         val matches = ArrayList<AccessibilityNodeInfo>()
-        for (root in svc.rootNodes()) findByTextOrDesc(root, text, contains, 30, 0, matches)
+        for (root in svc.rootNodes(display())) findByTextOrDesc(root, text, contains, 30, 0, matches)
         val n = matches.getOrNull(index)
             ?: return err(args, "NODE_NOT_FOUND",
                 "no node with text${if (contains) " containing " else "="}\"$text\" (matches: ${matches.size})")
@@ -518,7 +753,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val rid = args.positional.getOrNull(2)
             ?: return NativeOffloadResult(2, "$TOOL tap id: missing <resourceId>\n")
         val matches = ArrayList<AccessibilityNodeInfo>()
-        for (root in svc.rootNodes()) findByResourceId(root, rid, 30, 0, matches)
+        for (root in svc.rootNodes(display())) findByResourceId(root, rid, 30, 0, matches)
         val n = matches.firstOrNull()
             ?: return err(args, "NODE_NOT_FOUND", "no node with resource-id=$rid")
         return if (n.performAction(AccessibilityNodeInfo.ACTION_CLICK))
@@ -588,7 +823,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 
     private fun resolveTargetEditable(svc: MinisAccessibilityService, args: OffloadArgs): AccessibilityNodeInfo? {
         args.get("node")?.let { id -> return svc.nodeRegistry.get(id) }
-        for (root in svc.rootNodes()) {
+        for (root in svc.rootNodes(display())) {
             val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             if (focused != null) return focused
         }
@@ -642,7 +877,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
             else -> return err(args, "INVALID_ARGS", "--direction must be up|down|left|right")
         }
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()); lineTo((x + dx).toFloat(), (y + dy).toFloat()) }
-        return if (svc.dispatchSimpleGesture(path, 0L, duration))
+        return if (svc.dispatchSimpleGesture(path, 0L, duration, displayId = display()))
             ok(args, JSONObject().put("direction", direction).put("distance", distance))
         else err(args, "GESTURE_FAILED", "scroll gesture cancelled")
     }
@@ -662,14 +897,14 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         }
         repeat(maxScrolls) {
             val matches = ArrayList<AccessibilityNodeInfo>()
-            for (root in svc.rootNodes()) findByTextOrDesc(root, text, contains = true, 30, 0, matches)
+            for (root in svc.rootNodes(display())) findByTextOrDesc(root, text, contains = true, 30, 0, matches)
             val hit = matches.firstOrNull()
             if (hit != null) return ok(args, JSONObject()
                 .put("found", true)
                 .put("node", nodeToJson(svc.nodeRegistry, hit, 0, compact = true)))
             val scrolled = container?.performAction(action) ?: run {
                 var any = false
-                for (root in svc.rootNodes()) {
+                for (root in svc.rootNodes(display())) {
                     val s = firstScrollable(root, 30, 0)
                     if (s != null) { any = s.performAction(action); break }
                 }
@@ -696,6 +931,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
             "swipe" -> gestureSwipe(args)
             "pinch" -> gesturePinch(args)
             "path"  -> gesturePath(args)
+            "drag"  -> gestureDrag(args)
             else    -> NativeOffloadResult(2, "$TOOL gesture: unknown action\n$GESTURE_HELP")
         }
     }
@@ -708,7 +944,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val y2 = args.positional.getOrNull(5)?.toIntOrNull() ?: return NativeOffloadResult(2, "$TOOL gesture swipe: missing <y2>\n")
         val duration = args.getLong("duration") ?: 300L
         val path = Path().apply { moveTo(x1.toFloat(), y1.toFloat()); lineTo(x2.toFloat(), y2.toFloat()) }
-        return if (svc.dispatchSimpleGesture(path, 0L, duration))
+        return if (svc.dispatchSimpleGesture(path, 0L, duration, displayId = display()))
             ok(args, JSONObject().put("from", JSONArray().put(x1).put(y1)).put("to", JSONArray().put(x2).put(y2)))
         else err(args, "GESTURE_FAILED", "swipe cancelled")
     }
@@ -719,7 +955,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val cy = args.positional.getOrNull(3)?.toFloatOrNull() ?: return NativeOffloadResult(2, "$TOOL gesture pinch: missing <cy>\n")
         val scale = args.getDouble("scale")?.toFloat() ?: 0.5f
         val duration = args.getLong("duration") ?: 300L
-        return if (svc.dispatchPinch(cx, cy, scale, duration))
+        return if (svc.dispatchPinch(cx, cy, scale, duration, displayId = display()))
             ok(args, JSONObject().put("center", JSONArray().put(cx).put(cy)).put("scale", scale))
         else err(args, "GESTURE_FAILED", "pinch cancelled")
     }
@@ -728,20 +964,46 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val svc = svcOrThrow()
         val pointsStr = args.positional.getOrNull(2)
             ?: return NativeOffloadResult(2, "$TOOL gesture path: missing <points>\n")
-        val pts = pointsStr.split(":").map {
-            val xy = it.split(","); if (xy.size != 2) return err(args, "INVALID_ARGS", "bad points: $it")
-            xy[0].toFloat() to xy[1].toFloat()
+        // [FEAT-261119-02] OpenMinis#582: --hold-ms and per-point @ms times.
+        val segments = try {
+            A11yGesture.path(pointsStr, args.getLong("duration"), args.getLong("hold-ms") ?: 0L)
+        } catch (e: A11yGesture.Invalid) {
+            return err(args, "INVALID_ARGS", e.message ?: "bad path")
         }
-        if (pts.size < 2) return err(args, "INVALID_ARGS", "need >= 2 points")
-        val path = Path().apply {
-            moveTo(pts[0].first, pts[0].second)
-            for (i in 1 until pts.size) lineTo(pts[i].first, pts[i].second)
-        }
-        val duration = args.getLong("duration") ?: (pts.size * 100L)
-        return if (svc.dispatchSimpleGesture(path, 0L, duration))
-            ok(args, JSONObject().put("points", pts.size))
+        return if (svc.dispatchSegments(segments, displayId = display()))
+            ok(args, gestureTiming(segments).put("points", pointsStr.split(":").count { it.isNotBlank() }))
         else err(args, "GESTURE_FAILED", "path cancelled")
     }
+
+    /** [FEAT-261119-02] Long-press to pick up, then drag, as one touch (OpenMinis#582). */
+    private fun gestureDrag(args: OffloadArgs): NativeOffloadResult {
+        val svc = svcOrThrow()
+        val x1 = args.positional.getOrNull(2)?.toFloatOrNull() ?: return NativeOffloadResult(2, "$TOOL gesture drag: missing <x1>\n")
+        val y1 = args.positional.getOrNull(3)?.toFloatOrNull() ?: return NativeOffloadResult(2, "$TOOL gesture drag: missing <y1>\n")
+        val x2 = args.positional.getOrNull(4)?.toFloatOrNull() ?: return NativeOffloadResult(2, "$TOOL gesture drag: missing <x2>\n")
+        val y2 = args.positional.getOrNull(5)?.toFloatOrNull() ?: return NativeOffloadResult(2, "$TOOL gesture drag: missing <y2>\n")
+        val segments = try {
+            A11yGesture.drag(
+                x1, y1, x2, y2,
+                holdMs = args.getLong("hold-ms") ?: A11yGesture.DEFAULT_DRAG_HOLD_MS,
+                moveMs = args.getLong("duration") ?: A11yGesture.DEFAULT_DRAG_MOVE_MS,
+                endHoldMs = args.getLong("end-hold-ms") ?: 0L,
+            )
+        } catch (e: A11yGesture.Invalid) {
+            return err(args, "INVALID_ARGS", e.message ?: "bad drag")
+        }
+        return if (svc.dispatchSegments(segments, displayId = display()))
+            ok(args, gestureTiming(segments)
+                .put("from", JSONArray().put(x1.toDouble()).put(y1.toDouble()))
+                .put("to", JSONArray().put(x2.toDouble()).put(y2.toDouble())))
+        else err(args, "GESTURE_FAILED", "drag cancelled")
+    }
+
+    private fun gestureTiming(segments: List<A11yGesture.Segment>): JSONObject =
+        JSONObject()
+            .put("segments", segments.size)
+            .put("holdMs", segments.filter { it.isHold }.sumOf { it.durationMs })
+            .put("totalMs", A11yGesture.totalMs(segments))
 
     // ── wait ─────────────────────────────────────────────────────────────
 
@@ -765,7 +1027,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val targetId = args.get("id")
         val targetClass = args.get("class")
         while (System.currentTimeMillis() < deadline) {
-            for (root in svc.rootNodes()) {
+            for (root in svc.rootNodes(display())) {
                 val matches = ArrayList<AccessibilityNodeInfo>()
                 if (targetText != null) findByTextOrDesc(root, targetText, contains = containsOnly, 30, 0, matches)
                 if (targetId != null) findByResourceId(root, targetId, 30, 0, matches)
@@ -810,12 +1072,12 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 
     private fun treeSignature(svc: MinisAccessibilityService): Int {
         var h = 0
-        for (root in svc.rootNodes()) {
+        for (root in svc.rootNodes(display())) {
             h = h * 31 + (root.text?.hashCode() ?: 0)
             h = h * 31 + root.childCount
             h = h * 31 + root.windowId
         }
-        val (pkg, cls) = svc.foregroundPackage()
+        val (pkg, cls) = svc.foregroundPackage(display())
         h = h * 31 + (pkg?.hashCode() ?: 0)
         h = h * 31 + (cls?.hashCode() ?: 0)
         return h
@@ -828,7 +1090,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val act = args.get("activity")
         val deadline = System.currentTimeMillis() + timeout
         while (System.currentTimeMillis() < deadline) {
-            val (p, c) = svc.foregroundPackage()
+            val (p, c) = svc.foregroundPackage(display())
             val pkgOk = pkg == null || p == pkg
             val actOk = act == null || c == act || (act.startsWith(".") && (c?.endsWith(act) == true))
             if (pkgOk && actOk) return ok(args, JSONObject().put("packageName", p ?: "").put("activityName", c ?: ""))
@@ -914,7 +1176,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
     private fun dialogDetect(args: OffloadArgs): NativeOffloadResult {
         val svc = svcOrThrow()
         var dialog: AccessibilityNodeInfo? = null
-        for (root in svc.rootNodes()) {
+        for (root in svc.rootNodes(display())) {
             dialog = findFirstByClassNameContains(root, "Dialog", 30, 0)
             if (dialog != null) break
         }
@@ -966,14 +1228,14 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         }
         for (label in candidates) {
             val matches = ArrayList<AccessibilityNodeInfo>()
-            for (root in svc.rootNodes()) findByTextOrDesc(root, label, contains = false, 30, 0, matches)
+            for (root in svc.rootNodes(display())) findByTextOrDesc(root, label, contains = false, 30, 0, matches)
             val btn = matches.firstOrNull { it.isClickable } ?: matches.firstOrNull()
             if (btn != null) {
                 val clicked = if (btn.isClickable) btn.performAction(AccessibilityNodeInfo.ACTION_CLICK) else {
                     val r = Rect(); btn.getBoundsInScreen(r)
                     svc.dispatchSimpleGesture(
                         Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()); lineTo(r.exactCenterX() + 0.1f, r.exactCenterY() + 0.1f) },
-                        0L, 50L
+                        0L, 50L, displayId = display(),
                     )
                 }
                 if (clicked) return ok(args, JSONObject().put("dismissed", true).put("button", label))
@@ -999,7 +1261,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val svc = svcOrThrow()
         val nodeId = args.get("node")
         val sep = args.get("separator") ?: "\n"
-        val roots = if (nodeId != null) listOfNotNull(svc.nodeRegistry.get(nodeId)) else svc.rootNodes()
+        val roots = if (nodeId != null) listOfNotNull(svc.nodeRegistry.get(nodeId)) else svc.rootNodes(display())
         if (roots.isEmpty()) return err(args, "NODE_NOT_FOUND", "no roots / node=$nodeId")
         val arr = JSONArray()
         val sb = StringBuilder()
@@ -1030,7 +1292,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val autoScroll = args.hasFlag("auto-scroll")
         val container: AccessibilityNodeInfo = (nodeId?.let { svc.nodeRegistry.get(it) }) ?: run {
             var found: AccessibilityNodeInfo? = null
-            for (root in svc.rootNodes()) { found = firstScrollable(root, 30, 0); if (found != null) break }
+            for (root in svc.rootNodes(display())) { found = firstScrollable(root, 30, 0); if (found != null) break }
             found ?: return err(args, "NODE_NOT_FOUND", "no scrollable container; pass --node")
         }
         val items = LinkedHashMap<String, JSONObject>()
@@ -1060,7 +1322,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
     private fun extractForm(args: OffloadArgs): NativeOffloadResult {
         val svc = svcOrThrow()
         val nodeId = args.get("node")
-        val roots = if (nodeId != null) listOfNotNull(svc.nodeRegistry.get(nodeId)) else svc.rootNodes()
+        val roots = if (nodeId != null) listOfNotNull(svc.nodeRegistry.get(nodeId)) else svc.rootNodes(display())
         val arr = JSONArray()
         for (root in roots) collectFormFields(root, 30, 0, arr, svc.nodeRegistry)
         return ok(args, JSONObject().put("count", arr.length()).put("data", arr))
@@ -1092,9 +1354,14 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         return NativeOffloadResult(0, OffloadOutput.formatBody(body, args) + "\n")
     }
 
-    private fun err(args: OffloadArgs, code: String, message: String, exit: Int = 1): NativeOffloadResult {
-        val body = JSONObject().put("ok", false).put("error",
-            JSONObject().put("code", code).put("message", message)).toString()
+    /**
+     * [reason] (FEAT-261111-01) is an additive `error.reason` field, only on
+     * PERMISSION_DENIED; every other reply keeps its exact old bytes.
+     */
+    private fun err(args: OffloadArgs, code: String, message: String, exit: Int = 1, reason: String? = null): NativeOffloadResult {
+        val error = JSONObject().put("code", code).put("message", message)
+        if (reason != null) error.put("reason", reason)
+        val body = JSONObject().put("ok", false).put("error", error).toString()
         return NativeOffloadResult(exit, OffloadOutput.formatBody(body, args) + "\n")
     }
 

@@ -1,10 +1,10 @@
 package com.openminis.app.speech
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
+import android.os.SystemClock
 import android.widget.Toast
 import com.openminis.app.MinisApp
 import com.openminis.app.R
@@ -13,10 +13,12 @@ import com.openminis.app.provider.voice.VoiceOutputRequest
 import com.openminis.app.provider.voice.VoiceProviderFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,12 +51,24 @@ import kotlin.coroutines.resume
  * degrades to the device voice rather than dropping the sentence.
  *
  * ## Ordering
- * Utterances go through a [Channel] consumed by a single worker coroutine, so
- * sentence N+1 is synthesized/played only after N finishes. Without this,
- * concurrent `synthesize()` calls would return out of order and the reply would
- * be read scrambled. This is the Android stand-in for iOS's
- * `VoiceOutputPlayer` queue (we deliberately do NOT prefetch-ahead yet — that
- * is P1 territory).
+ * Utterances go through a queue consumed by a single worker coroutine, so
+ * sentence N+1 is played only after N finishes, in order. This is the Android
+ * stand-in for iOS's `VoiceOutputPlayer` queue.
+ *
+ * [FIX-261104-09] Provider voices run as the iOS VoiceOutputPlayer does:
+ *  - Pipeline: up to [TtsDynamicWindow.MAX_PREFETCH] units synthesize ahead
+ *    of playback, and play strictly in enqueue order (a unit waits for the
+ *    one before it). Before, a unit's request only went out after the
+ *    previous one finished playing, so every boundary was a network round
+ *    trip of silence (1-2 s on Azure, measured on a Pixel 6).
+ *  - Dynamic window: streamed text ([appendText]) is batched by
+ *    [TtsDynamicWindow] instead of one request per sentence: the first batch
+ *    goes at once when idle, later ones wait for the recommended size, which
+ *    grows with the buffered audio. [flush] sends the rest.
+ *  - Failures: the same text is retried twice with growing backoff, then in
+ *    60-character pieces; only then does the unit fall back to the system
+ *    engine, as before.
+ * The system engine path stays sentence by sentence.
  *
  * Text is sanitized via [VoiceTextSanitizer] before either path, so Markdown,
  * URLs and emoji are never pronounced.
@@ -67,11 +81,63 @@ class ReadAloudPlayer(context: Context) {
     private val system = TextToSpeechManager().also { it.init(appContext) }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val queue = Channel<String>(Channel.UNLIMITED)
+
+    /**
+     * [FIX-261104-09] One queued text unit. [provider] is the voice resolved
+     * when it was queued (null: the system engine). [audio] fills in when its
+     * synthesis finishes; [failed] means every retry failed and it falls back
+     * to the system engine.
+     */
+    private class SpeechUnit(
+        val seq: Int,
+        val text: String,
+        val provider: Pair<com.openminis.app.data.model.ProviderInstance, com.openminis.app.data.model.ModelEntry>?,
+    ) {
+        var audio: List<File>? = null
+        var audioSec = 0.0
+        var failed = false
+        var job: Job? = null
+        val synthesizing: Boolean get() = job?.isActive == true && audio == null && !failed
+    }
+
+    /** Units in play order. Main-thread confined, like the rest of the queue state. */
+    private val units = ArrayDeque<SpeechUnit>()
+    private var nextSeq = 0
+
+    /** Tells the worker a unit was queued or became playable. */
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+
+    /** Streamed text waiting for the dynamic window, joined by [TtsDynamicWindow.appendSentence]. */
+    private val windowPool = StringBuilder()
+    private val estimator = TtsDynamicWindow.Estimator()
+
+    /** True while a unit is playing (either engine). */
+    private var playing = false
+
+    /** True while provider audio plays; with [player] it gives the buffered seconds. */
+    private var providerPlaying = false
+
+    /** When the last provider unit finished, for the gap log. 0 = none yet in this run. */
+    private var lastProviderEndAt = 0L
+
+    private val audioDir by lazy { File(appContext.cacheDir, "readaloud").apply { mkdirs() } }
     private var worker: Job? = null
 
     /** Currently playing provider audio, if any — held so [stop] can cancel it. */
     private var player: MediaPlayer? = null
+
+    /** [T-readaloud-volume-boost] Volume above 100 % on [player]'s session. */
+    private var playerBoost: ReadAloudBoost? = null
+
+    /**
+     * [T-readaloud-volume-boost] The system engine plays on an audio session
+     * of our own (KEY_PARAM_SESSION_ID), so the boost above 100 % can sit on
+     * it. 0 when no session could be allocated: then no boost, as before.
+     */
+    private val systemSessionId: Int = runCatching {
+        appContext.getSystemService(AudioManager::class.java).generateAudioSessionId()
+    }.getOrDefault(0).coerceAtLeast(0)
+    private val systemBoost = ReadAloudBoost(systemSessionId)
 
     /**
      * Completes the in-flight [playBytes] suspension when [stop] tears the
@@ -108,6 +174,29 @@ class ReadAloudPlayer(context: Context) {
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
 
     /**
+     * [FIX-261210-04] Speaking counts as work for the agent service's wake
+     * lock: the next sentence is fetched while this one plays, and behind the
+     * lock screen that needs the CPU. Without it the lock would go two
+     * minutes after the reply ended and a long read-aloud could stall.
+     */
+    private fun setSpeaking(speaking: Boolean) {
+        _isSpeaking.value = speaking
+        com.openminis.app.service.SessionActivityTracker.setWakeWork(this, speaking)
+    }
+
+    /**
+     * [T-readaloud-focus] Shared MAY_DUCK focus holder for both engines, held
+     * across a whole run of sentences (see [ReadAloudAudioFocus]).
+     */
+    private val focus = ReadAloudAudioFocus.shared(appContext)
+
+    /** Another app took focus (call, music started): stop, as a user stop would. */
+    private val onFocusLost: () -> Unit = {
+        AppLogger.info(TAG, "audio focus lost — stopping read-aloud")
+        stop()
+    }
+
+    /**
      * Rolling buffer for streaming input. Mirrors [TextToSpeechManager]'s own
      * buffer, but lives here so the sentence split happens BEFORE the routing
      * decision (each sentence is independently a provider or system utterance).
@@ -142,15 +231,68 @@ class ReadAloudPlayer(context: Context) {
         VoiceOutputState.init(appContext)
         VoiceOutputState.registerPlayer(this)
         worker = scope.launch {
-            for (text in queue) {
-                runCatching { speakOne(text) }
-                    .onFailure { AppLogger.error(TAG, "utterance failed: $it") }
+            while (true) {
+                pumpPrefetch()
+                val front = units.firstOrNull()
+                // In order: the front unit plays when its audio is there (or it
+                // is a system unit, or it failed and falls back); nothing behind
+                // it may jump ahead.
+                if (front == null || (front.provider != null && front.audio == null && !front.failed)) {
+                    refreshSynthesizing()
+                    if (wake.receiveCatching().isClosed) break
+                    continue
+                }
+                units.removeFirst()
+                try {
+                    runCatching { playUnit(front) }
+                        .onFailure {
+                            if (it is CancellationException) throw it
+                            AppLogger.error(TAG, "utterance failed: $it")
+                        }
+                } finally {
+                    front.audio?.forEach { f -> runCatching { f.delete() } }
+                    // [T-readaloud-focus] Every utterance ends here — done,
+                    // failed, or cancelled — so focus can never outlive it by
+                    // more than the window. The next sentence starting inside
+                    // it keeps focus held without a re-request. `pending` still
+                    // counts this utterance, so > 1 means another is queued and
+                    // only waiting on synthesis: hold longer for it.
+                    val moreQueued = pending.get() > 1
+                    focus.releaseSoon(
+                        this@ReadAloudPlayer,
+                        if (moreQueued) ReadAloudAudioFocus.SYNTH_WAIT_MS else ReadAloudAudioFocus.GRACE_MS,
+                    )
+                }
                 // Queue drained → speech is over. Counter rather than
                 // Channel.isEmpty, which is experimental API.
                 if (pending.decrementAndGet() <= 0) {
-                    _isSpeaking.value = false
-                    if (ownsCapsule()) VoiceOutputState.isSpeaking.value = false
+                    lastProviderEndAt = 0L
+                    setSpeaking(false)
+                    if (ownsCapsule()) {
+                        VoiceOutputState.isSpeaking.value = false
+                        // [FIX-261104-09] Done: the chip goes back to the
+                        // selected voice (capsuleModelLabel).
+                        VoiceOutputState.activeModelLabel.value = null
+                    }
                 }
+                // Out of audio with text still held back: idle now, so the
+                // window sends it at once instead of waiting for more text.
+                if (units.isEmpty() && windowPool.isNotEmpty()) feedWindow(force = false)
+            }
+        }
+        // [T-readaloud-volume] Follow the read-aloud volume slider live on the
+        // provider path: MediaPlayer.setVolume applies to audio already
+        // playing, so the sentence being read changes as the thumb moves. The
+        // system engine cannot do this (KEY_PARAM_VOLUME is per utterance);
+        // speakViaSystem picks the value up from the next sentence.
+        // [T-readaloud-volume-boost] The part above 100 % is an effect on the
+        // audio session, so it follows the thumb live on both paths.
+        scope.launch {
+            VoiceOutputState.volume.collect { v ->
+                val gain = ReadAloudBoost.linearGain(v)
+                player?.runCatching { setVolume(gain, gain) }
+                playerBoost?.apply(v)
+                systemBoost.apply(v)
             }
         }
     }
@@ -163,13 +305,32 @@ class ReadAloudPlayer(context: Context) {
     fun appendText(chunk: String) {
         if (chunk.isEmpty()) return
         sentenceBuffer.append(chunk)
-        for (sentence in extractCompleteSentences(sentenceBuffer)) {
-            enqueue(sentence)
+        if (resolveProvider() == null) {
+            // System engine: sentence by sentence, no window (iOS too).
+            for (sentence in extractCompleteSentences(sentenceBuffer)) enqueue(sentence)
+            return
         }
+        extractIntoWindow(streaming = true)
+        feedWindow(force = false)
     }
 
-    /** Emit the buffered tail (a fragment with no terminator). Call at stream end. */
+    /**
+     * Emit everything still held: the window's text and the buffered tail (a
+     * fragment with no terminator). Call at stream end and before a tool
+     * announcement.
+     */
     fun flush() {
+        if (sentenceBuffer.isEmpty() && windowPool.isEmpty()) return
+        if (windowPool.isNotEmpty() || resolveProvider() != null) {
+            extractIntoWindow(streaming = false)
+            feedWindow(force = true)
+            return
+        }
+        flushSentences()
+    }
+
+    /** Sentence-by-sentence flush of [sentenceBuffer], straight into the queue. */
+    private fun flushSentences() {
         if (sentenceBuffer.isEmpty()) return
         // [T-android-tts-scope-align] Terminal extraction first (streaming =
         // false): a held-back unclosed code fence is dropped here rather than
@@ -183,10 +344,80 @@ class ReadAloudPlayer(context: Context) {
         if (tail.isNotEmpty()) enqueue(tail)
     }
 
-    /** Speak [text] as a single utterance, after stopping anything in flight. */
+    /**
+     * [FIX-261104-09] Move complete sentences from [sentenceBuffer] into the
+     * window, keeping paragraph breaks (the preferred cut). [streaming] =
+     * false also takes the unterminated tail.
+     */
+    private fun extractIntoWindow(streaming: Boolean) {
+        val before = sentenceBuffer.toString()
+        val sentences = SpeechSentenceSplitter.extractCompleteSentences(sentenceBuffer, streaming)
+        val consumed = before.substring(0, before.length - sentenceBuffer.length)
+        var cursor = 0
+        for (sentence in sentences) {
+            val at = consumed.indexOf(sentence, cursor)
+            var j = if (at >= 0) at + sentence.length else cursor
+            var paragraph = false
+            while (j < consumed.length && consumed[j].isWhitespace()) {
+                if (consumed[j] == '\n') paragraph = true
+                j++
+            }
+            cursor = j
+            TtsDynamicWindow.appendSentence(windowPool, sentence, paragraph)
+        }
+        if (!streaming) {
+            val tail = sentenceBuffer.toString().trim()
+            sentenceBuffer.setLength(0)
+            TtsDynamicWindow.appendSentence(windowPool, tail, false)
+        }
+    }
+
+    /**
+     * [FIX-261104-09] Send what the dynamic window allows (iOS feedDynamicTTS):
+     * at once when idle, else once the held text reaches the recommended size;
+     * [force] sends all of it, in batches of at most 220 characters.
+     */
+    private fun feedWindow(force: Boolean) {
+        while (windowPool.isNotEmpty()) {
+            val idle = !hasPendingAudio()
+            val minChars = estimator.recommendedMinChars(bufferedAudioSeconds())
+            val batch = TtsDynamicWindow.take(windowPool.toString(), minChars, idle, force)
+            if (batch == null) {
+                if (windowPool.isBlank()) windowPool.setLength(0)
+                return
+            }
+            val (head, tail) = batch
+            windowPool.setLength(0)
+            windowPool.append(tail)
+            AppLogger.info(
+                TAG,
+                "[TTSWindow] send len=${head.length} leftover=${tail.length} minChars=$minChars " +
+                    "idle=$idle force=$force buffered=${"%.1f".format(bufferedAudioSeconds())}s",
+            )
+            enqueue(head)
+            if (!force) return
+        }
+    }
+
+    /**
+     * Speak [text] after stopping anything in flight, one sentence per queued
+     * utterance.
+     *
+     * [T-android-readaloud-split] It used to be ONE utterance. "Read from
+     * Start" passes a whole reply, and the system engine refuses input longer
+     * than `TextToSpeech.getMaxSpeechInputLength()` (~4000 chars): speak()
+     * returns ERROR and nothing plays, so a long reply was silent even with
+     * read-replies on. iOS `readReplyFromStart` splits into sentences first
+     * and queues each; this does the same through the streaming path's own
+     * splitter and [flush], so a menu read and live reply TTS cut text the
+     * same way (and provider TTS gets request-sized pieces too).
+     */
     fun speak(text: String) {
         stop()
-        enqueue(text)
+        sentenceBuffer.append(text)
+        // One unit per sentence, as iOS enqueueSegmented: the whole text is
+        // here, so the pipeline alone keeps it gapless.
+        flushSentences()
     }
 
     /**
@@ -230,9 +461,18 @@ class ReadAloudPlayer(context: Context) {
         val clean = VoiceTextSanitizer.sanitize(raw, linkPhrases)
         if (clean.isBlank()) return
         pending.incrementAndGet()
-        _isSpeaking.value = true
+        setSpeaking(true)
         if (ownsCapsule()) VoiceOutputState.isSpeaking.value = true
-        queue.trySend(clean)
+        val unit = SpeechUnit(nextSeq++, clean, resolveProvider())
+        units.addLast(unit)
+        AppLogger.info(
+            TAG,
+            "[TTSQueue] enqueue #${unit.seq} chars=${clean.length} provider=${unit.provider != null} " +
+                "queue=${units.size} est[sec/ch=${"%.3f".format(estimator.secPerChar)} " +
+                "synth/ch=${"%.3f".format(estimator.synthSecPerChar)} lat=${"%.2f".format(estimator.synthLatency)}]",
+        )
+        pumpPrefetch()
+        wake.trySend(Unit)
     }
 
     /**
@@ -251,10 +491,10 @@ class ReadAloudPlayer(context: Context) {
         capturePaused = true
         // Drain into the holding list rather than onto the floor.
         val held = mutableListOf<String>()
-        while (true) {
-            val r = queue.tryReceive()
-            if (r.isSuccess) held.add(r.getOrThrow()) else break
-        }
+        units.forEach { held.add(it.text) }
+        clearUnits()
+        if (windowPool.isNotBlank()) held.add(windowPool.toString().trim())
+        windowPool.setLength(0)
         // The un-terminated tail counts as pending speech too.
         val tail = sentenceBuffer.toString().trim()
         sentenceBuffer.setLength(0)
@@ -264,8 +504,9 @@ class ReadAloudPlayer(context: Context) {
         playbackFinisher?.invoke()
         releasePlayer()
         system.stop()
+        focus.releaseNow(this)
         pending.set(0)
-        _isSpeaking.value = false
+        setSpeaking(false)
         if (ownsCapsule()) {
             VoiceOutputState.isSpeaking.value = false
             VoiceOutputState.isSynthesizing.value = false
@@ -293,15 +534,19 @@ class ReadAloudPlayer(context: Context) {
         capturePaused = false
         heldForCapture.clear()
         sentenceBuffer.setLength(0)
-        while (queue.tryReceive().isSuccess) { /* drain */ }
+        windowPool.setLength(0)
+        clearUnits()
+        lastProviderEndAt = 0L
         // Unblock the worker BEFORE releasing, so the in-flight utterance's
         // suspension completes instead of waiting on callbacks that a released
         // MediaPlayer will never deliver.
         playbackFinisher?.invoke()
         releasePlayer()
         system.stop()
+        // [T-readaloud-focus] Stop / mute / disable / dispose: no grace.
+        focus.releaseNow(this)
         pending.set(0)
-        _isSpeaking.value = false
+        setSpeaking(false)
         if (ownsCapsule()) {
             VoiceOutputState.isSpeaking.value = false
             if (ownsCapsule()) VoiceOutputState.isSynthesizing.value = false
@@ -312,9 +557,10 @@ class ReadAloudPlayer(context: Context) {
     fun shutdown() {
         stop()
         worker?.cancel()
-        queue.close()
+        wake.close()
         scope.cancel()
         system.shutdown()
+        systemBoost.release()
         // Deregister by identity: removing a mid-stack player leaves the rest
         // intact, and dropping the top hands the capsule back to the player
         // beneath (typically the reply channel) instead of orphaning it.
@@ -323,40 +569,64 @@ class ReadAloudPlayer(context: Context) {
 
     // -- internals --
 
-    private suspend fun speakOne(text: String) {
-        val entry = runCatching {
-            (appContext as? MinisApp)?.providerRepository?.resolveVoiceOutputEntry()
-        }.getOrNull()
+    /** The provider voice read-aloud would use now, or null for the system engine. */
+    private fun resolveProvider() = runCatching {
+        (appContext as? MinisApp)?.takeIf { it.subsystemsReady() }
+            ?.providerRepository?.resolveVoiceOutputEntry()
+    }.getOrNull()
 
-        if (entry != null) {
-            val (instance, modelEntry) = entry
-            // [T-android-tts-capsule] Surface the ACTUALLY-synthesizing model
-            // on the capsule's chip (falls back to the system label below when
-            // this path fails over).
+    /** Play one unit: its provider audio, or the system engine (system unit, or a failed one). */
+    private suspend fun playUnit(unit: SpeechUnit) {
+        val provider = unit.provider
+        val audio = unit.audio
+        if (provider != null && audio != null) {
+            // [T-android-tts-capsule] The model that actually produced this audio.
             if (ownsCapsule()) {
                 VoiceOutputState.activeModelLabel.value =
-                    modelEntry.model.displayName.ifBlank { modelEntry.model.id }
+                    provider.second.model.displayName.ifBlank { provider.second.model.id }
             }
-            val ok = runCatching { speakViaProvider(instance, modelEntry, text) }
-                .getOrElse {
-                    AppLogger.error(
-                        TAG,
-                        "provider TTS failed (model=${modelEntry.model.id} " +
-                            "vendor=${instance.providerType}), falling back to system engine: $it",
-                    )
-                    false
-                }
-            if (ok) return
+            val now = SystemClock.elapsedRealtime()
+            val gap = if (lastProviderEndAt > 0L) "${now - lastProviderEndAt}ms" else "-"
+            AppLogger.info(
+                TAG,
+                "[TTSGap] play #${unit.seq} chars=${unit.text.length} dur=${"%.2f".format(unit.audioSec)}s " +
+                    "gapSincePrevious=$gap ahead=${units.size} buffered=${"%.1f".format(bufferedAudioSeconds())}s",
+            )
+            playing = true
+            providerPlaying = true
+            refreshSynthesizing()
+            try {
+                for (file in audio) playFile(file)
+            } finally {
+                playing = false
+                providerPlaying = false
+                lastProviderEndAt = SystemClock.elapsedRealtime()
+            }
+            return
         }
-        if (ownsCapsule()) VoiceOutputState.activeModelLabel.value = null // system engine
-        if (!speakViaSystem(text)) {
+        if (provider != null) {
+            AppLogger.error(
+                TAG,
+                "provider TTS failed for #${unit.seq} (model=${provider.second.model.id} " +
+                    "vendor=${provider.first.providerType}), falling back to system engine",
+            )
+        }
+        // The system engine is what speaks this unit (a fallback included).
+        if (ownsCapsule()) {
+            VoiceOutputState.activeModelLabel.value = VoiceOutputState.systemVoiceLabel.value
+                ?: appContext.getString(R.string.tts_capsule_system_engine)
+        }
+        playing = true
+        refreshSynthesizing()
+        val spoke = try { speakViaSystem(unit.text) } finally { playing = false }
+        if (!spoke) {
             // [T-android-tts-silent-blackhole] Terminal state: the provider path
             // did not produce audio AND the device speech engine is unusable.
             // iOS can't reach this (AVSpeechSynthesizer always exists), which is
             // why read-aloud "just works" there while Android could go silent
             // with no feedback at all — the reported OPPO symptom. Tell the user
             // once instead of swallowing it.
-            notifySpeechUnavailable(providerConfigured = entry != null)
+            notifySpeechUnavailable(providerConfigured = provider != null)
         }
     }
 
@@ -379,12 +649,160 @@ class ReadAloudPlayer(context: Context) {
         ).show()
     }
 
-    /** @return true when provider audio was synthesized AND played. */
-    private suspend fun speakViaProvider(
+    /**
+     * [FIX-261104-09] Start synthesis for the earliest provider units without
+     * one, keeping at most [TtsDynamicWindow.MAX_PREFETCH] in flight.
+     */
+    private fun pumpPrefetch() {
+        var slots = TtsDynamicWindow.MAX_PREFETCH - units.count { it.synthesizing }
+        for (unit in units) {
+            if (slots <= 0) break
+            val provider = unit.provider ?: continue
+            if (unit.job != null || unit.audio != null || unit.failed) continue
+            slots--
+            unit.job = scope.launch { synthesizeUnit(unit, provider.first, provider.second) }
+        }
+        refreshSynthesizing()
+    }
+
+    private suspend fun synthesizeUnit(
+        unit: SpeechUnit,
+        instance: com.openminis.app.data.model.ProviderInstance,
+        modelEntry: com.openminis.app.data.model.ModelEntry,
+    ) {
+        val t0 = SystemClock.elapsedRealtime()
+        val pieces = try {
+            synthWithRetry(instance, modelEntry, unit.text, unit.seq)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Exception) {
+            AppLogger.error(TAG, "TTS synth FAILED #${unit.seq} after retries and split: $e")
+            null
+        }
+        if (pieces.isNullOrEmpty()) {
+            unit.failed = true
+        } else {
+            val synthSec = (SystemClock.elapsedRealtime() - t0) / 1000.0
+            val files = withContext(Dispatchers.IO) {
+                pieces.mapIndexed { i, bytes ->
+                    File(audioDir, "u${unit.seq}_$i.audio").apply { writeBytes(bytes) }
+                }
+            }
+            val measured = withContext(Dispatchers.IO) { files.sumOf { audioSeconds(it) } }
+            unit.audioSec = if (measured > 0.0) measured else unit.text.length * estimator.secPerChar
+            unit.audio = files
+            if (measured > 0.0) estimator.record(unit.text.length, synthSec, measured)
+            AppLogger.info(
+                TAG,
+                "[TTSQueue] synth done #${unit.seq} chars=${unit.text.length} in ${"%.2f".format(synthSec)}s " +
+                    "audio=${"%.2f".format(unit.audioSec)}s pieces=${files.size}",
+            )
+        }
+        wake.trySend(Unit)
+        pumpPrefetch()
+    }
+
+    /**
+     * iOS synthWithRetry: the same text up to [TtsDynamicWindow.RETRIES_SAME_TEXT]
+     * more times with growing backoff, then in 60-character pieces (each with
+     * the same retries). Null when a gate (no key, no adapter) fails: retrying
+     * cannot help, so the unit falls back at once. Throws when all failed.
+     */
+    private suspend fun synthWithRetry(
         instance: com.openminis.app.data.model.ProviderInstance,
         modelEntry: com.openminis.app.data.model.ModelEntry,
         text: String,
-    ): Boolean {
+        seq: Int,
+    ): List<ByteArray>? {
+        var last: Throwable? = null
+        for (attempt in 0..TtsDynamicWindow.RETRIES_SAME_TEXT) {
+            try {
+                val data = synthesizeAudio(instance, modelEntry, text) ?: return null
+                if (data.isNotEmpty()) return listOf(data)
+                last = IllegalStateException("empty audio")
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: com.openminis.app.provider.voice.VoiceProviderException.ContentRejected) {
+                // [FEAT-261114-09] Content review refuses the same text again,
+                // whole or in pieces: no retry, the unit falls back at once.
+                throw e
+            } catch (e: Exception) {
+                last = e
+            }
+            AppLogger.error(TAG, "TTS synth #$seq attempt ${attempt + 1}/${TtsDynamicWindow.RETRIES_SAME_TEXT + 1} failed: $last")
+            delay(TtsDynamicWindow.RETRY_BACKOFF_MS * (attempt + 1))
+        }
+        val chunks = TtsDynamicWindow.splitForRetry(text)
+        if (chunks.size <= 1) throw last ?: IllegalStateException("synth failed")
+        AppLogger.info(TAG, "TTS synth #$seq: retrying as ${chunks.size} smaller chunks")
+        return chunks.mapIndexed { i, chunk ->
+            var piece: ByteArray? = null
+            for (attempt in 0..TtsDynamicWindow.RETRIES_SAME_TEXT) {
+                try {
+                    val data = synthesizeAudio(instance, modelEntry, chunk) ?: return null
+                    if (data.isNotEmpty()) { piece = data; break }
+                    last = IllegalStateException("empty audio")
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (e: Exception) {
+                    last = e
+                }
+                AppLogger.error(TAG, "TTS synth #$seq chunk ${i + 1}/${chunks.size} attempt ${attempt + 1} failed: $last")
+                delay(TtsDynamicWindow.RETRY_BACKOFF_MS)
+            }
+            piece ?: throw last ?: IllegalStateException("chunk synth failed")
+        }
+    }
+
+    /** Cancel every unit's synthesis and drop the queue and its audio files. */
+    private fun clearUnits() {
+        units.forEach { u ->
+            u.job?.cancel()
+            u.audio?.forEach { f -> runCatching { f.delete() } }
+        }
+        units.clear()
+        wake.trySend(Unit)
+    }
+
+    /** Ready or playing provider audio exists (iOS hasPendingAudio): the window is not idle. */
+    private fun hasPendingAudio(): Boolean =
+        providerPlaying || units.any { it.audio != null && !it.failed }
+
+    /** Seconds of synthesized audio not yet heard: the rest of the playing unit plus the ready ones. */
+    private fun bufferedAudioSeconds(): Double {
+        var total = 0.0
+        player?.runCatching { total += maxOf(0, duration - currentPosition) / 1000.0 }
+        for (u in units) if (u.audio != null && !u.failed) total += u.audioSec
+        return total
+    }
+
+    /** iOS refreshSynthesizingState: generating with nothing playing reads as loading. */
+    private fun refreshSynthesizing() {
+        if (!ownsCapsule()) return
+        val next = !playing && units.any { it.synthesizing }
+        if (VoiceOutputState.isSynthesizing.value != next) VoiceOutputState.isSynthesizing.value = next
+    }
+
+    private fun audioSeconds(file: File): Double = runCatching {
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(file.absolutePath)
+            (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) / 1000.0
+        } finally {
+            r.release()
+        }
+    }.getOrDefault(0.0)
+
+    /**
+     * [FIX-261104-09] One provider synthesis, used by the sentence being spoken
+     * and by the prefetch. Null when a gate fails (logged), which the caller
+     * treats like any provider failure: fall back to the system engine.
+     */
+    private suspend fun synthesizeAudio(
+        instance: com.openminis.app.data.model.ProviderInstance,
+        modelEntry: com.openminis.app.data.model.ModelEntry,
+        text: String,
+    ): ByteArray? {
         // [T-android-safemode-lateinit-crash-147] `?.` guards a null
         // Application but NOT an unassigned lateinit — the getter throws.
         // Read-aloud can be driven from a notification action with no
@@ -395,52 +813,37 @@ class ReadAloudPlayer(context: Context) {
         val repo = (appContext as? MinisApp)
             ?.takeIf { it.subsystemsReady() }
             ?.providerRepository
-            ?: return false.also { AppLogger.error(TAG, "provider TTS skipped: repository unavailable") }
+            ?: return null.also { AppLogger.error(TAG, "provider TTS skipped: repository unavailable") }
         val apiKey = repo.loadApiKey(instance.id)
-            ?: return false.also { AppLogger.error(TAG, "provider TTS skipped: no API key for ${instance.id}") }
+            ?: return null.also { AppLogger.error(TAG, "provider TTS skipped: no API key for ${instance.id}") }
         val voice = VoiceProviderFactory.make(instance, apiKey)
-            ?: return false.also { AppLogger.error(TAG, "provider TTS skipped: no voice adapter for ${instance.providerType}/${instance.customBaseURL}") }
+            ?: return null.also { AppLogger.error(TAG, "provider TTS skipped: no voice adapter for ${instance.providerType}/${instance.customBaseURL}") }
         if (!voice.supportsVoiceOutput) {
             AppLogger.error(TAG, "provider TTS skipped: ${voice.javaClass.simpleName} does not support output")
-            return false
+            return null
         }
 
-        // [T-android-tts-capsule] Drives the capsule's rotating-arc loading
-        // indicator while the network request is in flight (iOS
-        // voicePlayer.isSynthesizing).
-        if (ownsCapsule()) VoiceOutputState.isSynthesizing.value = true
-        val data = try {
-            withContext(Dispatchers.IO) {
-                voice.synthesize(
-                    // The entry id doubles as the voice id — template voices carry
-                    // the voice id as the model id (same convention QuickTestSheet
-                    // relies on, iOS 0a52bdbf).
-                    VoiceOutputRequest(
-                        input = text,
-                        model = modelEntry.model.id,
-                        voice = modelEntry.model.id,
-                    ),
-                )
-            }
-        } finally {
-            VoiceOutputState.isSynthesizing.value = false
+        return withContext(Dispatchers.IO) {
+            voice.synthesize(
+                // The entry id doubles as the voice id — template voices carry
+                // the voice id as the model id (same convention QuickTestSheet
+                // relies on, iOS 0a52bdbf).
+                VoiceOutputRequest(
+                    input = text,
+                    model = modelEntry.model.id,
+                    voice = modelEntry.model.id,
+                    resolvedModel = modelEntry.model,
+                ),
+            )
         }
-        if (data.isEmpty()) {
-            AppLogger.error(TAG, "provider TTS returned empty audio (model=${modelEntry.model.id})")
-            return false
-        }
-        playBytes(data)
-        return true
     }
 
     /**
-     * Write [data] to a cache file and play it to completion. Same approach as
-     * QuickTestSheet — MediaPlayer needs a file/descriptor, not a byte array.
+     * Play one synthesized [file] to completion. MediaPlayer needs a
+     * file/descriptor, not a byte array, so each unit's audio is written to
+     * the cache when its synthesis finishes.
      */
-    private suspend fun playBytes(data: ByteArray) {
-        val file = withContext(Dispatchers.IO) {
-            File(appContext.cacheDir, "readaloud_tts.audio").apply { writeBytes(data) }
-        }
+    private suspend fun playFile(file: File) {
         suspendCancellableCoroutine { cont ->
             val mp = MediaPlayer()
             player = mp
@@ -461,8 +864,9 @@ class ReadAloudPlayer(context: Context) {
                 // Android had neither, and some OEM ROMs (ColorOS among them)
                 // will silently mute focus-less media playback. Focus denial is
                 // logged but non-fatal — muting is the exception, not the rule.
-                mp.setAudioAttributes(playbackAttributes)
-                requestAudioFocus()
+                // [T-readaloud-focus] Focus is now the shared run-long holder,
+                // acquired just before start() below.
+                mp.setAudioAttributes(ReadAloudAudioFocus.ATTRIBUTES)
                 mp.setDataSource(file.absolutePath)
                 mp.setOnCompletionListener { finish() }
                 mp.setOnErrorListener { _, what, extra ->
@@ -471,6 +875,15 @@ class ReadAloudPlayer(context: Context) {
                     true
                 }
                 mp.prepare()
+                // [T-readaloud-volume] Same read-aloud volume as the system
+                // path; the collector in init keeps it in step while playing.
+                // [T-readaloud-volume-boost] Up to 100 % on the player, the
+                // rest as a LoudnessEnhancer on its session.
+                val volume = VoiceOutputState.volume.value
+                val gain = ReadAloudBoost.linearGain(volume)
+                mp.setVolume(gain, gain)
+                playerBoost = ReadAloudBoost(mp.audioSessionId).also { it.apply(volume) }
+                logVolume("provider", volume)
                 // [T-android-tts-rom-compat] start() FIRST, speed second, each
                 // in its own guard. The previous order relied on
                 // setPlaybackParams-on-prepared implicitly starting playback —
@@ -479,6 +892,7 @@ class ReadAloudPlayer(context: Context) {
                 // the OUTER runCatching which skipped the utterance entirely.
                 // Now a ROM that rejects the speed change still plays at 1×;
                 // only the speed is lost, never the audio.
+                focus.acquire(this@ReadAloudPlayer, onFocusLost)
                 mp.start()
                 val speed = VoiceOutputState.speed.value
                 if (speed != 1.0f) {
@@ -494,34 +908,6 @@ class ReadAloudPlayer(context: Context) {
             }
             cont.invokeOnCancellation { releasePlayer() }
         }
-    }
-
-    // -- audio focus [T-android-tts-silent-blackhole] --
-
-    private val audioManager =
-        appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-
-    private val playbackAttributes = AudioAttributes.Builder()
-        .setUsage(AudioAttributes.USAGE_MEDIA)
-        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-        .build()
-
-    private var focusRequest: AudioFocusRequest? = null
-
-    private fun requestAudioFocus() {
-        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-            .setAudioAttributes(playbackAttributes)
-            .build()
-        focusRequest = req
-        val granted = audioManager.requestAudioFocus(req)
-        if (granted != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            AppLogger.info(TAG, "audio focus not granted ($granted) — playing anyway")
-        }
-    }
-
-    private fun abandonAudioFocus() {
-        focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-        focusRequest = null
     }
 
     /**
@@ -546,9 +932,17 @@ class ReadAloudPlayer(context: Context) {
         // capsule chip — matching iOS, whose chip shows "Tingting (Chinese)"
         // rather than a generic "System TTS" once a voice is chosen.
         system.preferredVoiceName = VoiceOutputState.systemVoiceName.value
-        if (ownsCapsule()) {
-            VoiceOutputState.activeModelLabel.value = VoiceOutputState.systemVoiceLabel.value
-        }
+        // [T-readaloud-volume] Per-utterance gain via KEY_PARAM_VOLUME
+        // (buildSpeechParams), capped at 1.0 by the engine.
+        // [T-readaloud-volume-boost] Above 100 % the utterance plays on our own
+        // session, which carries the LoudnessEnhancer for the rest.
+        val volume = VoiceOutputState.volume.value
+        system.speechVolume = ReadAloudBoost.linearGain(volume)
+        system.audioSessionId = systemSessionId
+        systemBoost.apply(volume)
+        logVolume("system", volume)
+        // [T-readaloud-focus] The system engine now ducks other apps too.
+        focus.acquire(this, onFocusLost)
         system.speak(text)
         // [T-android-tts-rom-compat] speak() may have been REJECTED by the
         // engine (missing language data on AOSP/OEM engines) — the manager
@@ -611,13 +1005,23 @@ class ReadAloudPlayer(context: Context) {
     private fun estimatedSpeechMs(text: String): Long =
         (text.length * 90L + 400L).coerceIn(600L, 30_000L)
 
+    /** Last (path, volume) logged — one line per change, not per sentence. */
+    private var lastVolumeLog: Pair<String, Float>? = null
+
+    private fun logVolume(path: String, volume: Float) {
+        if (lastVolumeLog == path to volume) return
+        lastVolumeLog = path to volume
+        AppLogger.info(TAG, "read-aloud volume=$volume path=$path")
+    }
+
     private fun releasePlayer() {
+        playerBoost?.release()
+        playerBoost = null
         player?.runCatching {
             if (isPlaying) stop()
             release()
         }
         player = null
-        abandonAudioFocus()
     }
 
     /**

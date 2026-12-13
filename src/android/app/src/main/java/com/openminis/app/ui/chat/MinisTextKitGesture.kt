@@ -1,9 +1,15 @@
 package com.openminis.app.ui.chat
 
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -12,15 +18,21 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import com.openminis.app.ui.components.glassPanelBackdrop
+import com.openminis.app.ui.components.glassPanelLight
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -37,10 +49,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.IntOffset
@@ -73,6 +88,33 @@ import kotlin.math.abs
  * The handler intentionally does NOT consume the initial Down event: that
  * lets LazyColumn's flingable still receive scroll gestures that don't turn
  * into a long-press. Only once the long-press fires do we begin consuming.
+ *
+ * ## Mouse (external pointing device)
+ *
+ * [T-android-mouse-text-selection] A mouse takes a DIFFERENT path through
+ * this same handler, because the touch contract above is wrong for it in
+ * both directions:
+ *
+ *  - **Press-drag selects immediately — no long-press wait.** With a finger,
+ *    an immediate drag has to mean "scroll", because the finger is also the
+ *    only way to scroll and the gesture is ambiguous at the moment it starts.
+ *    A mouse has a wheel, so drag is unambiguous and the long-press
+ *    requirement is pure friction: it makes the user hold still for 400ms
+ *    before a gesture whose intent was already clear.
+ *  - **Drag selects CHARACTERS, not words.** [beginSelectionWord] exists
+ *    because a fingertip covers several characters and cannot express a
+ *    precise offset. A mouse cursor is a single pixel, so snapping to word
+ *    bounds would override an intent the user CAN state exactly. Word
+ *    granularity stays reachable through double-click.
+ *  - **Right-click opens the menu**, at the cursor, without disturbing an
+ *    existing selection — the platform convention on every desktop OS, and
+ *    the only discoverable way to reach the actions when there is no
+ *    long-press.
+ *
+ * Detection is per-gesture (`down.type`), not a global mode, so a 2-in-1 with
+ * both a touchscreen and a trackpad behaves correctly under either input
+ * without any setting. Stylus deliberately keeps the TOUCH path: it shares
+ * the fingertip's imprecision and has no second button to open a menu with.
  */
 fun Modifier.minisTextKitSelectionGesture(
     controller: SelectionController,
@@ -86,10 +128,33 @@ fun Modifier.minisTextKitSelectionGesture(
     pointerInput(controller, listState, reverseLayout) {
     val longPressTimeoutMs = android.view.ViewConfiguration.getLongPressTimeout().toLong()
     val touchSlopPx = viewConfiguration.touchSlop
+    val doubleTapTimeoutMs = android.view.ViewConfiguration.getDoubleTapTimeout().toLong()
+    // Time of the last completed mouse click and where it landed, so the
+    // NEXT click can decide whether it is the second half of a double-click.
+    var lastMouseClickUptimeMs = 0L
+    var lastMouseClickPoint = Offset.Zero
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
         val downLocal = down.position
         var lastWindowPoint = localToWindow(downLocal, rootCoordinates)
+
+        // ── Mouse: bypass the long-press contract entirely ───────────────
+        if (down.type == PointerType.Mouse) {
+            val handled = handleMouseGesture(
+                controller = controller,
+                down = down,
+                downLocal = downLocal,
+                downWindowPoint = lastWindowPoint,
+                rootCoordinates = rootCoordinates,
+                touchSlopPx = touchSlopPx,
+                doubleTapTimeoutMs = doubleTapTimeoutMs,
+                lastClickUptimeMs = lastMouseClickUptimeMs,
+                lastClickPoint = lastMouseClickPoint,
+            )
+            lastMouseClickUptimeMs = handled.clickUptimeMs
+            lastMouseClickPoint = handled.clickPoint
+            return@awaitEachGesture
+        }
 
         // ── Handle-drag short-circuit ────────────────────────────────────
         // If a selection already exists and the user pressed within reach
@@ -137,6 +202,7 @@ fun Modifier.minisTextKitSelectionGesture(
         // press still flows through to other gesture handlers (e.g. the
         // user bubble's own long-press → action menu).
         val hit = controller.hitTestStrict(lastWindowPoint) ?: return@awaitEachGesture
+        controller.selectionFromMouse.value = false
         controller.beginSelectionWord(hit)
         // Fired HERE, not at the long-press timeout: the strict hit-test above
         // returns null over a non-selectable region, and buzzing before it
@@ -187,6 +253,170 @@ fun Modifier.minisTextKitSelectionGesture(
             controller.dragIntent.value = null
         }
     }
+    }
+}
+
+/**
+ * What a completed mouse gesture leaves behind for the next one: the time and
+ * place of the click, so a following click can be recognised as a double.
+ * Both are zeroed when the gesture was not a plain click (a drag, or a
+ * right-click), which correctly prevents those from starting a double-click
+ * pair.
+ */
+private data class MouseGestureOutcome(
+    val clickUptimeMs: Long,
+    val clickPoint: Offset,
+)
+
+private val MOUSE_NO_CLICK = MouseGestureOutcome(0L, Offset.Zero)
+
+/**
+ * [T-android-mouse-text-selection] The mouse branch of
+ * [minisTextKitSelectionGesture]. See that function's docs for why mouse
+ * input does not go through the long-press contract.
+ *
+ * Recognises three gestures, decided in this order:
+ *
+ *  1. **Secondary button down** → open the action menu at the cursor. If the
+ *     cursor is inside an existing selection, that selection is KEPT (the
+ *     desktop convention: right-clicking a highlighted passage acts on the
+ *     passage). Otherwise the word under the cursor is selected first, so the
+ *     menu always has a subject and never appears over nothing.
+ *  2. **Primary press within the double-click window, near the previous
+ *     click** → select the word. This is the only route to word granularity
+ *     for a mouse, drag having been given character granularity.
+ *  3. **Primary press-and-drag** → character-precise range selection, live as
+ *     the cursor moves.
+ *
+ * A primary press that neither drags nor doubles simply clears the selection
+ * on release, matching the touch path's tap-to-dismiss.
+ *
+ * Returns the click bookkeeping the caller must carry into the next gesture.
+ */
+private suspend fun androidx.compose.ui.input.pointer.AwaitPointerEventScope.handleMouseGesture(
+    controller: SelectionController,
+    down: androidx.compose.ui.input.pointer.PointerInputChange,
+    downLocal: Offset,
+    downWindowPoint: Offset,
+    rootCoordinates: () -> LayoutCoordinates?,
+    touchSlopPx: Float,
+    doubleTapTimeoutMs: Long,
+    lastClickUptimeMs: Long,
+    lastClickPoint: Offset,
+): MouseGestureOutcome {
+    // Any press dismisses a menu left open by a previous right-click, before
+    // that press is interpreted. The Popup itself cannot do this: it is
+    // non-focusable (so it never steals focus from the composer) and therefore
+    // sees no outside clicks. Dismissal is separate from clearing the
+    // selection — clicking away from the menu should retire the menu while
+    // leaving the highlight for the next right-click to act on.
+    controller.dismissContextMenu()
+
+    // ── 1. Right-click → context menu ───────────────────────────────────
+    // Read the button state from the event that delivered this DOWN rather
+    // than from the change itself: `buttons` lives on PointerEvent, and on
+    // a right-press the primary button is not down at all.
+    if (currentEvent.buttons.isSecondaryPressed) {
+        val hit = controller.hitTestStrict(downWindowPoint) ?: return MOUSE_NO_CLICK
+        // Keep an existing selection when the click lands inside it; the
+        // user is targeting what they already highlighted. Only when the
+        // click is outside (or there is nothing selected) do we select the
+        // word under the cursor to give the menu a subject.
+        if (!controller.selectionContains(hit)) {
+            controller.selectionFromMouse.value = true
+            controller.beginSelectionWord(hit)
+        }
+        controller.requestContextMenu(downWindowPoint)
+        down.consume()
+        // Swallow the rest of this gesture so the release does not fall
+        // through to the tap-clears-selection path and dismiss the menu we
+        // just opened.
+        consumeUntilRelease(down.id)
+        return MOUSE_NO_CLICK
+    }
+
+    // ── 2. Double-click → select the word ───────────────────────────────
+    val isDoubleClick = lastClickUptimeMs != 0L &&
+        (down.uptimeMillis - lastClickUptimeMs) <= doubleTapTimeoutMs &&
+        (downLocal - lastClickPoint).getDistance() <= touchSlopPx * 2
+    if (isDoubleClick) {
+        val hit = controller.hitTestStrict(downWindowPoint)
+        if (hit != null) {
+            controller.selectionFromMouse.value = true
+            controller.beginSelectionWord(hit)
+            down.consume()
+            consumeUntilRelease(down.id)
+            // Not a click for double-click purposes — otherwise a third
+            // click would pair with this one and re-select the word.
+            return MOUSE_NO_CLICK
+        }
+    }
+
+    // ── 3. Primary press-drag → character-precise selection ─────────────
+    // Do NOT consume the DOWN yet, and do not begin a selection: a press
+    // that never moves must remain available to whatever else wants it
+    // (link clicks, LazyColumn's own handling). Selection begins only once
+    // the cursor has actually travelled past slop.
+    var dragging = false
+    while (true) {
+        val ev = awaitPointerEvent(PointerEventPass.Initial)
+        val change = ev.changes.firstOrNull { it.id == down.id }
+            ?: return MOUSE_NO_CLICK
+        val windowPoint = localToWindow(change.position, rootCoordinates)
+
+        if (!change.pressed) {
+            if (dragging) {
+                controller.dragIntent.value = null
+                return MOUSE_NO_CLICK
+            }
+            // A plain click: clear any selection (same rule as a touch tap —
+            // strict hit-test, so clicking a user bubble or padding leaves an
+            // adjacent selection alone) and record it as a double-click
+            // candidate.
+            if (controller.selection.value != null &&
+                controller.hitTestStrict(windowPoint) != null
+            ) {
+                controller.clearSelection()
+            }
+            return MouseGestureOutcome(change.uptimeMillis, change.position)
+        }
+
+        if (!dragging) {
+            if ((change.position - downLocal).getDistance() < touchSlopPx) continue
+            // Anchor at the character under the ORIGINAL press, not the
+            // current position — the run the user meant to select starts
+            // where the button went down, and slop has since moved the
+            // cursor a few pixels away from it.
+            val anchor = controller.hitTestStrict(downWindowPoint)
+                ?: return MOUSE_NO_CLICK
+            controller.selectionFromMouse.value = true
+            controller.beginSelection(anchor)
+            dragging = true
+            down.consume()
+        }
+
+        controller.dragIntent.value = SelectionController.DragIntent(
+            point = windowPoint,
+            handle = SelectionController.Handle.End,
+        )
+        change.consume()
+    }
+}
+
+/**
+ * Swallow every remaining event of the gesture identified by [pointerId], up
+ * to and including the release. Used after a mouse gesture has already done
+ * its work (opened the menu, selected a word) so the trailing UP cannot be
+ * re-interpreted downstream as a fresh click.
+ */
+private suspend fun androidx.compose.ui.input.pointer.AwaitPointerEventScope.consumeUntilRelease(
+    pointerId: androidx.compose.ui.input.pointer.PointerId,
+) {
+    while (true) {
+        val ev = awaitPointerEvent(PointerEventPass.Initial)
+        val change = ev.changes.firstOrNull { it.id == pointerId } ?: return
+        change.consume()
+        if (!change.pressed) return
     }
 }
 
@@ -292,6 +522,8 @@ fun SelectionDragTracker(
     listState: LazyListState,
     listRootCoordinates: () -> LayoutCoordinates?,
     reverseLayout: Boolean = false,
+    // [UI-261101-08] Px of the list hidden at its top and bottom edges.
+    edgeInsetsPx: () -> Pair<Float, Float> = { 0f to 0f },
 ) {
     // [T-android-text-selection-scroll-jitter] Two responsibilities split
     // into two LaunchedEffects:
@@ -311,7 +543,7 @@ fun SelectionDragTracker(
     //    against a new shard → dragIntent updated → another nudge piled
     //    on → handle position visually jumped → user micro-corrected →
     //    new pointer event → repeat. Symptom was "constant jitter + cannot scroll up"
-    //    (TG35696-35699 LeeeSe/𝙓𝙄𝙉).
+    //    (field reports).
     //
     // The tick loop reads the latest dragIntent point each frame
     // independently of pointer events, so a stationary finger inside the
@@ -344,8 +576,9 @@ fun SelectionDragTracker(
                     val rootCoords = listRootCoordinates()
                     if (intent != null && rootCoords != null && rootCoords.isAttached) {
                         val origin = rootCoords.positionInWindow()
-                        val localY = intent.point.y - origin.y
-                        val viewportH = rootCoords.size.height
+                        val (topInset, bottomInset) = edgeInsetsPx()
+                        val localY = intent.point.y - origin.y - topInset
+                        val viewportH = (rootCoords.size.height - topInset - bottomInset).toInt()
                         edgeAutoScrollNudge(localY, viewportH, listState, reverseLayout)
                     }
                     kotlinx.coroutines.delay(16)
@@ -391,6 +624,9 @@ fun MinisSelectionHandlesHost(
 ) {
     val sel by controller.selection
     if (sel == null) return
+    // [T-android-mouse-text-selection] No handle dots for a mouse selection —
+    // see SelectionController.selectionFromMouse.
+    if (controller.selectionFromMouse.value) return
     // Recompute handle anchors every frame so the Popups follow the
     // underlying shards as the LazyColumn scrolls. The shards' positions
     // change inside their parent's layout pass, which doesn't invalidate
@@ -642,10 +878,32 @@ data class SelectionToolbarActions(
     val onAddToInput: ((String) -> Unit)? = null,
     /**
      * [T-android-selection-readaloud] Speak the currently-selected plain text
-     * through Minis TTS. Null hides the button. Mirrors iOS's "Read Aloud /
-     * Read Selection" selection-menu action.
+     * through Minis TTS. Null hides the button. Mirrors iOS's "Read Selection".
      */
     val onReadAloud: ((String) -> Unit)? = null,
+    /**
+     * [T-android-readaloud-selection-vs-reply] Speak the WHOLE message that
+     * owns the selection, from its beginning — iOS's "Read from Start".
+     *
+     * Separate from [onReadAloud] because the two differ in scope, not in
+     * mechanism: one speaks the highlighted range, the other restarts the
+     * entire reply. Android previously offered only the first, under the
+     * ambiguous label "Read Aloud", so a user who wanted the reply narrated
+     * had to select the whole thing by hand.
+     *
+     * Receives the message's markdown source; the TTS layer sanitizes markdown
+     * on enqueue (VoiceTextSanitizer), which is the same contract the existing
+     * read-aloud paths rely on. Null hides the button — the caller passes null
+     * while the reply is still streaming, matching iOS, where replaying a
+     * half-arrived answer would narrate a truncated text.
+     */
+    val onReadFromStart: ((String) -> Unit)? = null,
+    /**
+     * [T-multi-select-share] Opens the share picker with the round of the message
+     * that owns the selection preselected (null: a cross-message selection, nothing
+     * preselected). Null hides the action. It is the bar's LAST item, as on iOS.
+     */
+    val onShareChat: ((String?) -> Unit)? = null,
 )
 
 @Composable
@@ -712,37 +970,115 @@ fun MinisSelectionToolbarHost(
             }
     }
     val anchorHandle = activeDragHandle ?: lastDraggedHandle.value
-    val rect = when (anchorHandle) {
+    // [T-android-mouse-text-selection] A right-click pins the menu to the
+    // cursor instead of to the selection. See SelectionController
+    // .contextMenuRequest for why the two anchors differ.
+    val menuPoint = controller.contextMenuRequest.value
+    val rect = if (menuPoint != null) {
+        androidx.compose.ui.geometry.Rect(
+            left = menuPoint.x,
+            top = menuPoint.y,
+            right = menuPoint.x,
+            bottom = menuPoint.y,
+        )
+    } else when (anchorHandle) {
         SelectionController.Handle.Start -> controller.draggedHandleLineRect(SelectionController.Handle.Start)
         SelectionController.Handle.End -> controller.draggedHandleLineRect(SelectionController.Handle.End)
         else -> null
     } ?: controller.visibleSelectionEndLineRect()
         ?: controller.visibleSelectionWindowRect()
-    if (rect != null && rect.width <= 0f && rect.height <= 0f) return
-    val anchor = remember(rect) {
-        if (rect != null) IntRect(
-            left = rect.left.toInt(),
-            top = rect.top.toInt(),
-            right = rect.right.toInt(),
-            bottom = rect.bottom.toInt(),
-        ) else IntRect(0, 0, 0, 0) // FloatingSelectionToolbarPositionProvider
-        // treats (0,0,0,0) as "pin to top of the window" — see below.
+    // A zero-size rect normally means "selection is off-screen", but the
+    // right-click anchor above is legitimately zero-size (a single point), so
+    // it must not be caught by that guard.
+    if (menuPoint == null && rect != null && rect.width <= 0f && rect.height <= 0f) return
+    // [UI-261108-05] A touch selection's menu sits beside the WHOLE visible
+    // selection - under its last line or over its first - so the menu never
+    // covers the text it acts on, whichever handle was dragged last.
+    val span = if (menuPoint == null) controller.visibleSelectionWindowRect() ?: rect else rect
+    val anchor = remember(span) {
+        if (span != null) IntRect(
+            left = span.left.toInt(),
+            top = span.top.toInt(),
+            right = span.right.toInt(),
+            bottom = span.bottom.toInt(),
+        ) else IntRect.Zero // SelectionMenuPositionProvider pins it to the top.
     }
     val viewportBounds = contentViewportBounds()
     // Horizontal center matches whichever handle we're tracking (same
     // rule as the vertical anchor above): the actively-dragged handle
     // takes priority, then the last-dragged handle, then the midpoint
     // between both handles as the idle default.
-    val centerX = when (anchorHandle) {
+    val centerX = menuPoint?.x ?: when (anchorHandle) {
         SelectionController.Handle.Start ->
             controller.handleAnchor(SelectionController.Handle.Start)?.x
         SelectionController.Handle.End ->
             controller.handleAnchor(SelectionController.Handle.End)?.x
         else -> null
     } ?: controller.handlesCenterX()
-    val positionProvider = remember(anchor, viewportBounds, centerX) {
-        FloatingSelectionToolbarPositionProvider(anchor, viewportBounds, centerX)
+    val menuMarginPx = with(androidx.compose.ui.platform.LocalDensity.current) {
+        com.openminis.app.ui.components.MinisMenuPosition.HORIZONTAL_MARGIN.roundToPx()
     }
+    // [PAR-261111-01] The side, gaps, height cap and horizontal centring
+    // measured from iOS - see SelectionMenuPlacement. The hard bounds are the
+    // window less the system bars and the keyboard, the side is chosen by the
+    // room inside the chat content area.
+    val placementDensity = androidx.compose.ui.platform.LocalDensity.current
+    val safeTopPx = WindowInsets.statusBars.getTop(placementDensity)
+    val safeBottomInsetPx = maxOf(
+        WindowInsets.navigationBars.getBottom(placementDensity),
+        WindowInsets.ime.getBottom(placementDensity),
+    )
+    val rootView = androidx.compose.ui.platform.LocalView.current.rootView
+    val safeRect = IntRect(0, safeTopPx, rootView.width, (rootView.height - safeBottomInsetPx).coerceAtLeast(safeTopPx))
+    val placementPx = with(placementDensity) {
+        intArrayOf(
+            SelectionMenuPlacement.GAP_ABOVE.roundToPx(),
+            SelectionMenuPlacement.GAP_BELOW.roundToPx(),
+            SelectionMenuPlacement.EDGE_MARGIN.roundToPx(),
+            SelectionMenuPlacement.MIN_MENU_HEIGHT.roundToPx(),
+        )
+    }
+    val contentRect = viewportBounds?.let {
+        IntRect(it.left.toInt(), it.top.toInt(), it.right.toInt(), it.bottom.toInt())
+    } ?: safeRect
+    val placement = if (menuPoint == null && anchor != IntRect.Zero) {
+        SelectionMenuPlacement.plan(
+            selection = anchor,
+            content = contentRect,
+            safe = safeRect,
+            gapAbovePx = placementPx[0],
+            gapBelowPx = placementPx[1],
+            marginPx = placementPx[2],
+            minHeightPx = placementPx[3],
+        )
+    } else null
+    val menuMaxHeight = placement?.let { with(placementDensity) { it.maxHeightPx.toDp() } }
+    val positionProvider = remember(anchor, viewportBounds, centerX, menuPoint, menuMarginPx, placement, safeRect) {
+        if (menuPoint != null) {
+            CursorMenuPositionProvider(
+                point = IntOffset(menuPoint.x.toInt(), menuPoint.y.toInt()),
+                marginPx = menuMarginPx,
+            )
+        } else {
+            SelectionMenuPositionProvider(
+                anchor = anchor,
+                viewport = viewportBounds,
+                plan = placement,
+                safe = safeRect,
+                gapAbovePx = placementPx[0],
+                gapBelowPx = placementPx[1],
+                marginPx = placementPx[2],
+            )
+        }
+    }
+    // [UI-261108-05] The glass backdrop is read OUT here, in the screen's
+    // window: inside the Popup LocalView is the popup's own view, which the
+    // backdrop does not belong to (MinisMenu does the same).
+    val glass = com.openminis.app.ui.components.LocalMinisMenuGlass.current
+    val hostView = androidx.compose.ui.platform.LocalView.current
+    val backdrop = com.openminis.app.ui.components.LocalWindowBackdrop.current
+        ?.takeIf { glass && it.view === hostView }
+    val backdropSnapshot = com.openminis.app.ui.components.rememberWindowSnapshot(backdrop)
     val clipboard = LocalClipboardManager.current
     val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -755,232 +1091,387 @@ fun MinisSelectionToolbarHost(
             dismissOnClickOutside = false,
         ),
     ) {
-        // [T-android-text-toolbar-dark-visibility] Elevated container colour +
-        // border + stronger shadow so the bar pops out of the chat background
-        // in dark mode (bare `surface` was nearly invisible there).
-        val barColor = MaterialTheme.colorScheme.surfaceContainerHigh
-        // [T-android-table-toolbar-overflow] Cap the bar to the screen width so
-        // it can't spill past the edge. A table selection appends Copy Table /
-        // Copy Table Image to an already-long row (Copy · Add to Input · Read
-        // Aloud · Copy Markdown · Copy Rich Text), which overran the screen —
-        // the horizontalScroll below clips the overflow, but without this cap
-        // the Popup sized the Surface to full content width and the extra
-        // buttons rendered off the right edge, unreachable.
-        val ctxForWidth = androidx.compose.ui.platform.LocalContext.current
-        val density = androidx.compose.ui.platform.LocalDensity.current
-        val maxBarWidth = with(density) {
-            ctxForWidth.resources.displayMetrics.widthPixels.toFloat().toDp() - 16.dp
+        fun toast(msg: String) {
+            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
         }
-        Surface(
-            // Cap the Surface width; the scrollable Row inside then clips to it.
-            modifier = Modifier.widthIn(max = maxBarWidth),
-            shape = RoundedCornerShape(10.dp),
-            color = barColor,
-            tonalElevation = 3.dp,
-            shadowElevation = 8.dp,
-            border = androidx.compose.foundation.BorderStroke(
-                0.5.dp,
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-            ),
-        ) {
-            // Make the action row horizontally scrollable so it survives
-            // narrow viewports + many actions ("Copy" + "Add to input box" +
-            // "Copy Markdown" + "Copy Rich Text" + table actions can easily
-            // exceed the screen width). horizontalScroll lets the user swipe
-            // to reach buttons past the capped Surface width.
-            val toolbarScroll = androidx.compose.foundation.rememberScrollState()
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(barColor)
-                    .height(40.dp)
-                    .horizontalScroll(toolbarScroll),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                fun toast(msg: String) {
-                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+        fun preview(text: String): String =
+            if (text.length > 40) text.take(37) + "…" else text
+
+        val labelCopy = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_copy)
+        val labelAddToInput = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_add_to_chat_input)
+        val labelCopyFullText = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_copy_full_text)
+        val labelCopyAsMarkdown = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_copy_as_markdown)
+        val labelCopyAsRichText = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_copy_as_rich_text)
+        val labelCopyAsPlainText = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_copy_as_plain_text)
+        val toastCopiedAsPlainText = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_copied_as_plain_text_toast)
+        // [T-android-readaloud-selection-vs-reply] Three labels: the
+        // group parent keeps the plain "Read Aloud" wording (which is
+        // exactly right for a container), while the children carry the
+        // scope. selection_read_aloud is now "Read Selection".
+        val labelReadSelection = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_read_aloud)
+        val labelReadFromStart = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_read_from_start)
+        val labelReadAloud = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.read_aloud_group)
+        val toastCopiedAsMarkdown = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_copied_as_markdown_toast)
+        val toastCopiedAsRichText = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_copied_as_rich_text_toast)
+        // [T-android-markdown-table-copy-actions] Copy Table / Copy
+        // Table Image, when the selected message contains a table.
+        //
+        // This is the toolbar that ACTUALLY shows for a MinisTextKit
+        // selection (a table-cell long-press). The table actions were
+        // previously wired only into MinisMarkdownTextToolbar — the
+        // Compose-SelectionContainer toolbar that this MinisTextKit
+        // selection never triggers — so the buttons registered fine
+        // (debug.selectionState: tableActionsHit=true) but appeared in
+        // a toolbar the user never sees.
+        val tableActions = controller.selectionTableActions()
+        val labelCopyTable = androidx.compose.ui.res.stringResource(
+            com.openminis.app.R.string.markdown_table_copy_table)
+        val labelCopyTableImage = androidx.compose.ui.res.stringResource(
+            com.openminis.app.R.string.markdown_table_copy_table_image)
+        val labelShareChat = androidx.compose.ui.res.stringResource(
+            com.openminis.app.R.string.chat_share_share_chat)
+
+        // Actions are collected into a list first so the bar can show a
+        // few and push the rest into an overflow menu. Ordered by how
+        // often they are wanted: Copy leads, the two markdown variants
+        // trail, table actions last (they apply to the whole table, not
+        // to what the user just selected).
+        val items = buildList {
+            add(SelectionAction(labelCopy, com.openminis.app.ui.components.MenuSymbols.ContentCopy) {
+                val text = controller.selectedPlainText()
+                if (text.isNotEmpty()) {
+                    clipboard.setText(AnnotatedString(text))
+                    haptics.performHapticFeedback(
+                        androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress
+                    )
+                    toast(context.getString(
+                        com.openminis.app.R.string.selection_copied_toast, preview(text)))
                 }
-                fun preview(text: String): String =
-                    if (text.length > 40) text.take(37) + "…" else text
-
-                val labelCopy = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_copy)
-                val labelAddToInput = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_add_to_chat_input)
-                val labelCopyMarkdown = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_copy_markdown)
-                val labelCopyRichText = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_copy_rich_text)
-                val labelReadAloud = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_read_aloud)
-                val toastCopiedAsMarkdown = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_copied_as_markdown_toast)
-                val toastCopiedAsRichText = androidx.compose.ui.res.stringResource(com.openminis.app.R.string.selection_copied_as_rich_text_toast)
-                // [T-android-markdown-table-copy-actions] Copy Table / Copy
-                // Table Image, when the selected message contains a table.
-                //
-                // This is the toolbar that ACTUALLY shows for a MinisTextKit
-                // selection (a table-cell long-press). The table actions were
-                // previously wired only into MinisMarkdownTextToolbar — the
-                // Compose-SelectionContainer toolbar that this MinisTextKit
-                // selection never triggers — so the buttons registered fine
-                // (debug.selectionState: tableActionsHit=true) but appeared in
-                // a toolbar the user never sees.
-                val tableActions = controller.selectionTableActions()
-                val labelCopyTable = androidx.compose.ui.res.stringResource(
-                    com.openminis.app.R.string.markdown_table_copy_table)
-                val labelCopyTableImage = androidx.compose.ui.res.stringResource(
-                    com.openminis.app.R.string.markdown_table_copy_table_image)
-
-                // Actions are collected into a list first so the bar can show a
-                // few and push the rest into an overflow menu. Ordered by how
-                // often they are wanted: Copy leads, the two markdown variants
-                // trail, table actions last (they apply to the whole table, not
-                // to what the user just selected).
-                val items = buildList {
-                    add(SelectionAction(labelCopy) {
-                        val text = controller.selectedPlainText()
-                        if (text.isNotEmpty()) {
-                            clipboard.setText(AnnotatedString(text))
-                            haptics.performHapticFeedback(
-                                androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress
-                            )
-                            toast(context.getString(
-                                com.openminis.app.R.string.selection_copied_toast, preview(text)))
-                        }
-                        controller.clearSelection()
-                    })
-                    if (actions?.onAddToInput != null) {
-                        add(SelectionAction(labelAddToInput) {
-                            val text = controller.selectedPlainText()
-                            if (text.isNotEmpty()) actions.onAddToInput.invoke(text)
+                controller.clearSelection()
+            })
+            // [T-android-selection-add-to-input-first] Add to Chat
+            // Input comes right after Copy, before Copy Full Text —
+            // the order iOS's edit menu uses (Copy → Add to Chat Input
+            // → Copy Full Reply → read aloud). It used to sit after
+            // read-aloud and so was folded into the "⋯" overflow; the
+            // bar now keeps up to four actions inline when they fit,
+            // so read-aloud stays visible too (see inlineCount below).
+            if (actions?.onAddToInput != null) {
+                add(SelectionAction(labelAddToInput, com.openminis.app.ui.components.MenuSymbols.AddComment) {
+                    val text = controller.selectedPlainText()
+                    if (text.isNotEmpty()) actions.onAddToInput.invoke(text)
+                    controller.clearSelection()
+                })
+            }
+            // Copy Markdown / Copy Rich Text are ALWAYS offered when the
+            // selection contains rendered text. Earlier we gated them on
+            // resolveSelectionMarkdown() returning non-null, but that hid
+            // them in common cases (user bubbles before SideEffect
+            // publish, the recompose race after a previous click, cross-
+            // shard selections where the cache briefly hadn't populated).
+            // Resolve lazily at click time and fall back to plain text.
+            // [T-android-selection-copy-full-submenu] The three
+            // whole-message copies live under one "Copy Full Text"
+            // parent rather than sitting loose beside plain "Copy",
+            // mirroring iOS's grouped edit menu.
+            //
+            // Grouping is what makes the labels honest. These actions
+            // copy the ENTIRE message (resolveSelectionMarkdown returns
+            // the owning message's source), while the bar they appear on
+            // was raised BY a selection and sits inches from "Copy". Flat
+            // entries reading "Copy Markdown" let a user who highlighted
+            // one sentence walk away with the whole reply and nothing in
+            // the UI explaining the gap. Under a parent that says "Full
+            // Text", the scope is stated once and inherited by all three.
+            add(
+                SelectionAction(
+                    label = labelCopyFullText,
+                    icon = com.openminis.app.ui.components.MenuSymbols.Description,
+                    children = listOf(
+                        SelectionAction(labelCopyAsMarkdown, com.openminis.app.ui.components.MenuSymbols.Markdown) {
+                            val source = actions?.resolveSelectionMarkdown?.invoke()
+                                ?: controller.selectedPlainText()
+                            if (source.isNotEmpty()) {
+                                MarkdownClipboard.copyMarkdown(context, source)
+                                toast(toastCopiedAsMarkdown)
+                            }
                             controller.clearSelection()
-                        })
-                    }
-                    // [T-android-selection-readaloud] Speak ONLY the selected
-                    // substring (not the message's markdown source) through
-                    // Minis TTS.
+                        },
+                        SelectionAction(labelCopyAsRichText, com.openminis.app.ui.components.MenuSymbols.TextFormat) {
+                            val source = actions?.resolveSelectionMarkdown?.invoke()
+                                ?: controller.selectedPlainText()
+                            if (source.isNotEmpty()) {
+                                MarkdownClipboard.copyRichText(context, source)
+                                toast(toastCopiedAsRichText)
+                            }
+                            controller.clearSelection()
+                        },
+                        // Plain Text copies the RENDERED text — headings,
+                        // lists and quotes as the user sees them, with no
+                        // `#`/`-`/`**`/`>` left behind. This bar never
+                        // offered it; the other selection toolbar
+                        // (MinisMarkdownTextToolbar) already did, so the
+                        // same long-press could yield two different menus
+                        // depending on which path raised it.
+                        SelectionAction(labelCopyAsPlainText, com.openminis.app.ui.components.MenuSymbols.TextFields) {
+                            val source = actions?.resolveSelectionMarkdown?.invoke()
+                                ?: controller.selectedPlainText()
+                            if (source.isNotEmpty()) {
+                                MarkdownClipboard.copyPlain(context, source)
+                                toast(toastCopiedAsPlainText)
+                            }
+                            controller.clearSelection()
+                        },
+                    ),
+                ),
+            )
+            // [T-android-readaloud-selection-vs-reply] The read-aloud
+            // PAIR, mirroring iOS: "Read Selection" speaks the
+            // highlighted range, "Read from Start" replays the whole
+            // reply. Grouped under one parent rather than sitting as
+            // two loose entries.
+            //
+            // Grouped for the same reason "Copy Full Text" is: the two
+            // differ only in SCOPE, and a flat pair puts a
+            // whole-message action inches from a selection-scoped one
+            // with nothing but the label to separate them. The parent
+            // also costs one bar slot instead of two — which is what
+            // lets read-aloud sit inline at all, instead of being
+            // stranded in the overflow where it was.
+            //
+            // A single child collapses to a flat entry (see below), so
+            // a user message — no whole-reply action — still gets a
+            // direct "Read Selection" button rather than a submenu
+            // wrapping one item.
+            run {
+                val readChildren = buildList {
                     if (actions?.onReadAloud != null) {
-                        add(SelectionAction(labelReadAloud) {
+                        add(SelectionAction(labelReadSelection, com.openminis.app.ui.components.MenuSymbols.VolumeUp) {
                             val text = controller.selectedPlainText()
                             if (text.isNotEmpty()) actions.onReadAloud.invoke(text)
                             controller.clearSelection()
                         })
                     }
-                    // Copy Markdown / Copy Rich Text are ALWAYS offered when the
-                    // selection contains rendered text. Earlier we gated them on
-                    // resolveSelectionMarkdown() returning non-null, but that hid
-                    // them in common cases (user bubbles before SideEffect
-                    // publish, the recompose race after a previous click, cross-
-                    // shard selections where the cache briefly hadn't populated).
-                    // Resolve lazily at click time and fall back to plain text.
-                    add(SelectionAction(labelCopyMarkdown) {
-                        val source = actions?.resolveSelectionMarkdown?.invoke()
-                            ?: controller.selectedPlainText()
-                        if (source.isNotEmpty()) {
-                            MarkdownClipboard.copyMarkdown(context, source)
-                            toast(toastCopiedAsMarkdown)
-                        }
-                        controller.clearSelection()
-                    })
-                    add(SelectionAction(labelCopyRichText) {
-                        val source = actions?.resolveSelectionMarkdown?.invoke()
-                            ?: controller.selectedPlainText()
-                        if (source.isNotEmpty()) {
-                            MarkdownClipboard.copyRichText(context, source)
-                            toast(toastCopiedAsRichText)
-                        }
-                        controller.clearSelection()
-                    })
-                    if (tableActions != null) {
-                        add(SelectionAction(labelCopyTable) {
-                            tableActions.copyTableMarkdown()
-                            controller.clearSelection()
-                        })
-                        add(SelectionAction(labelCopyTableImage) {
-                            tableActions.copyTableImage()
+                    if (actions?.onReadFromStart != null) {
+                        add(SelectionAction(labelReadFromStart, com.openminis.app.ui.components.MenuSymbols.PlayArrow) {
+                            // The message's own source, NOT the
+                            // selection — that is the whole point of
+                            // this entry. Falls back to the selected
+                            // text when the owning message cannot be
+                            // resolved (a cross-message selection), so
+                            // the button still does something honest
+                            // rather than silently nothing.
+                            val source = actions.resolveSelectionMarkdown()
+                                ?: controller.selectedPlainText()
+                            if (source.isNotEmpty()) actions.onReadFromStart.invoke(source)
                             controller.clearSelection()
                         })
                     }
                 }
-
-                // Mirror iOS's edit menu: a few actions inline, the rest behind
-                // a chevron. On iOS UIEditMenuInteraction provides that overflow
-                // for free; this bar is hand-built, so it is implemented here.
-                //
-                // The horizontalScroll above still exists as a backstop for very
-                // narrow screens, but it was never a good primary answer — an
-                // action reachable only by swiping a 40dp bar is an action most
-                // users never find.
-                val inlineCount = MAX_INLINE_SELECTION_ACTIONS
-                val inlineItems = items.take(inlineCount)
-                val overflowItems = items.drop(inlineCount)
-
-                inlineItems.forEachIndexed { index, item ->
-                    if (index > 0) MinisToolbarDivider()
-                    MinisToolbarButton(label = item.label, onClick = item.onClick)
+                when (readChildren.size) {
+                    0 -> Unit
+                    1 -> add(readChildren.single())
+                    else -> add(
+                        SelectionAction(labelReadAloud, com.openminis.app.ui.components.MenuSymbols.VolumeUp, children = readChildren),
+                    )
                 }
-                if (overflowItems.isNotEmpty()) {
-                    MinisToolbarDivider()
-                    var overflowOpen by remember(items.size) { mutableStateOf(false) }
-                    Box {
-                        MinisToolbarButton(label = "⋯") { overflowOpen = true }
-                        androidx.compose.material3.DropdownMenu(
-                            expanded = overflowOpen,
-                            onDismissRequest = { overflowOpen = false },
-                        ) {
-                            for (item in overflowItems) {
-                                androidx.compose.material3.DropdownMenuItem(
-                                    text = { Text(item.label) },
-                                    onClick = {
-                                        overflowOpen = false
-                                        item.onClick()
-                                    },
-                                )
-                            }
+            }
+            if (tableActions != null) {
+                add(SelectionAction(labelCopyTable, com.openminis.app.ui.components.MenuSymbols.TableChart) {
+                    tableActions.copyTableMarkdown()
+                    controller.clearSelection()
+                })
+                add(SelectionAction(labelCopyTableImage, com.openminis.app.ui.components.MenuSymbols.Image) {
+                    tableActions.copyTableImage()
+                    controller.clearSelection()
+                })
+            }
+            // [T-multi-select-share] "Share Chat…" is the bar's last item.
+            if (actions?.onShareChat != null) {
+                add(SelectionAction(labelShareChat, com.openminis.app.ui.components.MenuSymbols.IosShare) {
+                    // A selection across two messages preselects the round
+                    // where it starts (iOS: the reply the menu belongs to).
+                    val messageId = controller.singleMessageId()
+                        ?: controller.selection.value?.start?.shard?.messageId
+                    controller.clearSelection()
+                    actions.onShareChat.invoke(messageId)
+                })
+            }
+        }
+        // [UI-261108-05] One vertical menu for a touch selection and a
+        // right-click alike, as iOS lists a context menu's actions - every
+        // action in view, rather than four on a bar and the rest behind "⋯".
+        CursorSelectionMenu(items, glass, backdropSnapshot, backdrop, menuMaxHeight)
+    }
+}
+
+/**
+ * [UI-261108-05] The right-click menu: every selection action in one vertical
+ * list, styled as [com.openminis.app.ui.components.MinisMenu] (the app's
+ * long-press menus), with a submenu parent expanding its children in place.
+ *
+ * It lives inside the toolbar's own Popup rather than in a MinisMenu, because
+ * a Popup nested in that Popup resolves its anchor against the wrong window
+ * (see the overflow anchor note in the bar); [CursorMenuPositionProvider]
+ * places it instead.
+ */
+@Composable
+private fun CursorSelectionMenu(
+    items: List<SelectionAction>,
+    glass: Boolean,
+    snapshot: androidx.compose.ui.graphics.ImageBitmap?,
+    backdrop: com.openminis.app.ui.components.WindowBackdrop?,
+    /** [PAR-261111-01] The room beside the selection; null for a right-click menu. */
+    maxHeight: androidx.compose.ui.unit.Dp? = null,
+) {
+    val dark = com.openminis.app.ui.theme.ChatColors.isDark
+    val shape = RoundedCornerShape(20.dp)
+    var expandedParent by remember(items.size) { mutableStateOf<String?>(null) }
+    val container = if (dark) MaterialTheme.colorScheme.surfaceContainerHigh else androidx.compose.ui.graphics.Color.White
+    Surface(
+        modifier = Modifier
+            .width(androidx.compose.foundation.layout.IntrinsicSize.Max)
+            // Roomier than MinisMenu's 180dp floor: the owner found the
+            // selection menu cramped at 180dp, and 250dp too wide.
+            .widthIn(min = 200.dp, max = 300.dp),
+        shape = shape,
+        color = container,
+        tonalElevation = 3.dp,
+        shadowElevation = 3.dp,
+        border = if (dark) {
+            BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+        } else {
+            BorderStroke(0.5.dp, androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.05f))
+        },
+    ) {
+        // Not BoxWithConstraints: the menu hugs its widest row through
+        // IntrinsicSize.Max, and a SubcomposeLayout cannot answer intrinsics.
+        val screenH = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
+        val fullH = com.openminis.app.ui.components.MinisMenuPosition.maxHeight(screenH, null)
+        val maxH = if (maxHeight != null) minOf(fullH, maxHeight) else fullH
+        val glassLayer = if (glass) {
+            Modifier.glassPanelBackdrop(snapshot, backdrop, container).glassPanelLight(shape)
+        } else Modifier
+        // Pressed rows get the glass press look, as MinisMenu's rows do.
+        val list: @Composable () -> Unit = {
+            Column(
+                modifier = glassLayer
+                    .heightIn(max = maxH)
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 6.dp),
+            ) {
+                for (item in items) {
+                    val isParent = item.children.isNotEmpty()
+                    val isExpanded = isParent && expandedParent == item.label
+                    CursorMenuRow(
+                        label = item.label,
+                        icon = item.icon,
+                        indent = false,
+                        chevron = when {
+                            !isParent -> null
+                            isExpanded -> androidx.compose.material.icons.Icons.Default.KeyboardArrowDown
+                            else -> androidx.compose.material.icons.Icons.AutoMirrored.Filled.KeyboardArrowRight
+                        },
+                    ) {
+                        if (isParent) expandedParent = if (isExpanded) null else item.label
+                        else item.onClick()
+                    }
+                    if (isExpanded) {
+                        for (child in item.children) {
+                            CursorMenuRow(label = child.label, icon = child.icon, indent = true, chevron = null, onClick = child.onClick)
                         }
                     }
                 }
             }
         }
+        if (glass) com.openminis.app.ui.components.GlassPressStyle(list) else list()
     }
 }
 
-/** One entry in the selection toolbar — inline button or overflow menu row. */
-private class SelectionAction(val label: String, val onClick: () -> Unit)
+@Composable
+private fun CursorMenuRow(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector?,
+    indent: Boolean,
+    chevron: androidx.compose.ui.graphics.vector.ImageVector?,
+    onClick: () -> Unit,
+) {
+    androidx.compose.material3.DropdownMenuItem(
+        text = { Text(label, maxLines = 1, softWrap = false) },
+        onClick = onClick,
+        leadingIcon = icon?.let { glyph -> { com.openminis.app.ui.components.MenuItemIcon(glyph) } },
+        trailingIcon = chevron?.let { icon ->
+            { androidx.compose.material3.Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp)) }
+        },
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+            start = if (indent) 36.dp else 18.dp,
+            end = 18.dp,
+        ),
+        // Default item colours, as the session / message long-press menus use:
+        // MinisMenuDefaults.itemColors tints the glyph with the primary colour.
+    )
+}
 
 /**
- * How many actions stay on the bar before the rest move into the overflow menu.
- *
- * Three, matching what iOS's edit menu shows before its own chevron. The bar is
- * anchored to a selection the user is looking at, so it has to stay narrow
- * enough not to cover the text it belongs to.
+ * [UI-261108-05] Places the right-click menu with a corner on the cursor,
+ * flipping left / up where it does not fit - see
+ * [com.openminis.app.ui.components.MinisMenuPosition.computeAtPoint].
  */
-private const val MAX_INLINE_SELECTION_ACTIONS = 3
-
-@Composable
-private fun MinisToolbarDivider() {
-    Box(
-        modifier = Modifier
-            .padding(vertical = 8.dp)
-            .width(0.5.dp)
-            .fillMaxHeight()
-            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+private class CursorMenuPositionProvider(
+    private val point: IntOffset,
+    private val marginPx: Int,
+) : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize,
+    ): IntOffset = com.openminis.app.ui.components.MinisMenuPosition.computeAtPoint(
+        point = point,
+        windowSize = windowSize,
+        popupSize = popupContentSize,
+        marginX = marginPx,
+        marginY = marginPx,
+        rtl = layoutDirection == LayoutDirection.Rtl,
     )
 }
 
-@Composable
-private fun MinisToolbarButton(label: String, onClick: () -> Unit) {
-    Text(
-        text = label,
-        style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.onSurface,
-        maxLines = 1,
-        softWrap = false,
-        modifier = Modifier
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-    )
-}
+/** One entry in the selection toolbar — inline button or overflow menu row. */
+/**
+ * One entry in the selection bar / overflow menu.
+ *
+ * [children] turns the entry into a SUBMENU: tapping it expands the nested
+ * actions in place instead of firing [onClick]. Used for "Copy Full Text",
+ * which groups the three whole-message copy formats — see the item list.
+ */
+private class SelectionAction(
+    val label: String,
+    /** [UI-261108-05] The row's leading glyph, as the app's other menus show. */
+    val icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    val children: List<SelectionAction> = emptyList(),
+    val onClick: () -> Unit = {},
+)
 
-private class FloatingSelectionToolbarPositionProvider(
+/**
+ * [PAR-261111-01] Places a touch selection's menu by [SelectionMenuPlacement]:
+ * on the side with more room, 15dp over the first line or just past the end
+ * handle dot under the last, centred on the selection and kept 24dp from the
+ * screen edges, never over the selected text ([plan] already capped the
+ * menu's height to the room it has). A selection scrolled out of view (empty
+ * [anchor], null [plan]) pins the menu to the top of the chat content area.
+ *
+ * Replaces UI-261108-05's placement, which clamped the menu back into the chat
+ * content area when it fitted on neither side and so laid the tall list over
+ * the selection it acted on.
+ */
+private class SelectionMenuPositionProvider(
     private val anchor: IntRect,
     private val viewport: androidx.compose.ui.geometry.Rect?,
-    private val preferredCenterX: Float?,
+    private val plan: SelectionMenuPlacement.Plan?,
+    private val safe: IntRect,
+    private val gapAbovePx: Int,
+    private val gapBelowPx: Int,
+    private val marginPx: Int,
 ) : PopupPositionProvider {
     override fun calculatePosition(
         anchorBounds: IntRect,
@@ -988,44 +1479,22 @@ private class FloatingSelectionToolbarPositionProvider(
         layoutDirection: LayoutDirection,
         popupContentSize: IntSize,
     ): IntOffset {
-        // The viewport defines the vertical band inside which the toolbar
-        // may be placed (typically the LazyColumn's window bounds — keeps
-        // the menu off the top app bar / composer / gesture navigation
-        // pill at the screen edges). Fall back to the whole window when
-        // no viewport was supplied.
-        val viewTop = viewport?.top?.toInt() ?: 0
-        val viewBottom = viewport?.bottom?.toInt() ?: windowSize.height
-        val viewLeft = viewport?.left?.toInt() ?: 0
-        val viewRight = viewport?.right?.toInt() ?: windowSize.width
-        val maxY = (viewBottom - popupContentSize.height).coerceAtLeast(viewTop)
-        val maxX = (viewRight - popupContentSize.width).coerceAtLeast(viewLeft)
-
-        // Empty anchor (0,0,0,0): selection completely off-screen — pin to
-        // top center of the viewport.
-        if (anchor.left == 0 && anchor.top == 0 && anchor.right == 0 && anchor.bottom == 0) {
-            val centerX = (viewLeft + viewRight) / 2
-            val x = (centerX - popupContentSize.width / 2).coerceIn(viewLeft, maxX)
-            val y = (viewTop + 12).coerceIn(viewTop, maxY)
-            return IntOffset(x, y)
+        if (anchor == IntRect.Zero || plan == null) {
+            val bounds = viewport?.let {
+                IntRect(it.left.toInt(), it.top.toInt(), it.right.toInt(), it.bottom.toInt())
+            } ?: IntRect(0, 0, windowSize.width, windowSize.height)
+            val x = bounds.left + (bounds.width - popupContentSize.width) / 2
+            return IntOffset(x, bounds.top + marginPx)
         }
-        // Gap above the anchor — large enough to clear the selection
-        // handle dot (HANDLE_DOT_SIZE_DP = 14dp ≈ 37px on Pixel 4a) plus
-        // a bit of breathing room so the menu doesn't crowd the text.
-        val gap = 48
-        // Prefer the explicit "midpoint between handles" when supplied —
-        // otherwise the anchor's own horizontal center.
-        val centerX = preferredCenterX?.toInt() ?: (anchor.left + anchor.width / 2)
-        val x = (centerX - popupContentSize.width / 2).coerceIn(viewLeft, maxX)
-        // Prefer placing the menu ABOVE the anchor; if no room there, drop
-        // BELOW (with the same gap). In both branches clamp to
-        // [viewTop, maxY] so the menu can't escape the chat content area.
-        val aboveY = anchor.top - popupContentSize.height - gap
-        val y = if (aboveY >= viewTop) {
-            aboveY
-        } else {
-            (anchor.bottom + gap).coerceIn(viewTop, maxY)
-        }
-        return IntOffset(x, y.coerceIn(viewTop, maxY))
+        return SelectionMenuPlacement.position(
+            plan = plan,
+            selection = anchor,
+            safe = safe,
+            menu = popupContentSize,
+            gapAbovePx = gapAbovePx,
+            gapBelowPx = gapBelowPx,
+            marginPx = marginPx,
+        )
     }
 }
 

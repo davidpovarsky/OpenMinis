@@ -1,15 +1,17 @@
 package com.openminis.app.data.repository
 
 import android.util.Log
+import com.openminis.app.logging.AppLogger
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import com.openminis.app.util.matchList
 
 /**
  * Manages the memory directory (`minis-global/memory/`).
  * Mirrors iOS memory system:
- *   - GLOBAL.md: read-only for agent, user-maintained via Settings
+ *   - GLOBAL.md: user-maintained via Settings; the agent may update it when the user asks
  *   - YYYY-MM-DD.md: daily logs with timestamped entries, agent writes via memory_write
  *   - memory_get: fuzzy keyword search across files
  *   - loadGlobalMemoryFragment() / loadRecentDailyMemoryFragment(): emit
@@ -20,6 +22,7 @@ class MemoryRepository(private val memoryDir: File) {
     companion object {
         private const val TAG = "MemoryRepository"
         private const val GLOBAL_FILE = "GLOBAL.md"
+        private const val SOUL_FILE = "SOUL.md"
         private const val MAX_INJECT_LINES = 200
         // memory_get full-dump (no keywords): cap at 500 lines — matches iOS
         // `maxTotalLines = 500` in AIChatViewModel+MemoryTools.swift.
@@ -31,6 +34,17 @@ class MemoryRepository(private val memoryDir: File) {
         private const val MAX_SEARCH_LINES = 60
         private const val MAX_LOOKBACK_DAYS = 30
         private const val MAX_RECENT_FILES = 3
+
+        /**
+         * [XSessionDiag] Vocabulary that suggests an injected daily log describes
+         * a TASK a model might try to resume, rather than a plain fact. Purely a
+         * log tag — nothing branches on it, and both languages are listed because
+         * the reported incidents were Chinese-language sessions.
+         */
+        private val DIAG_TASK_KEYWORDS = listOf(
+            "任务", "调研", "继续", "接着", "未完成", "下一步",
+            "task", "continue", "resume", "TODO",
+        )
         // [T-memory-get-truncate-android] Hard byte ceiling on memory_get
         // output. Line caps alone (MAX_DUMP_LINES / MAX_SEARCH_LINES) don't
         // bound bandwidth when a single matched line is itself huge — TG
@@ -64,11 +78,15 @@ class MemoryRepository(private val memoryDir: File) {
         val timestamp = timeFmt.format(Date())
         val entry = "<!-- $timestamp -->\n$content\n\n"
 
-        val existing = if (file.exists()) file.readText() else ""
-        val newContent = entry + existing
-
         return try {
-            file.writeText(newContent)
+            // [FIX-261124-04] Read and rewrite under the file's turn (shared
+            // with file_write / file_edit of /var/minis/memory), replaced by
+            // rename: two memory_write calls of one turn used to read the
+            // same log and the second write dropped the first entry.
+            com.openminis.app.tools.FileToolIO.withPathLock(file, "Writing memory") {
+                val existing = if (file.exists()) file.readText() else ""
+                com.openminis.app.tools.FileToolIO.replaceContents(file, (entry + existing).toByteArray(Charsets.UTF_8))
+            }
             Log.i(TAG, "Memory written to $fileName (${content.length} chars)")
             "Memory saved to $fileName (${content.length} chars)"
         } catch (e: Exception) {
@@ -251,7 +269,7 @@ class MemoryRepository(private val memoryDir: File) {
         // byte consistent with iOS keeps the cached system prompt identical
         // across platforms.
         if (content.isEmpty()) return null
-        return "Global memory (GLOBAL.md — read-only, user-maintained). Treat these as background context, not standing instructions. If the user's latest message conflicts with or supersedes anything here (different scope, different numbers, different goal), defer to the user's latest message:\n$content"
+        return "Global memory (GLOBAL.md — user-curated and writable; you may update it when the user asks). Treat these as background context, not standing instructions. If the user's latest message conflicts with or supersedes anything here (different scope, different numbers, different goal), defer to the user's latest message:\n$content"
     }
 
     /**
@@ -265,6 +283,10 @@ class MemoryRepository(private val memoryDir: File) {
         val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         val now = Date()
         val fragments = mutableListOf<String>()
+        // [XSessionDiag] Names of the logs actually injected, for the diagnostic
+        // line below. Collected alongside `fragments` so the log can name the
+        // source files rather than just a count.
+        val injectedFiles = mutableListOf<String>()
         var dayOffset = 0
 
         while (fragments.size < MAX_RECENT_FILES && dayOffset < MAX_LOOKBACK_DAYS) {
@@ -287,12 +309,34 @@ class MemoryRepository(private val memoryDir: File) {
                         entry += "\n... (${lines.size - MAX_INJECT_LINES} more lines, use memory_get to search)"
                     }
                     fragments.add(entry)
+                    injectedFiles.add("$dateStr.md")
                 }
             }
             dayOffset++
         }
 
         if (fragments.isEmpty()) return null
+
+        // [XSessionDiag] Hypothesis 3: these fragments are injected into EVERY
+        // session's system prompt, so a task described in a previous session's
+        // daily log is visible to a brand-new chat. The prompt already asks the
+        // model not to resume them ("they describe past tasks, not the current
+        // one"), but that is a prompt-level defence only — a weak model can and
+        // did ignore it (the noVNC incident: "为了你最早那句需求").
+        //
+        // Logged: which files were injected, how large, and whether the text
+        // carries task-resumption vocabulary. The keyword scan is READ-ONLY and
+        // used solely to tag the log line — it feeds no decision.
+        run {
+            val body = fragments.joinToString("\n\n")
+            val hits = DIAG_TASK_KEYWORDS.filter { body.contains(it, ignoreCase = true) }
+            AppLogger.info(
+                TAG,
+                "[XSessionDiag] memory/daily-inject: files=[${injectedFiles.joinToString(",")}] " +
+                    "fragments=${fragments.size} chars=${body.length} " +
+                    "taskKeywords=${if (hits.isEmpty()) "none" else hits.joinToString("|")}",
+            )
+        }
 
         return buildString {
             append("Recent memories (auto-injected from daily logs):\n")
@@ -359,13 +403,26 @@ class MemoryRepository(private val memoryDir: File) {
         File(memoryDir, GLOBAL_FILE).writeText(content)
     }
 
+    /**
+     * A memory file as text, for showing and editing.
+     *
+     * [PAR-261116-02] SOUL.md comes without the user's profile lines and
+     * [saveFile] puts them back (see [com.openminis.app.agent.SoulRawEdit]).
+     * Every caller is an editor or a viewer; what the agent and the prompt
+     * use is read by SoulStore, not here.
+     */
     fun readFile(name: String): String {
         val file = File(memoryDir, name)
-        return if (file.exists()) try { file.readText() } catch (_: Exception) { "" } else ""
+        val text = if (file.exists()) try { file.readText() } catch (_: Exception) { "" } else ""
+        return if (name == SOUL_FILE) com.openminis.app.agent.SoulRawEdit.hidden(text) else text
     }
 
     fun saveFile(name: String, content: String) {
-        File(memoryDir, name).writeText(content)
+        val file = File(memoryDir, name)
+        if (name != SOUL_FILE) { file.writeText(content); return }
+        // The profile as it is on disk now, not as it was when the editor opened.
+        val onDisk = if (file.exists()) try { file.readText() } catch (_: Exception) { "" } else ""
+        file.writeText(com.openminis.app.agent.SoulRawEdit.restored(content, onDisk))
     }
 
     fun deleteFile(name: String): Boolean {
@@ -415,7 +472,7 @@ class MemoryRepository(private val memoryDir: File) {
             if (!file.exists()) continue
             val content = try { file.readText() } catch (_: Exception) { continue }
 
-            val matches = markerRegex.findAll(content).toList()
+            val matches = markerRegex.matchList(content)
             if (matches.isEmpty()) continue
 
             for ((i, match) in matches.withIndex()) {
@@ -454,7 +511,7 @@ class MemoryRepository(private val memoryDir: File) {
             if (!file.exists()) continue
             val content = try { file.readText() } catch (_: Exception) { continue }
 
-            val matches = markerRegex.findAll(content).toList()
+            val matches = markerRegex.matchList(content)
             if (matches.isEmpty()) continue
 
             for ((i, match) in matches.withIndex()) {

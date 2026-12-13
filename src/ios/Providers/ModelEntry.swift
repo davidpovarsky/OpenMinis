@@ -28,18 +28,59 @@ struct ModelOverrides: Codable, Hashable, Sendable {
     var supportsReasoning: Bool?
     var maxThinkingLevel: ThinkingLevel?
 
+    // MARK: - [T-model-custom-params] User-set request parameters
+    //
+    // Carried on the entry and round-tripped through config / backup / sync.
+    // Read into requests by LLMProviderFactory.applyModelOverrides (OpenAI-
+    // compatible providers: headers, temperature, top_p, extra body params);
+    // other provider types do not apply them.
+    //
+    // All optional, and absence means "don't send it" rather than "send a
+    // default" — a model whose provider has its own sampling defaults must
+    // keep getting them, so `nil` has to stay distinguishable from any value
+    // the user could pick.
+
+    /// Sampling temperature. nil = leave the provider's default alone.
+    var temperature: Double?
+
+    /// Nucleus-sampling cutoff. nil = leave the provider's default alone.
+    var topP: Double?
+
+    /// Extra HTTP headers for this model's requests. nil (not `[:]`) means
+    /// unset, so an empty dictionary the user deliberately created is not
+    /// silently the same as never having configured one.
+    var customHeaders: [String: String]?
+
+    /// Free-form body parameters passed through to the provider.
+    ///
+    /// `[String: String]` per the phase-one spec. Worth stating plainly: this
+    /// cannot express a non-string JSON value (a number, bool, array or nested
+    /// object), so a parameter the provider expects as e.g. `{"n": 2}` cannot
+    /// be represented here yet. The type is the storage contract for this
+    /// phase; whoever implements the send path will have to decide between
+    /// coercing on the way out and widening this to a JSON value type.
+    var extraBodyParams: [String: String]?
+
     init(displayName: String? = nil,
          maxOutputTokens: Int? = nil,
          modalityOverride: ModelModality? = nil,
          contextWindow: Int? = nil,
          supportsReasoning: Bool? = nil,
-         maxThinkingLevel: ThinkingLevel? = nil) {
+         maxThinkingLevel: ThinkingLevel? = nil,
+         temperature: Double? = nil,
+         topP: Double? = nil,
+         customHeaders: [String: String]? = nil,
+         extraBodyParams: [String: String]? = nil) {
         self.displayName = displayName
         self.maxOutputTokens = maxOutputTokens
         self.modalityOverride = modalityOverride
         self.contextWindow = contextWindow
         self.supportsReasoning = supportsReasoning
         self.maxThinkingLevel = maxThinkingLevel
+        self.temperature = temperature
+        self.topP = topP
+        self.customHeaders = customHeaders
+        self.extraBodyParams = extraBodyParams
     }
 
     /// True when the user has not set any override.
@@ -50,10 +91,17 @@ struct ModelOverrides: Codable, Hashable, Sendable {
             && contextWindow == nil
             && supportsReasoning == nil
             && maxThinkingLevel == nil
+            && temperature == nil
+            && topP == nil
+            && customHeaders == nil
+            && extraBodyParams == nil
     }
 
     private enum CodingKeys: String, CodingKey {
         case displayName, maxOutputTokens, modalityOverride, contextWindow, supportsReasoning, maxThinkingLevel
+        // [T-model-custom-params] Additive: an older payload simply lacks
+        // these keys and decodes them as nil.
+        case temperature, topP, customHeaders, extraBodyParams
     }
 
     init(from decoder: Decoder) throws {
@@ -68,6 +116,14 @@ struct ModelOverrides: Codable, Hashable, Sendable {
         } else {
             self.maxThinkingLevel = nil
         }
+        // [T-model-custom-params] `decodeIfPresent` throughout, so an override
+        // blob written before these fields existed — an old backup, a config
+        // synced from an older build — decodes to nil rather than throwing and
+        // losing every other override alongside it.
+        self.temperature = try container.decodeIfPresent(Double.self, forKey: .temperature)
+        self.topP = try container.decodeIfPresent(Double.self, forKey: .topP)
+        self.customHeaders = try container.decodeIfPresent([String: String].self, forKey: .customHeaders)
+        self.extraBodyParams = try container.decodeIfPresent([String: String].self, forKey: .extraBodyParams)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -78,6 +134,13 @@ struct ModelOverrides: Codable, Hashable, Sendable {
         try container.encodeIfPresent(contextWindow, forKey: .contextWindow)
         try container.encodeIfPresent(supportsReasoning, forKey: .supportsReasoning)
         try container.encodeIfPresent(maxThinkingLevel?.rawValue, forKey: .maxThinkingLevel)
+        // [T-model-custom-params] `encodeIfPresent`, so an entry with none of
+        // these set serialises byte-identically to before this change — no
+        // diff churn in provider_config.json, and no LWW noise in sync.
+        try container.encodeIfPresent(temperature, forKey: .temperature)
+        try container.encodeIfPresent(topP, forKey: .topP)
+        try container.encodeIfPresent(customHeaders, forKey: .customHeaders)
+        try container.encodeIfPresent(extraBodyParams, forKey: .extraBodyParams)
     }
 }
 
@@ -134,7 +197,7 @@ struct ModelEntry: Identifiable, Codable, Hashable {
     var model: LLMModel {
         guard !overrides.isEmpty else { return baseModel }
         // LLMModel.displayName is a `let`, so rebuild via memberwise init to apply any override.
-        return LLMModel(
+        var rebuilt = LLMModel(
             id: baseModel.id,
             displayName: overrides.displayName ?? baseModel.displayName,
             provider: baseModel.provider,
@@ -144,6 +207,14 @@ struct ModelEntry: Identifiable, Codable, Hashable {
             supportsReasoning: overrides.supportsReasoning ?? baseModel.supportsReasoning,
             interleavedReasoningField: baseModel.interleavedReasoningField
         )
+        // Not an init parameter, so the rebuild would drop it and a renamed or
+        // re-moded OpenRouter entry would fall back to the audio-bit rule.
+        // [T-openrouter-voice-catalog]
+        rebuilt.voiceRole = baseModel.voiceRole
+        // [OpenMinis#438] Same reason: re-enriching the effective model must
+        // not let models.dev overwrite the limits the endpoint reported.
+        rebuilt.limitsReportedByEndpoint = baseModel.limitsReportedByEndpoint
+        return rebuilt
     }
 
     init(
@@ -176,8 +247,10 @@ struct ModelEntry: Identifiable, Codable, Hashable {
         self.providerInstanceId = try container.decode(String.self, forKey: .providerInstanceId)
         self.baseModel = try container.decode(LLMModel.self, forKey: .model)
         self.overrides = try container.decodeIfPresent(ModelOverrides.self, forKey: .overrides) ?? ModelOverrides()
-        self.isCustom = try container.decode(Bool.self, forKey: .isCustom)
-        self.isHidden = try container.decode(Bool.self, forKey: .isHidden)
+        // [T-b01-xplat-decode] Absent in Android's packages when false (it
+        // omits fields equal to their default). A wrong type still throws.
+        self.isCustom = try container.decodeIfPresent(Bool.self, forKey: .isCustom) ?? false
+        self.isHidden = try container.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
         self.userModifiedAt = try container.decodeIfPresent(Date.self, forKey: .userModifiedAt)
     }
 
@@ -242,6 +315,18 @@ extension ModelEntry {
             return ThinkingLevel.allCases.filter { $0 != .off && $0 <= ceiling }
         }
         let capped = declared.filter { $0 <= ceiling }
+        // [T-thinking-max-unreachable] The ceiling can legitimately sit ABOVE
+        // every declared tier — a catalog family rule that knows the model
+        // reaches Max while models.dev lists only ["low","medium","high"].
+        // Offering just the declared tiers would then hide the very levels the
+        // rule exists to expose, which is how Max went missing from the picker.
+        // Extend the ladder up to the ceiling, keeping the declared tiers as a
+        // floor so a sparse declaration still collapses the tiers BELOW its top
+        // (its whole point: one option per distinct wire value).
+        if let declaredTop = declared.last, ceiling > declaredTop {
+            let above = ThinkingLevel.allCases.filter { $0 != .off && $0 > declaredTop && $0 <= ceiling }
+            return capped + above
+        }
         // An override below every declared tier would empty the picker and
         // strand the toggle in an unusable state — keep the weakest tier.
         return capped.isEmpty ? [declared[0]] : capped

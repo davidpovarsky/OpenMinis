@@ -3,6 +3,7 @@ package com.openminis.app.ui.navigation
 import androidx.lifecycle.Lifecycle
 import androidx.navigation.NavController
 import androidx.navigation.NavOptionsBuilder
+import kotlinx.coroutines.flow.first
 
 /**
  * Wrapper around `NavController.navigate` that drops the call when the
@@ -34,6 +35,30 @@ fun NavController.safeNavigate(
 ) {
     if (currentBackStackEntry?.lifecycle?.currentState != Lifecycle.State.RESUMED) return
     if (builder != null) navigate(route, builder) else navigate(route)
+}
+
+/**
+ * Suspends until the current entry is RESUMED, for code that must navigate as
+ * soon as it can rather than be dropped by [safeNavigate]: a cold start composes
+ * before the start destination has settled.
+ */
+suspend fun NavController.awaitCurrentEntryResumed() {
+    currentBackStackEntryFlow.first().lifecycle.currentStateFlow
+        .first { it.isAtLeast(Lifecycle.State.RESUMED) }
+}
+
+/**
+ * Pop back to [route] under the same lifecycle guard as [safePopBackStack].
+ *
+ * For a screen reachable at more than one depth, "go back to X" is the
+ * intent; counting pops is not. See the RESTORE_BROWSE caller, where the same
+ * screen sits one level below BACKUP on one path and two on another, and a
+ * fixed single pop stranded the user on the intermediate step.
+ */
+fun NavController.safePopBackStack(route: String, inclusive: Boolean = false): Boolean {
+    val state = currentBackStackEntry?.lifecycle?.currentState ?: return false
+    if (!state.isAtLeast(Lifecycle.State.STARTED)) return false
+    return popBackStack(route, inclusive)
 }
 
 fun NavController.safePopBackStack(): Boolean {
