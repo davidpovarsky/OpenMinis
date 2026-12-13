@@ -424,6 +424,7 @@
 		E5MNT0003 /* MountedFoldersSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5MNT0103 /* MountedFoldersSettingsView.swift */; };
 		E5MSC0001 /* MarkdownSnapshotCollector.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5MSC0011 /* MarkdownSnapshotCollector.swift */; };
 		E5MSS0001 /* ModelSearchScorer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5MSS0011 /* ModelSearchScorer.swift */; };
+		C499714D0000000000000001 /* GitHubSkillSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = C499714D0000000000000002 /* GitHubSkillSource.swift */; };
 		E5N0000012F3B941A00049557 /* SkillStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5N0000112F3B941A00049557 /* SkillStore.swift */; };
 		E5N0000022F3B941A00049557 /* SessionSkillsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5N0000122F3B941A00049557 /* SessionSkillsView.swift */; };
 		SOLP548000000000000000001 /* SessionOverrideListParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = SOLP548000000000000000011 /* SessionOverrideListParts.swift */; };
@@ -1305,6 +1306,7 @@
 		E5MNT0103 /* MountedFoldersSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MountedFoldersSettingsView.swift; sourceTree = "<group>"; };
 		E5MSC0011 /* MarkdownSnapshotCollector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownSnapshotCollector.swift; sourceTree = "<group>"; };
 		E5MSS0011 /* ModelSearchScorer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelSearchScorer.swift; sourceTree = "<group>"; };
+		C499714D0000000000000002 /* GitHubSkillSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitHubSkillSource.swift; sourceTree = "<group>"; };
 		E5N0000112F3B941A00049557 /* SkillStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkillStore.swift; sourceTree = "<group>"; };
 		E5N0000122F3B941A00049557 /* SessionSkillsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionSkillsView.swift; sourceTree = "<group>"; };
 		SOLP548000000000000000011 /* SessionOverrideListParts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionOverrideListParts.swift; sourceTree = "<group>"; };
@@ -2614,6 +2616,7 @@
 				E5S000013 /* SessionForkManager.swift */,
 				E5LOCK101 /* SessionLockStore.swift */,
 				E5N0000112F3B941A00049557 /* SkillStore.swift */,
+				C499714D0000000000000002 /* GitHubSkillSource.swift */,
 				F1MCPSTORE /* MCPStore.swift */,
 				F1MCPOAUTH /* MCPOAuthController.swift */,
 				F1MCPDCR /* MCPOAuthDiscovery.swift */,
@@ -3661,6 +3664,7 @@
 				E5X000001 /* SwiftMathRenderer.swift in Sources */,
 				E5Y000001 /* MathRenderScheduler.swift in Sources */,
 				E5N0000012F3B941A00049557 /* SkillStore.swift in Sources */,
+				C499714D0000000000000001 /* GitHubSkillSource.swift in Sources */,
 				F1MCPSTOREB /* MCPStore.swift in Sources */,
 				F1MCPOAUTHB /* MCPOAuthController.swift in Sources */,
 				F1MCPDCRB /* MCPOAuthDiscovery.swift in Sources */,
