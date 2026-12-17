@@ -1001,8 +1001,7 @@ private class SkillBrowserCoordinator: ObservableObject {
     @Published var currentURL: URL?
     @Published var hudState: HUDState = .hidden
     @Published var showOverwriteConfirm = false
-    var pendingImportURL: String = ""
-    var pendingImportContent: String = ""
+    var pendingImportPreflight: SkillStore.GitHubImportPreflight?
     var pendingOverwriteName: String = ""
 
     func updateURL(_ url: URL?) {
@@ -1046,15 +1045,14 @@ private class SkillBrowserCoordinator: ObservableObject {
                 // Check if skill already exists
                 if SkillStore.shared.skills.contains(where: { $0.id == preflight.id }) {
                     hudState = .hidden
-                    pendingImportURL = urlString
-                    pendingImportContent = preflight.content
+                    pendingImportPreflight = preflight
                     pendingOverwriteName = preflight.name
                     showOverwriteConfirm = true
                     return
                 }
 
                 // No conflict — import directly
-                let skill = try await SkillStore.shared.commitGitHubImport(urlString: urlString, content: preflight.content)
+                let skill = try await SkillStore.shared.commitGitHubImport(preflight: preflight)
                 hudState = .success(skill.name)
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 if case .success = hudState { hudState = .hidden }
@@ -1070,7 +1068,9 @@ private class SkillBrowserCoordinator: ObservableObject {
         hudState = .importing
         Task {
             do {
-                let skill = try await SkillStore.shared.commitGitHubImport(urlString: pendingImportURL, content: pendingImportContent)
+                guard let preflight = pendingImportPreflight else { throw SkillError.invalidContent }
+                let skill = try await SkillStore.shared.commitGitHubImport(preflight: preflight)
+                pendingImportPreflight = nil
                 hudState = .success(skill.name)
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 if case .success = hudState { hudState = .hidden }
